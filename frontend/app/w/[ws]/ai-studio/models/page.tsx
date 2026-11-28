@@ -4,7 +4,7 @@
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { useWs, useWsMutation, useWsQuery } from '@/lib/hooks';
-import { Button, Card, Field, Input, Notice, PageHeader, QueryView, Table } from '@/components/ui';
+import { Button, Card, Checkbox, Field, Input, Notice, PageHeader, QueryView, Table } from '@/components/ui';
 
 export default function Models() {
   const ws = useWs();
@@ -37,11 +37,11 @@ export default function Models() {
                 <tr key={r.task}>
                   <td className="text-xs font-medium">{r.task}</td>
                   <td><Input className="w-28" value={e.provider} onChange={(x) => set('provider', x.target.value)} /><Input className="mt-1 w-44" value={e.model} onChange={(x) => set('model', x.target.value)} /></td>
-                  <td><Input className="w-28" value={e.fallbackProvider ?? ''} placeholder="none" onChange={(x) => set('fallbackProvider', x.target.value || null)} /><Input className="mt-1 w-44" value={e.fallbackModel ?? ''} onChange={(x) => set('fallbackModel', x.target.value || null)} /></td>
+                  <td><Checkbox label="Allow paid fallback" checked={!!e.fallbackEnabled} onChange={(v) => set('fallbackEnabled', v)} /><Input className="w-28" value={e.fallbackProvider ?? ''} placeholder="none" onChange={(x) => set('fallbackProvider', x.target.value || null)} /><Input className="mt-1 w-44" value={e.fallbackModel ?? ''} onChange={(x) => set('fallbackModel', x.target.value || null)} /></td>
                   <td><Input className="w-24" type="number" value={e.maxInputTokens ?? ''} placeholder="none" onChange={(x) => set('maxInputTokens', x.target.value === '' ? null : Number(x.target.value))} /></td>
                   <td><Input className="w-24" type="number" value={e.maxOutputTokens} onChange={(x) => set('maxOutputTokens', Number(x.target.value))} /></td>
                   <td><Input className="w-24" type="number" value={e.monthlyBudgetUsd ?? ''} placeholder="none" onChange={(x) => set('monthlyBudgetUsd', x.target.value === '' ? null : Number(x.target.value))} /></td>
-                  <td>{edits[r.task] && <Button variant="secondary" onClick={() => route.mutate({ task: r.task, provider: e.provider, model: e.model, useWorkspaceDefault: !!e.useWorkspaceDefault, fallbackProvider: e.fallbackProvider || null, fallbackModel: e.fallbackModel || null, temperature: e.temperature ?? null, maxOutputTokens: Number(e.maxOutputTokens), maxInputTokens: e.maxInputTokens ?? null, monthlyBudgetUsd: e.monthlyBudgetUsd === null || e.monthlyBudgetUsd === undefined ? null : Number(e.monthlyBudgetUsd) })}>Save</Button>}</td>
+                  <td>{edits[r.task] && <Button variant="secondary" onClick={() => route.mutate({ task: r.task, provider: e.provider, model: e.model, useWorkspaceDefault: !!e.useWorkspaceDefault, fallbackEnabled: !!e.fallbackEnabled, fallbackProvider: e.fallbackProvider || null, fallbackModel: e.fallbackModel || null, temperature: e.temperature ?? null, maxOutputTokens: Number(e.maxOutputTokens), maxInputTokens: e.maxInputTokens ?? null, monthlyBudgetUsd: e.monthlyBudgetUsd === null || e.monthlyBudgetUsd === undefined ? null : Number(e.monthlyBudgetUsd) })}>Save</Button>}</td>
                 </tr>
               );
             })}</Table>}

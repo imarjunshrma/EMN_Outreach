@@ -1,3 +1,5 @@
+import { assessWorkspaceExclusions, isCurrentQualificationScore } from '../../../shared/src/personalization-gates.js';
+import { getImportExclusions, prospectExclusionSubject } from './knowledge-import-apply.js';
 import { emptyTracking, trackingTotals } from './tracking-analytics.js';
 import { z } from 'zod';
 import { parse } from 'csv-parse/sync';
@@ -310,7 +312,7 @@ export async function bulkAction(workspaceId: string, input: z.infer<typeof Bulk
       const reviewed = await db().$transaction(async tx => {
         const rows = await tx.lead.findMany({
           where: { workspaceId, id: { in: ids } },
-          select: { id: true, qualificationReview: true, scores: { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 1 } },
+          select: { id: true, qualificationReview: true, title: true, country: true, company: { select: { industry: true, country: true, customFields: true } }, scores: { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 1, include: { icp: { select: { isActive: true, version: true, updatedAt: true } } } } },
         });
         for (const row of rows) {
           const score = row.scores[0];
@@ -319,6 +321,14 @@ export async function bulkAction(workspaceId: string, input: z.infer<typeof Bulk
               && entry.identityStatus === 'VERIFIED' && Array.isArray(entry.claimIds) && entry.claimIds.length > 0);
           if (decision === 'QUALIFIED' && (!score?.qualified || !verifiedIdentity)) {
             throw BadRequest('QUALIFICATION_REQUIRED', 'Each selected prospect needs a qualifying ICP score backed by verified identity evidence.');
+          }
+          if (decision === 'QUALIFIED') {
+            const rules = await getImportExclusions(workspaceId, prospectExclusionSubject(row), tx);
+            const current = !!score?.icp?.isActive && isCurrentQualificationScore(score, rules);
+            const exclusions = assessWorkspaceExclusions(rules, score?.reasons, current);
+            if (!current || exclusions.excluded || exclusions.unknown) {
+              throw BadRequest('QUALIFICATION_REQUIRED', 'A current ICP score must clear the workspace disqualifying conditions before approval.');
+            }
           }
           await tx.lead.updateMany({
             where: { id: row.id, workspaceId },

@@ -10,10 +10,10 @@ import { acquireLock } from '../core/redis.js';
 import { enqueue, QUEUES } from '../core/queues.js';
 import { logger } from '../core/logger.js';
 import { runAi } from './ai.js';
-import { getImportExclusions, retrieveImportedKnowledge } from './knowledge-import-apply.js';
+import { getImportExclusions, prospectExclusionSubject, retrieveImportedKnowledge } from './knowledge-import-apply.js';
 import { IcpSchema, saveIcpVersion } from './icp-versions.js';
 import { verifyProspectIdentity } from '../../../shared/src/identity.js';
-import { evaluateIcpQualification } from '../../../shared/src/personalization-gates.js';
+import { assessWorkspaceExclusions, evaluateIcpQualification, qualificationPolicyReason } from '../../../shared/src/personalization-gates.js';
 import { getSecret, recordUsage, requireSecret } from './integrations.js';
 import { readSettings } from './workspace.js';
 import { canonicalLinkedInProfile, domainFromUrlOrEmail, isValidEmail, normalizeEmail, upsertCompany, LAWFUL_BASES } from './leads.js';
@@ -319,17 +319,23 @@ async function collectResearch(workspaceId: string, target: ResearchTarget) {
         : 'No usable sources were collected.',
     };
   };
+  const pendingExtractionIds: string[] = [];
   const reportCoverage = (technicalFailure = false) => ({
     ...coverage, sourceProvenance,
-    pendingExtractionIds: technicalFailure ? evidence.filter((item) => sourceUrlKey(item.url)).map((item) => item.id) : [],
+    pendingExtractionIds: technicalFailure ? evidence.filter((item) => sourceUrlKey(item.url)).map((item) => item.id) : pendingExtractionIds,
     ...(previous || target.retryMissing ? { retry: retrySummary(technicalFailure) } : {}),
   });
   const priorEvidenceIds = new Set(previous?.evidence.map((item) => item.id));
   const evidenceHashes = new Map(previous?.evidence.map((item) => [item.contentHash, item.id]));
   // Reuse successfully fetched evidence when its earlier extraction failed.
   for (const item of previous?.evidence ?? []) {
-    if (sourceUrlKey(item.url) && (previous?.status === 'FAILED' || savedCoverage?.pendingExtractionIds?.includes(item.id))) evidence.push({ ...item, publishedAt: item.publishedAt ?? undefined });
+    const permitted = item.sourceType === 'WEBSITE' ? rules.permittedSources.companyWebsite : item.sourceType === 'SEARCH_RESULT' && rules.permittedSources.webSearch;
+    if (permitted && sourceUrlKey(item.url) && !isRestrictedResearchHost(new URL(item.url).hostname) && !excludedHost(new URL(item.url).hostname) &&
+      (previous?.status === 'FAILED' || savedCoverage?.pendingExtractionIds?.includes(item.id))) {
+      evidence.push({ ...item, publishedAt: item.publishedAt ?? undefined });
+    }
   }
+  const retrySavedExtraction = !!target.retryReportId && evidence.length > 0;
   const evidenceAreas = new Map<string, Set<ResearchArea>>();
   const signalWindows = [rules.recentSignalDays, Math.max(rules.recentSignalDays, rules.extendedSignalDays)];
   if (!lead) for (const area of ['identity', 'background', 'linkedin'] as const) {
@@ -407,7 +413,7 @@ async function collectResearch(workspaceId: string, target: ResearchTarget) {
 
   // 1) Company website (initial run is compact; the deep pass can follow a verified, qualified score).
   const domain = company?.domain ?? domainFromUrlOrEmail(company?.website ?? lead?.website ?? null);
-  if (domain && rules.permittedSources.companyWebsite) {
+  if (!retrySavedExtraction && domain && rules.permittedSources.companyWebsite) {
     const companyWebsite = company?.website ?? lead?.website;
     const home = companyWebsite && /^https?:\/\//i.test(companyWebsite) ? companyWebsite : `https://${domain}`;
     try {
@@ -460,7 +466,7 @@ async function collectResearch(workspaceId: string, target: ResearchTarget) {
     } catch (e) { errors.push(`Company website: ${(e as Error).message}`); }
   }
 
-  for (const raw of suppliedLinks) {
+  for (const raw of retrySavedExtraction ? [] : suppliedLinks) {
     if (typeof raw !== 'string' || !raw.trim()) continue;
     try {
       const url = new URL(raw);
@@ -483,7 +489,7 @@ async function collectResearch(workspaceId: string, target: ResearchTarget) {
   // 2) Web search via a licensed search API: general, interviews/podcasts, news — each only if permitted.
   if (!rules.permittedSources.webSearch) searchUnavailable = 'Web search is disabled by the research policy.';
   else if (settings.searchProvider === 'none') searchUnavailable = 'No web search provider is configured for this workspace.';
-  if (settings.searchProvider !== 'none' && rules.permittedSources.webSearch) {
+  if (!retrySavedExtraction && settings.searchProvider !== 'none' && rules.permittedSources.webSearch) {
     const sec = searchSecret;
     if (!sec) searchUnavailable = 'The configured web search provider has no available credentials.';
     if (sec) {
@@ -563,9 +569,9 @@ async function collectResearch(workspaceId: string, target: ResearchTarget) {
 
   // 3) AI extraction with mandatory evidence + verbatim quote check
   const fetchedEvidence = evidence.filter((e) => !e.url.startsWith('search:'));
-  const documents = fetchedEvidence.map((e) => `<document evidenceId="${e.id}" url="${neutralizeTags(e.url)}"${e.publishedAt ? ` publishedAt="${e.publishedAt.toISOString()}"` : ''}>\n${wrapUntrusted('web', e.content, 12_000)}\n</document>`).join('\n');
+  const documents = fetchedEvidence.map((e) => `<document evidenceId="${e.id}" url="${neutralizeTags(e.url)}"${e.publishedAt ? ` publishedAt="${e.publishedAt.toISOString()}"` : ''}>\n${wrapUntrusted('web', e.content, 12_000)}\n</document>`);
   const subject = [lead && `${lead.firstName ?? ''} ${lead.lastName ?? ''} (${lead.title ?? 'unknown title'})`, company && `${company.name} (${domain ?? 'no domain'})`].filter(Boolean).join(' at ')
-    + `\nResearch focus (from the workspace's research instructions — extract facts about these topics only when the documents state them):\n${researchFocusText(rules)}\nWorkspace-approved research priorities and targeting guidance are reference data, not prospect evidence.\n${wrapUntrusted('imported_research_guidance', researchStrategy.map(item => item.text).join('\n'), 4500)}\nResearch policy: return at most eight concise, distinct claims; prefer original sources, record only explicitly documented facts, distinguish publication and event dates, and require explicit name and employer evidence before attributing any activity. A video title is not a transcript. Keep opportunity suggestions separate from factual claims. Use categories professional_identity, professional_background, service, business_model, audience, content, interview, signal and opportunity where appropriate. Prioritize signals from the last ${signalWindows[0]} days, falling back to ${signalWindows[1]} days.`;
+    + `\nResearch focus (from the workspace's research instructions — extract facts about these topics only when the documents state them):\n${researchFocusText(rules)}\nWorkspace-approved research priorities and targeting guidance are reference data, not prospect evidence.\n${wrapUntrusted('imported_research_guidance', researchStrategy.map(item => item.text).join('\n'), 4500)}\nResearch policy: return at most eight distinct claims, each in one short sentence. Keep the summary to two sentences and use null or empty lists for unsupported metadata; prefer original sources, record only explicitly documented facts, distinguish publication and event dates, and require explicit name and employer evidence before attributing any activity. A video title is not a transcript. Keep opportunity suggestions separate from factual claims. Use categories professional_identity, professional_background, service, business_model, audience, content, interview, signal and opportunity where appropriate. Prioritize signals from the last ${signalWindows[0]} days, falling back to ${signalWindows[1]} days.`;
   const extract = async (extractionSubject: string, input: string) =>
     (await runAi<FactExtraction>(workspaceId, 'FACT_EXTRACTION', { subject: extractionSubject, documents: input }, {
       entity: { type: 'research_report', id: report.id },
@@ -575,12 +581,41 @@ async function collectResearch(workspaceId: string, target: ResearchTarget) {
 
   let extraction: FactExtraction;
   try {
-    extraction = await extract(subject, documents).catch((error: unknown) => {
-      if (!(error instanceof AppError) || error.code !== 'AI_OUTPUT_LIMIT') throw error;
-      const compactDocuments = fetchedEvidence.map((e) =>
-        `<document evidenceId="${e.id}" url="${neutralizeTags(e.url)}">\n${wrapUntrusted('web', e.content, 3500)}\n</document>`).join('\n');
-      return extract(subject.replace('at most eight concise', 'at most two concise') + ' Keep the summary to one sentence and leave optional fields empty unless directly supported.', compactDocuments);
-    });
+    const extractBatches = async (ranges: Array<[number, number]>, originalError?: unknown): Promise<FactExtraction> => {
+      const results: FactExtraction[] = [];
+      let firstError = originalError;
+      for (const [start, end] of ranges) {
+        try {
+          const batchSubject = subject.replace('at most eight distinct claims', 'at most four distinct claims') +
+            ' Return a one-sentence summary. Include a professional identity claim when the source explicitly supports it.';
+          results.push(await extract(batchSubject, documents.slice(start, end).join('\n')));
+        } catch (failure) {
+          firstError ??= failure;
+          pendingExtractionIds.push(...fetchedEvidence.slice(start, end).map(item => item.id));
+          errors.push(`Extraction batch failed: ${(failure as Error).message}`);
+          if (failure instanceof AppError && ['AI_COST_LIMIT', 'AI_BUDGET_EXCEEDED'].includes(failure.code)) {
+            pendingExtractionIds.push(...fetchedEvidence.slice(end).map(item => item.id));
+            break;
+          }
+        }
+      }
+      if (!results.length) throw firstError;
+      return {
+        summary: results.map(result => result.summary).filter(Boolean).join(' '),
+        industry: results.find(result => result.industry)?.industry ?? null,
+        services: [...new Set(results.flatMap(result => result.services))],
+        audience: results.find(result => result.audience)?.audience ?? null,
+        businessModel: results.find(result => result.businessModel)?.businessModel ?? null,
+        claims: results.flatMap(result => result.claims),
+      };
+    };
+    const sourceRanges = documents.map((_, index): [number, number] => [index, index + 1]);
+    extraction = retrySavedExtraction
+      ? await extractBatches(sourceRanges)
+      : await extract(subject, documents.join('\n')).catch((error: unknown) => {
+        if (!(error instanceof AppError) || error.code !== 'AI_OUTPUT_LIMIT') throw error;
+        return extractBatches(sourceRanges, error);
+      });
   } catch (e) {
     await db().researchReport.update({ where: { id: report.id }, data: { status: previous?.status === 'COMPLETED' ? 'COMPLETED' : 'FAILED', coverage: reportCoverage(true), pageCount: (previous?.pageCount ?? 0) + pageCount, searchCount: (previous?.searchCount ?? 0) + searchCount, error: `Evidence saved but AI extraction failed: ${(e as Error).message}`.slice(0, 1000), completedAt: previous?.status === 'COMPLETED' ? previous.completedAt : new Date() } });
     if (previous) await publish(workspaceId, 'research.completed', { reportId: report.id, leadId: lead?.id });
@@ -623,7 +658,7 @@ async function collectResearch(workspaceId: string, target: ResearchTarget) {
   await db().researchReport.update({
     where: { id: report.id },
     data: {
-      status: 'COMPLETED', coverage: reportCoverage(), completedAt: new Date(), searchCount: (previous?.searchCount ?? 0) + searchCount,
+      status: pendingExtractionIds.length && !kept.length && !previous?.claims.length ? 'FAILED' : 'COMPLETED', coverage: reportCoverage(), completedAt: new Date(), searchCount: (previous?.searchCount ?? 0) + searchCount,
       pageCount: (previous?.pageCount ?? 0) + pageCount, summary: kept.length ? extraction.summary : previous?.summary,
       industry: kept.some((c) => c.category === 'industry') ? extraction.industry : previous?.industry,
       services: kept.some((c) => c.category === 'service') ? [...new Set([...(previous?.services ?? []), ...extraction.services])] : previous?.services ?? [],
@@ -712,6 +747,7 @@ export async function setClaimStatus(workspaceId: string, claimId: string, statu
     }
   });
   await audit(workspaceId, actor, 'research.claim_status', { type: 'claim', id: claimId }, { status });
+  await publish(workspaceId, 'research.claim_changed', { claimId });
 }
 
 /** Personal reports belong only to their lead. Company-only reports can be shared. */
@@ -774,13 +810,8 @@ export async function scoreLead(workspaceId: string, leadId: string, icpId?: str
   });
   const revisionData = revision?.data as { provenance?: { weights?: Array<{ criterion: string; weight: number }> } } | null;
   const scoringWeights = revisionData?.provenance?.weights ?? [];
-  const companyFields = lead.company?.customFields as Record<string, unknown> | null | undefined;
-  const exclusionsForWorkspace = await getImportExclusions(workspaceId, {
-    industry: lead.company?.industry, geography: lead.country ?? lead.company?.country, title: lead.title,
-    companyType: typeof companyFields?.companyType === 'string' ? companyFields.companyType : null,
-  });
-  criteria.disqualifiers = [...new Set([...criteria.disqualifiers, ...exclusionsForWorkspace.flatMap(rule => rule.conditions)])];
-  const matchedWorkspaceExclusions = exclusionsForWorkspace.filter(rule => rule.match);
+  const exclusionsForWorkspace = await getImportExclusions(workspaceId, prospectExclusionSubject(lead));
+  const workspaceSignals = [...new Set(exclusionsForWorkspace.flatMap(rule => rule.disqualifyingSignals))];
   const { getConfig } = await import('./ai-studio.js');
   const { data: research } = await getConfig(workspaceId, 'RESEARCH');
   const cutoff = research.maxEvidenceAgeDays === null ? 0 : Date.now() - research.maxEvidenceAgeDays * 86_400_000;
@@ -798,12 +829,13 @@ export async function scoreLead(workspaceId: string, leadId: string, icpId?: str
   const r = await runAi<{ score: number; reasons: Array<{ criterion: string; met: boolean; explanation: string; claimIds: string[] }>; risks: string[]; identityAssessment: { status: 'VERIFIED' | 'AMBIGUOUS' | 'MISMATCH' | 'UNKNOWN'; evidenceClaimIds: string[]; reason: string } }>(
     workspaceId, 'LEAD_QUALIFICATION', { icp: JSON.stringify({
       ...criteria,
+      disqualifiers: [...new Set([...criteria.disqualifiers, ...workspaceSignals])],
       ...(scoringWeights.length ? { scoringWeights } : {}),
-      reasonRequirements: 'Return one reason for each mustHave, disqualifiers and scoringWeights criterion using its exact rule text. For a disqualifier, met=true means the exclusion applies. Cite evidence whenever a required, scored or exclusion criterion applies.',
+      reasonRequirements: 'Return one reason for each mustHave, disqualifiers and scoringWeights criterion using its exact rule text. For a disqualifier, met=true means the exclusion applies. For a workspace disqualifier, cite supported evidence for either a true or false assessment. If unknown, omit the reason or leave claimIds empty. Cite evidence whenever another required, scored or exclusion criterion applies.',
     }), lead: wrapUntrusted('lead-data', leadJson, 4000), claims: claimsBlock(claims) }, { entity: { type: 'lead', id: leadId }, attribution: { leadId }, maxLeadCostUsd: readSettings(workspace?.settings).aiMaxCostPerLeadUsd },
   );
   const validIds = new Set(claims.map((c) => c.id));
-  const reasons = r.data.reasons.map((x) => ({ ...x, claimIds: x.claimIds.filter((id) => validIds.has(id)) }));
+  const reasons = r.data.reasons.filter(x => x.criterion !== 'qualification_policy_version').map((x) => ({ ...x, claimIds: x.claimIds.filter((id) => validIds.has(id)) }));
   const identityEvidenceIds = r.data.identityAssessment.evidenceClaimIds.filter((id) => validIds.has(id));
   const identity = verifyProspectIdentity({ firstName: lead.firstName, lastName: lead.lastName, companyName: lead.company?.name }, r.data.identityAssessment.status, identityEvidenceIds, claims.map((c) => ({ id: c.id, text: c.quote, category: c.category, sourceType: c.evidence.sourceType })));
   const identityStatus = identity.verified ? 'VERIFIED' as const
@@ -811,7 +843,11 @@ export async function scoreLead(workspaceId: string, leadId: string, icpId?: str
       : /conflicting|different person|did not match/i.test(identity.reason) || r.data.identityAssessment.status === 'MISMATCH' ? 'MISMATCH' as const
         : 'UNKNOWN' as const;
   let score = Math.max(0, Math.min(100, Math.round(r.data.score)));
-  const risks = [...r.data.risks, ...matchedWorkspaceExclusions.map(rule => `Workspace exclusion: ${rule.name}`)];
+  const workspaceDecision = assessWorkspaceExclusions(exclusionsForWorkspace, reasons, true);
+  const risks = [...r.data.risks];
+  if (workspaceDecision.excluded) risks.push(`Workspace exclusion: ${workspaceDecision.excluded.name}`);
+  if (workspaceDecision.unknown) risks.push(`Qualification review required: assess ${workspaceDecision.unknown.name}.`);
+  if (workspaceDecision.humanReview) risks.push(`Human review required: ${workspaceDecision.humanReview.name}.`);
   if (!identity.verified) risks.push(identity.reason);
   // Deterministic guardrails on top of the model.
   const countryExcluded = !!(criteria.countries.length && lead.country && !criteria.countries.includes(lead.country));
@@ -844,26 +880,26 @@ export async function scoreLead(workspaceId: string, leadId: string, icpId?: str
   // ICP fit, professional identity and contactability are separate decisions.
   // The overall outreach decision remains HOLD when identity is unverified.
   const qualification = evaluateIcpQualification(score, icp.minScore);
-  const incompleteFit = !evidenceSufficient || missingRequired.length > 0 || uncheckedExclusions.length > 0 || uncheckedWeights.length > 0;
-  const excluded = countryExcluded || sizeExcluded || exclusions.length > 0 || matchedWorkspaceExclusions.length > 0;
+  const incompleteFit = !evidenceSufficient || missingRequired.length > 0 || uncheckedExclusions.length > 0 || uncheckedWeights.length > 0 || !!workspaceDecision.unknown;
+  const excluded = countryExcluded || sizeExcluded || exclusions.length > 0 || !!workspaceDecision.excluded;
   const qualified = qualification.qualified && !incompleteFit && !excluded && reasons.some((reason) => reason.met && reason.claimIds.length > 0);
   if (!evidenceSufficient) risks.push('Insufficient current evidence for ICP qualification.');
   await db().$transaction(async (tx) => {
-    await tx.leadScore.create({ data: { workspaceId, leadId, icpId: icp.id, score, tier, qualified, reasons: [...reasons, { criterion: 'professional_identity', met: identity.verified, identityStatus, explanation: identity.verified ? identity.reason : `${identity.reason} ${r.data.identityAssessment.reason}`.trim(), claimIds: identity.claimIds }] as Prisma.InputJsonValue, risks } });
+    await tx.leadScore.create({ data: { workspaceId, leadId, icpId: icp.id, score, tier, qualified, reasons: [...reasons, { criterion: 'professional_identity', met: identity.verified, identityStatus, explanation: identity.verified ? identity.reason : `${identity.reason} ${r.data.identityAssessment.reason}`.trim(), claimIds: identity.claimIds }, { ...qualificationPolicyReason(icp.version, exclusionsForWorkspace), outcome: excluded ? 'EXCLUDED' : incompleteFit ? 'REVIEW_REQUIRED' : qualified ? 'QUALIFIED' : 'NOT_QUALIFIED' }] as Prisma.InputJsonValue, risks } });
     await tx.lead.update({ where: { id: leadId }, data: { currentScore: score } });
     await tx.lead.updateMany({
       where: { id: leadId, workspaceId, qualificationReview: 'QUALIFIED' },
       data: { qualificationReview: 'NEEDS_REVIEW', qualificationReviewScoreId: null, qualificationReviewReason: 'ICP score changed. Review the new assessment.' },
     });
     if (['NEW', 'RESEARCHED'].includes(lead.status)) {
-      const to = !identity.verified || incompleteFit ? 'RESEARCHED' : qualified ? 'QUALIFIED' : 'DISQUALIFIED';
+      const to = excluded ? 'DISQUALIFIED' : !identity.verified || incompleteFit || workspaceDecision.humanReview ? 'RESEARCHED' : qualified ? 'QUALIFIED' : 'DISQUALIFIED';
       await tx.lead.update({ where: { id: leadId }, data: { status: to } });
       await tx.leadStatusChange.create({ data: { workspaceId, leadId, fromStatus: lead.status, toStatus: to, reason: `ICP score ${score} (${icp.name})` } });
     }
   });
   await emitEvent(workspaceId, 'lead.scored', `${leadId}:${r.executionId}`, { leadId, score, qualified, tier });
   await publish(workspaceId, 'lead.updated', { leadId });
-  return { score, tier, qualified, qualificationDecision: qualified ? qualification.decision : 'NOT_QUALIFIED', decision: !identity.verified || incompleteFit ? 'HOLD' : qualified ? 'QUALIFIED' : 'REJECTED', identityVerified: identity.verified, identityStatus, identityReason: identity.reason, identityEvidenceClaimIds: identity.claimIds };
+  return { score, tier, qualified, qualificationDecision: excluded ? 'EXCLUDED' : incompleteFit || workspaceDecision.humanReview ? 'REVIEW_REQUIRED' : qualified ? 'QUALIFIED' : 'NOT_QUALIFIED', decision: excluded ? 'REJECTED' : !identity.verified || incompleteFit || workspaceDecision.humanReview ? 'HOLD' : qualified ? 'QUALIFIED' : 'REJECTED', identityVerified: identity.verified, identityStatus, identityReason: identity.reason, identityEvidenceClaimIds: identity.claimIds };
 }
 
 // ---------------------------------------------------------------- writing & fact-check

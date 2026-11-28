@@ -29,3 +29,47 @@ export function evaluatePersonalizationGates(input: PersonalizationGateInputs) {
     .map(([name]) => name);
   return { gates, blockedBy, canGenerate: blockedBy.length === 0 };
 }
+
+export interface WorkspaceExclusion {
+  id: string;
+  version: number;
+  name: string;
+  match: boolean;
+  scoped?: boolean;
+  disqualifyingSignals: string[];
+  reviewConditions: string[];
+}
+
+const POLICY_REASON = 'qualification_policy_version';
+
+export function qualificationPolicyReason(icpVersion: number, rules: WorkspaceExclusion[]) {
+  return { criterion: POLICY_REASON, icpVersion, rules: rules.map(({ id, version }) => `${id}:${version}`).sort() };
+}
+
+export function qualificationReasons(value: unknown): Array<Record<string, unknown>> {
+  return Array.isArray(value) ? value.filter((item): item is Record<string, unknown> => !!item && typeof item === 'object' && !Array.isArray(item)) : [];
+}
+
+export function isCurrentQualificationScore(
+  score: { createdAt: Date; reasons: unknown; icp: { version: number; updatedAt: Date } | null } | null | undefined,
+  rules: WorkspaceExclusion[],
+) {
+  if (!score?.icp || score.createdAt < score.icp.updatedAt) return false;
+  const saved = qualificationReasons(score.reasons).find(reason => reason.criterion === POLICY_REASON);
+  if (!saved) return rules.length === 0; // Legacy scores remain usable only without imported rules.
+  const current = qualificationPolicyReason(score.icp.version, rules);
+  return saved.icpVersion === current.icpVersion && JSON.stringify(saved.rules) === JSON.stringify(current.rules);
+}
+
+export function assessWorkspaceExclusions(rules: WorkspaceExclusion[], value: unknown, current: boolean) {
+  const reasons = current ? qualificationReasons(value) : [];
+  const key = (text: string) => text.trim().toLowerCase();
+  const assessments = (condition: string) => reasons.filter(reason => typeof reason.criterion === 'string' &&
+    key(reason.criterion) === key(condition) && Array.isArray(reason.claimIds) && reason.claimIds.length > 0);
+  const excluded = rules.find(rule => (rule.match && (rule.disqualifyingSignals.length > 0 || !rule.reviewConditions.length)) ||
+    rule.disqualifyingSignals.some(condition => assessments(condition).some(reason => reason.met === true)));
+  const unknown = rules.find(rule => rule.disqualifyingSignals.some(condition =>
+    !assessments(condition).some(reason => typeof reason.met === 'boolean')));
+  const humanReview = rules.find(rule => rule.reviewConditions.length > 0 && (!rule.scoped || rule.match));
+  return { excluded, unknown, humanReview };
+}

@@ -10,6 +10,13 @@ import { fmtDate, fullName } from '@/lib/format';
 import { Badge, Button, Card, Checkbox, ConfirmButton, Empty, Field, Input, Modal, Notice, Pagination, QueryView, Select, Table, Textarea } from '@/components/ui';
 
 const STATUS_COLOR: Record<string, any> = { APPROVED: 'green', GENERATED: 'blue', BLOCKED: 'red', FAILED: 'red', NEEDS_RESEARCH: 'yellow', SKIPPED: 'gray', QUEUED: 'gray', GENERATING: 'blue', REJECTED: 'gray' };
+const RESEARCH_LABELS: Record<string, string> = {
+  FAILED: 'Research Failed',
+  AWAITING_REVIEW: 'Claims Awaiting Review',
+  INSUFFICIENT: 'Insufficient Approved Evidence',
+  READY: 'Ready for Draft Generation',
+};
+
 const lines = (s: string) => s.split('\n').map((x) => x.trim()).filter(Boolean);
 const usd = (n: number | string | null | undefined) => `$${Number(n ?? 0).toFixed(4)}`;
 const INHERIT = { value: '', label: '— inherit —' };
@@ -208,7 +215,7 @@ function PersonalizationTable({ campaign }: { campaign: any }) {
                   <td><input type="checkbox" disabled={!r.qualityPassed || r.status === 'APPROVED'} checked={selected.includes(r.id)} onChange={(e) => setSelected(e.target.checked ? [...selected, r.id] : selected.filter((x) => x !== r.id))} /></td>
                   <td>{fullName(r.lead) || r.lead.email}<div className="text-xs text-slate-500">{r.lead.title}{r.lead.company?.name ? ` · ${r.lead.company.name}` : ''}</div></td>
                   <td>{r.step.order}{r.variant ? r.variant.label : ''}</td>
-                  <td><Badge color={STATUS_COLOR[r.status]}>{r.status}</Badge>{r.manuallyEdited && <div className="text-xs">edited</div>}</td>
+                  <td><Badge color={STATUS_COLOR[r.status]}>{r.status}</Badge>{r.status === 'GENERATED' && <div className="text-xs">Draft Generated</div>}{r.research && <div className="text-xs">{RESEARCH_LABELS[r.research.status]}</div>}{r.manuallyEdited && <div className="text-xs">edited</div>}</td>
                   <td>{r.score ?? '—'}</td>
                   <td className="max-w-xs truncate text-xs">{r.openingLine ?? r.error ?? ''}</td>
                   <td className="text-xs">{r.warnings.length ? <span title={r.warnings.join('\n')}>{r.warnings.length}</span> : '—'}</td>
@@ -229,8 +236,8 @@ function PersonalizationTable({ campaign }: { campaign: any }) {
 
 export function LeadReviewModal({ campaignId, leadId, onClose }: { campaignId: string; leadId: string; onClose: () => void }) {
   const ws = useWs();
-  const research = useWsMutation(() => ({ path: `/leads/${leadId}/research`, body: { campaignId } }), { success: 'Research queued' });
-  const q = useWsQuery<any>(`/campaigns/${campaignId}/personalizations/lead/${leadId}`);
+  const research = useWsMutation<string | undefined>((reportId) => ({ path: `/leads/${leadId}/research`, body: { campaignId, ...(reportId ? { retryMissing: true, retryReportId: reportId } : {}) } }), { success: 'Research queued' });
+  const q = useWsQuery<any>(`/campaigns/${campaignId}/personalizations/lead/${leadId}`, { refetchInterval: 5000 });
   const exclude = useWsMutation<string>((reason) => ({
     path: '/leads/bulk', body: { ids: [leadId], action: 'review_qualification', review: 'DISQUALIFIED', reviewReason: reason },
   }), { success: 'Prospect excluded from outreach' });
@@ -239,24 +246,60 @@ export function LeadReviewModal({ campaignId, leadId, onClose }: { campaignId: s
   return (
     <Modal open wide title="Recipient review" onClose={onClose}>
       <QueryView q={q}>
-        {(d) => (
+        {(d) => {
+          const latest = d.research.reports[0];
+          const failed = latest?.status === 'FAILED';
+          const readiness = d.research.readiness;
+          return (
           <div className="space-y-4">
             <div className="text-sm"><b>{fullName(d.lead) || d.lead.email}</b> · {d.lead.title ?? 'no title'} · {d.lead.company?.name ?? 'no company'} · {d.lead.email} · AI cost for this lead {usd(d.aiCostUsd)}</div>
             <div className="flex flex-wrap gap-2 text-sm">
               <Badge>{d.lead.emailVerificationStatus}</Badge>
               <Badge>{d.lead.qualificationReview?.replaceAll('_', ' ') ?? 'Qualification not reviewed'}</Badge>
+              {d.qualification && <Badge>{({ EXCLUDED: 'Excluded', REVIEW_REQUIRED: 'Qualification review required', QUALIFIED: 'Qualified', NOT_QUALIFIED: 'Not qualified' } as Record<string, string>)[d.qualification.status]}</Badge>}
+              {d.identity && !d.identity.verified && <Badge>Identity not verified</Badge>}
               <span>ICP score {d.lead.currentScore ?? 'unavailable'}</span>
             </div>
+            {(d.qualification && !d.qualification.qualified || d.identity && !d.identity.verified) && <Notice kind="warning">
+              {d.identity && !d.identity.verified && <div>{d.identity.reason}</div>}
+              {d.qualification && !d.qualification.qualified && <div>{d.qualification.reason}</div>}
+            </Notice>}
             <div className="flex flex-wrap items-center gap-3">
-              <Button variant="secondary" loading={research.isPending} onClick={() => research.mutate()}>Research this prospect</Button>
+              <Button variant="secondary" loading={research.isPending} onClick={() => research.mutate(failed && latest.leadId === leadId ? latest.id : undefined)}>{failed ? 'Retry research' : 'Research this prospect'}</Button>
               {d.lead.qualificationReview !== 'DISQUALIFIED' && <Button variant="secondary" loading={exclude.isPending} onClick={() => {
                 const reason = window.prompt('Exclude this prospect from outreach across the workspace. Enter a reason.');
                 if (reason && reason.trim().length >= 3) exclude.mutate(reason);
               }}>Exclude from outreach</Button>}
               <Link className="text-sm underline" href={`/w/${ws}/copilot?leadId=${leadId}&campaignId=${campaignId}`}>Research with Copilot</Link>
             </div>
+            {readiness && <Notice kind={failed ? 'danger' : 'info'}>
+              <strong>{RESEARCH_LABELS[readiness.status]}</strong>
+              <div>{readiness.approved} eligible approved claims · {readiness.minimum} required · {readiness.pending} pending review</div>
+              {readiness.status === 'READY' && d.personalizations.some((row: any) => row.status === 'NEEDS_RESEARCH')
+                && <div>Close Review and select Run preparation again to generate drafts.</div>}
+              {readiness.pending > 0 && readiness.status !== 'READY'
+                && <div>Review the claims in the research report. Once enough claims are supported, run preparation again.</div>}
+            </Notice>}
+            {latest && (failed || latest.extractionAttempts.length > 0) && (
+              <Card title={failed ? 'Research failed' : 'Extraction diagnostics'}>
+                {(failed || latest.error) && <p>{latest.error ?? 'No error details were recorded.'}</p>}
+                {failed && <><p className="mt-2 text-sm">{latest.sources.length} sources saved</p>
+                  <ul className="mb-3 list-disc pl-5 text-sm">{latest.sources.map((source: any) => (
+                    <li key={source.id}>{/^https?:\/\//i.test(source.url) ? <a href={source.url} className="underline" target="_blank" rel="noreferrer">{source.url}</a> : source.url}</li>
+                  ))}</ul></>}
+                <ul className="space-y-1 text-sm">{latest.extractionAttempts.map((attempt: any) => (
+                  <li key={attempt.id}><strong>{attempt.usedFallback ? 'Fallback' : 'Primary'} · {attempt.provider} / {attempt.model}</strong> · {attempt.status}{attempt.errorMessage && <div>{attempt.errorMessage}</div>}</li>
+                ))}</ul>
+                <Link className="text-sm underline" href={`/w/${ws}/research/${latest.id}`}>Open research report</Link>
+              </Card>
+            )}
+            {d.research.pendingClaims.length > 0 && <Card title={`Claims awaiting review (${d.research.pendingClaims.length})`}>
+              <ul className="space-y-2 text-sm">{d.research.pendingClaims.map((claim: any) => (
+                <li key={claim.id}><p>{claim.text}</p><Link className="underline" href={`/w/${ws}/research/${claim.reportId}`}>Review claim in research report</Link></li>
+              ))}</ul>
+            </Card>}
             <Card title={`Research used (${d.research.claims.length} evidence-backed claims${d.research.excludedByRules ? `, ${d.research.excludedByRules} excluded by research rules` : ''})`}>
-              {d.research.claims.length === 0 ? <Notice kind="warning">No usable evidence. The AI is told not to state any prospect-specific fact. {d.research.reports[0]?.error ?? ''}</Notice> : (
+              {d.research.claims.length === 0 ? <Notice kind="warning">No approved evidence is available for personalization.</Notice> : (
                 <ul className="space-y-2 text-sm">{d.research.claims.map((c: any) => <li key={c.id}><b>{c.text}</b><div className="text-xs text-slate-500">“{c.quote}” — <a className="underline" href={c.url} target="_blank" rel="noreferrer noopener">{c.title ?? c.url}</a> · {c.sourceType} · retrieved {fmtDate(c.fetchedAt)} · confidence {Math.round(c.confidence * 100)}%</div></li>)}</ul>
               )}
             </Card>
@@ -264,7 +307,8 @@ export function LeadReviewModal({ campaignId, leadId, onClose }: { campaignId: s
             {instr !== null && <Button variant="secondary" loading={saveInstr.isPending} onClick={() => saveInstr.mutate()}>Save prospect instructions</Button>}
             {d.steps.filter((s: any) => s.personalizationMode !== 'TEMPLATE_ONLY').map((s: any) => <StepReview key={s.id} campaignId={campaignId} leadId={leadId} step={s} row={d.personalizations.find((p: any) => p.stepId === s.id)} />)}
           </div>
-        )}
+          );
+        }}
       </QueryView>
     </Modal>
   );

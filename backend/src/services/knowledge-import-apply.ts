@@ -643,8 +643,8 @@ export async function getImportExclusions(workspaceId: string, subject: {
   companyType?: string | null;
   title?: string | null;
   geography?: string | null;
-}) {
-  const rows = await db().businessKnowledgeRecord.findMany({
+}, client: Prisma.TransactionClient = db()) {
+  const rows = await client.businessKnowledgeRecord.findMany({
     where: { workspaceId, kind: 'EXCLUSION' },
     include: { revisions: { orderBy: { version: 'desc' }, take: 1 } },
   });
@@ -661,8 +661,29 @@ export async function getImportExclusions(workspaceId: string, subject: {
     };
     const match = configured('industries', subject.industry) || configured('companyTypes', subject.companyType)
       || configured('personas', subject.title) || configured('geography', subject.geography);
-    const conditions = [...parts(data, 'disqualifyingSignals'), ...parts(data, 'suppressionConditions')];
-    return [{ id: row.id, version: row.version, name: row.name, match, conditions }];
+    return [{ id: row.id, version: revision.version, name: row.name, match,
+      scoped: ['industries', 'companyTypes', 'personas', 'geography'].some(key => parts(data, key).length > 0),
+      disqualifyingSignals: parts(data, 'disqualifyingSignals'), reviewConditions: parts(data, 'suppressionConditions') }];
+  });
+}
+
+export function prospectExclusionSubject(prospect: {
+  title?: string | null; country?: string | null;
+  company?: { industry?: string | null; country?: string | null; customFields?: unknown } | null;
+}) {
+  const fields = prospect.company?.customFields as { companyType?: unknown } | null | undefined;
+  return { title: prospect.title, geography: prospect.country ?? prospect.company?.country, industry: prospect.company?.industry,
+    companyType: typeof fields?.companyType === 'string' ? fields.companyType : null };
+}
+
+export async function prospectQualificationScore(workspaceId: string, leadId: string, icpId?: string | null) {
+  const icp = icpId ?? (await db().idealCustomerProfile.findFirst({
+    where: { workspaceId, isActive: true }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { id: true },
+  }))?.id;
+  if (!icp) return null;
+  return db().leadScore.findFirst({
+    where: { workspaceId, leadId, icpId: icp, icp: { workspaceId, isActive: true } },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], include: { icp: { select: { version: true, updatedAt: true } } },
   });
 }
 

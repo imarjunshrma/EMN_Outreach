@@ -137,7 +137,7 @@ function Routes() {
         <div className="card mt-3 p-2"><Table head={['Task', 'Provider', 'Model', 'Fallback', 'Fallback model', 'Max tokens', 'Monthly budget $', '']}>
           {AI_TASKS.map((t) => {
             const r = rows.find((x) => x.task === t);
-            const e = edits[t] ?? { provider: r?.provider ?? 'ANTHROPIC', model: r?.model ?? '', useWorkspaceDefault: r?.useWorkspaceDefault ?? false, fallbackProvider: r?.fallbackProvider ?? null, fallbackModel: r?.fallbackModel ?? '', maxOutputTokens: r?.maxOutputTokens ?? 1500, monthlyBudgetUsd: r?.monthlyBudgetUsd ?? '' };
+            const e = edits[t] ?? { provider: r?.provider ?? 'ANTHROPIC', model: r?.model ?? '', useWorkspaceDefault: r?.useWorkspaceDefault ?? false, fallbackEnabled: r?.fallbackEnabled ?? false, fallbackProvider: r?.fallbackProvider ?? null, fallbackModel: r?.fallbackModel ?? '', maxOutputTokens: r?.maxOutputTokens ?? 1500, monthlyBudgetUsd: r?.monthlyBudgetUsd ?? '' };
             const models = modelLists[e.provider as keyof typeof modelLists]?.models;
             const fallbackModels = modelLists[e.fallbackProvider as keyof typeof modelLists]?.models;
             const inheritedProvider = providers.data?.providers.find((p) => p.provider === providers.data?.defaultProvider);
@@ -152,7 +152,7 @@ function Routes() {
                   : models?.length && !customModels[t]
                   ? <Select value={e.model} onChange={(x) => { if (x.target.value === '__custom__') setCustomModels({ ...customModels, [t]: true }); else set('model', x.target.value); }} options={modelChoices(models, e.model)} />
                   : <Input value={e.model} placeholder="Model ID" onChange={(x) => set('model', x.target.value)} />}{!e.useWorkspaceDefault && customModels[t] && <button className="mt-1 text-xs text-brand-700" onClick={() => setCustomModels({ ...customModels, [t]: false })}>Choose from model list</button>}</td>
-                <td className="td"><Select value={e.fallbackProvider ?? ''} onChange={(x) => set('fallbackProvider', x.target.value || null)} options={[{ value: '', label: 'none' }, ...providerChoices]} /></td>
+                <td className="td"><Checkbox label="Allow paid fallback" checked={!!e.fallbackEnabled} onChange={(v) => set('fallbackEnabled', v)} /><Select value={e.fallbackProvider ?? ''} onChange={(x) => set('fallbackProvider', x.target.value || null)} options={[{ value: '', label: 'none' }, ...providerChoices]} /></td>
                 <td className="td">{fallbackModels?.length && !customModels[`${t}-fallback`]
                   ? <Select value={e.fallbackModel ?? ''} onChange={(x) => { if (x.target.value === '__custom__') setCustomModels({ ...customModels, [`${t}-fallback`]: true }); else set('fallbackModel', x.target.value); }} options={modelChoices(fallbackModels, e.fallbackModel ?? '')} />
                   : <Input value={e.fallbackModel ?? ''} placeholder="Fallback model ID" onChange={(x) => set('fallbackModel', x.target.value)} />}{customModels[`${t}-fallback`] && <button className="mt-1 text-xs text-brand-700" onClick={() => setCustomModels({ ...customModels, [`${t}-fallback`]: false })}>Choose from model list</button>}</td>

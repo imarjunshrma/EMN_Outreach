@@ -6,7 +6,9 @@ const pages = {
   'signalwork.example': [
     'Ava Reed is the founder of Signalwork.',
     'Signalwork publishes a weekly podcast about running consulting businesses.',
+    'Signalwork publishes written notes for its podcast episodes.',
   ],
+  'signalwork.example/about': ['Signalwork maintains an archive of consulting podcast episodes.'],
   'ledgerfield.example': [
     'Noah West is the finance director at Ledgerfield.',
     'Ledgerfield supplies accounting software to regional retailers.',
@@ -34,9 +36,9 @@ export function browserE2eAi(name: AiProviderAdapter['name']): AiProviderAdapter
       let data: unknown;
       switch (schemaName) {
         case 'fact_extraction': {
-          const claims = [...user.matchAll(/<document evidenceId="([^"]+)" url="https:\/\/([^/"]+)\/?"[^>]*>([\s\S]*?)<\/document>/g)]
-            .flatMap(([, evidenceId, host, document]) => (pages[host as keyof typeof pages] ?? [])
-              .flatMap((quote, index) => document.includes(quote) ? [{ text: quote, quote, evidenceId, confidence: 1, category: index === 0 ? 'professional_identity' : 'content' }] : []));
+          const claims = [...user.matchAll(/<document evidenceId="([^"]+)" url="https:\/\/([^"]+)"[^>]*>([\s\S]*?)<\/document>/g)]
+            .flatMap(([, evidenceId, host, document]) => (pages[host.replace(/\/$/, '') as keyof typeof pages] ?? [])
+              .flatMap((quote, index) => document.includes(quote) ? [{ text: quote, quote, evidenceId, confidence: 1, category: index === 0 && !host.includes('/about') ? 'professional_identity' : 'content' }] : []));
           data = { summary: claims.map(claim => claim.text).join(' '), industry: null, services: [], audience: null, businessModel: null, claims };
           break;
         }
@@ -47,6 +49,13 @@ export function browserE2eAi(name: AiProviderAdapter['name']): AiProviderAdapter
           });
           const fits = claimIds.length > 0 && user.includes(pages['signalwork.example'][1]);
           const reasons = [{ criterion: 'Founder', met: fits, explanation: fits ? 'The fixture homepage identifies Ava as founder.' : 'The fixture homepage does not identify a founder.', claimIds: fits ? claimIds : [] }];
+          const condition = 'Prospect explicitly requests an unapproved guarantee.';
+          if (user.includes(condition)) {
+            const evidence = user.split(/(?=^- \[)/m).find(block => /^- \[/.test(block) &&
+              /Fixture policy: (rejects|requests) unapproved guarantees/.test(block));
+            const claimId = evidence?.match(/^- \[([\da-f-]{36})\]/)?.[1];
+            if (claimId) reasons.push({ criterion: condition, met: evidence!.includes('requests unapproved guarantees'), explanation: 'Cited synthetic policy statement.', claimIds: [claimId] });
+          }
           data = { score: fits ? 85 : 15, reasons, risks: [], identityAssessment: { status: claimIds.length ? 'VERIFIED' : 'UNKNOWN', evidenceClaimIds: claimIds, reason: 'Synthetic company homepage identity' } };
           break;
         }

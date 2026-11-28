@@ -6,7 +6,8 @@ import { audit, publish, type Actor } from '../core/audit.js';
 import { evaluateCompliance, type LawfulBasisValue } from '../../../shared/src/compliance.js';
 import { verifyPayload } from '../core/crypto.js';
 import type { WorkspaceSettings } from './workspace.js';
-import { getImportExclusions } from './knowledge-import-apply.js';
+import { assessWorkspaceExclusions, isCurrentQualificationScore } from '../../../shared/src/personalization-gates.js';
+import { getImportExclusions, prospectExclusionSubject, prospectQualificationScore } from './knowledge-import-apply.js';
 
 // Suppression list, unsubscribe processing and country rules.
 // Technical safeguards only — not legal advice.
@@ -152,39 +153,24 @@ export async function canContact(workspaceId: string, lead: { id?: string; email
   if (lead.emailNormalized.startsWith('research-only:')) return { allowed: false, reasons: ['No email address has been supplied for this prospect.'] };
   const reasons: string[] = [];
   if (lead.qualificationReview === 'DISQUALIFIED' || lead.qualificationReview === 'NEEDS_REVIEW') reasons.push('held by qualification review');
-  if (opts.icpId) {
-    const score = lead.id && lead.qualificationReview === 'QUALIFIED' && lead.qualificationReviewScoreId
-      ? await db().leadScore.findFirst({
-          where: { workspaceId, leadId: lead.id, icpId: opts.icpId, icp: { isActive: true, workspaceId } },
-          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-          select: { id: true, qualified: true, createdAt: true, icp: { select: { updatedAt: true } } },
-        }) : null;
-    if (!score?.qualified || score.id !== lead.qualificationReviewScoreId || !score.icp || score.createdAt < score.icp.updatedAt) {
-      reasons.push('current campaign ICP qualification requires human review');
-    }
-  }
   const sup = await isSuppressed(workspaceId, lead.emailNormalized);
-  if (!sup.suppressed && lead.id && await db().businessKnowledgeRecord.count({ where: { workspaceId, kind: 'EXCLUSION' } })) {
-    const prospect = await db().lead.findFirst({ where: { workspaceId, id: lead.id }, select: {
-      title: true, company: { select: { industry: true, country: true, customFields: true } },
-    } });
-    const fields = prospect?.company?.customFields as Record<string, unknown> | undefined;
-    const exclusions = await getImportExclusions(workspaceId, {
-      industry: prospect?.company?.industry, companyType: typeof fields?.companyType === 'string' ? fields.companyType : null,
-      title: prospect?.title, geography: lead.country ?? prospect?.company?.country,
-    });
-    const conditional = exclusions.filter(rule => rule.conditions.length > 0);
-    const assessment = conditional.length ? await db().leadScore.findFirst({
-      where: { workspaceId, leadId: lead.id, ...(opts.icpId ? { icpId: opts.icpId } : {}) },
-      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { reasons: true },
+  const hasRules = lead.id && await db().businessKnowledgeRecord.count({ where: { workspaceId, kind: 'EXCLUSION' } });
+  if (lead.id && (opts.icpId || hasRules)) {
+    const prospect = hasRules && !sup.suppressed ? await db().lead.findFirst({
+      where: { workspaceId, id: lead.id },
+      select: { title: true, country: true, company: { select: { industry: true, country: true, customFields: true } } },
     }) : null;
-    const assessed = Array.isArray(assessment?.reasons) ? assessment.reasons : [];
-    for (const exclusion of exclusions) {
-      if (exclusion.match || exclusion.conditions.some(condition => !assessed.some(reason =>
-        reason !== null && typeof reason === 'object' && !Array.isArray(reason) && reason.criterion === condition && reason.met === false))) {
-        reasons.push(`workspace exclusion applies or requires review (${exclusion.name})`);
-      }
-    }
+    const rules = prospect ? await getImportExclusions(workspaceId, prospectExclusionSubject(prospect)) : [];
+    const assessment = await prospectQualificationScore(workspaceId, lead.id, opts.icpId);
+    const current = isCurrentQualificationScore(assessment, rules);
+    const reviewed = current && assessment?.qualified && lead.qualificationReview === 'QUALIFIED' && assessment.id === lead.qualificationReviewScoreId;
+    const decision = assessWorkspaceExclusions(rules, assessment?.reasons, current);
+    if (decision.excluded) reasons.push(`workspace exclusion applies (${decision.excluded.name})`);
+    else if (decision.unknown) reasons.push(`qualification review required (${decision.unknown.name})`);
+    if (!decision.excluded && decision.humanReview && !reviewed) reasons.push(`human qualification review required (${decision.humanReview.name})`);
+    if (opts.icpId && !reviewed) reasons.push('current campaign ICP qualification requires human review');
+  } else if (opts.icpId) {
+    reasons.push('current campaign ICP qualification requires human review');
   }
   if (sup.suppressed) reasons.push(`suppressed (${sup.reason})`);
   if (['UNSUBSCRIBED', 'BOUNCED', 'CUSTOMER', 'DISQUALIFIED', 'NOT_INTERESTED'].includes(lead.status)) reasons.push(`lead status ${lead.status}`);

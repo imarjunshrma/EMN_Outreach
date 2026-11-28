@@ -14,13 +14,13 @@ import type { Personalization } from '../../../shared/src/ai-schemas.js';
 import { checkRuleTriggerTerms, renderOutreachRules, renderRelevantExamples, retrieveRelevantExamples, type OutreachExampleLike } from '../../../shared/src/outreach-brain.js';
 import { filterEligibleServices } from '../../../shared/src/service-eligibility.js';
 import { identityFromScoreReason } from '../../../shared/src/identity.js';
-import { evaluatePersonalizationGates } from '../../../shared/src/personalization-gates.js';
+import { assessWorkspaceExclusions, evaluatePersonalizationGates, isCurrentQualificationScore, qualificationReasons } from '../../../shared/src/personalization-gates.js';
 import { runAi, estimateCallCost, routeLimits } from './ai.js';
 import { effectiveSnapshot, resolveFromSnapshot, renderProfilePrompt, configHash, type AiSnapshot } from './ai-studio.js';
 import { currentProspectReportIds, factCheck, prospectReportScope, runResearch, scoreLead, supportedClaims } from './intelligence.js';
 import { canContact, isSuppressed } from './compliance.js';
 import { readSettings } from './workspace.js';
-import { getImportExclusions } from './knowledge-import-apply.js';
+import { getImportExclusions, prospectExclusionSubject, prospectQualificationScore } from './knowledge-import-apply.js';
 import * as outreachBrain from './outreach-brain.js';
 import { indexMemoryItems, searchMemory, type MemoryItem } from './intelligence-memory.js';
 
@@ -80,8 +80,8 @@ function stripFooter(body: string | null) { return (body ?? '').split('\n\n--\n'
 
 // ------------------------------------------------------------------ evidence
 
-export async function evidenceForLead(workspaceId: string, lead: { id: string; companyId: string | null }, r: ResolvedConfig['research']) {
-  const reportIds = await currentProspectReportIds(workspaceId, lead.id, lead.companyId);
+export async function evidenceForLead(workspaceId: string, lead: { id: string; companyId: string | null }, r: ResolvedConfig['research'], selectedReportIds?: string[]) {
+  const reportIds = selectedReportIds ?? await currentProspectReportIds(workspaceId, lead.id, lead.companyId);
   const claims = await db().researchClaim.findMany({
     where: { workspaceId, status: 'SUPPORTED', category: { not: 'opportunity' }, reportId: { in: reportIds }, evidence: { NOT: { url: { startsWith: 'search:' } } } },
     include: { evidence: { select: { id: true, url: true, title: true, sourceType: true, fetchedAt: true } } },
@@ -100,6 +100,14 @@ export async function evidenceForLead(workspaceId: string, lead: { id: string; c
   }).slice(0, 25);
   const excluded = claims.length - kept.length;
   return { claims: kept, excluded, reportIds: [...new Set(kept.map((c) => c.reportId))] };
+}
+
+function researchReadiness(latest: string | undefined, approved: number, pending: number, minimum: number) {
+  const status = latest === 'FAILED' ? 'FAILED'
+    : approved >= minimum ? 'READY'
+    : latest === 'COMPLETED' && pending > 0 && approved === 0 ? 'AWAITING_REVIEW'
+    : 'INSUFFICIENT';
+  return { status, approved, pending, minimum };
 }
 
 function claimsBlock(claims: Array<{ id: string; text: string; quote: string; category: string; evidence: { url: string; fetchedAt: Date } }>) {
@@ -154,8 +162,48 @@ export interface BuiltContext {
   serviceEligibilityExcluded: Array<{ serviceVersionId: string; eligible: boolean; reason: string }>;
   retrievedKnowledgeIds: string[];
   retrievedExampleIds: string[];
-  qualification: { qualified: boolean; reason: string };
+  qualification: { qualified: boolean; status: 'EXCLUDED' | 'REVIEW_REQUIRED' | 'QUALIFIED' | 'NOT_QUALIFIED'; reason: string };
   identity: { verified: boolean; reason: string; claimIds: string[] };
+}
+
+async function assessProspectQualification(
+  workspaceId: string, lead: LeadWithCompany, icpId: string | undefined,
+  claims: Awaited<ReturnType<typeof evidenceForLead>>['claims'],
+) {
+  const [score, importedExclusions] = await Promise.all([
+    prospectQualificationScore(workspaceId, lead.id, icpId),
+    getImportExclusions(workspaceId, prospectExclusionSubject(lead)),
+  ]);
+  const reasons = qualificationReasons(score?.reasons);
+  const current = isCurrentQualificationScore(score, importedExclusions);
+  const identityReason = reasons.find(reason => reason.criterion === 'professional_identity');
+  const identity = identityFromScoreReason(
+    { firstName: lead.firstName, lastName: lead.lastName, companyName: lead.company?.name },
+    identityReason as { met?: boolean; identityStatus?: string; claimIds?: unknown } | undefined,
+    claims.map(claim => ({ id: claim.id, text: claim.quote, category: claim.category, sourceType: claim.evidence.sourceType })),
+  );
+  const eligibleIds = new Set(claims.map(claim => claim.id));
+  const assessed = reasons.map(reason => ({ ...reason, claimIds: Array.isArray(reason.claimIds)
+    ? reason.claimIds.filter(id => typeof id === 'string' && eligibleIds.has(id)) : [] }));
+  const rules = assessWorkspaceExclusions(importedExclusions, assessed, current);
+  const outcome = reasons.find(reason => reason.criterion === 'qualification_policy_version')?.outcome;
+  const reviewed = lead.qualificationReview === 'QUALIFIED' && lead.qualificationReviewScoreId === score?.id;
+  let status: BuiltContext['qualification']['status'];
+  let reason: string;
+  if (rules.excluded || lead.qualificationReview === 'DISQUALIFIED' || (current && outcome === 'EXCLUDED')) {
+    status = 'EXCLUDED';
+    reason = rules.excluded ? `Workspace exclusion applies: ${rules.excluded.name}.` : 'The prospect is excluded by qualification.';
+  } else if (!current || rules.unknown || (rules.humanReview && !reviewed) || outcome === 'REVIEW_REQUIRED') {
+    status = 'REVIEW_REQUIRED';
+    reason = !current ? 'Run ICP scoring for the current ICP and workspace rules.'
+      : rules.unknown ? `Assess the disqualifying condition for ${rules.unknown.name} against supported evidence.`
+      : rules.humanReview && !reviewed ? `Review and approve qualification for ${rules.humanReview.name}. ${rules.humanReview.reviewConditions.join(' ')}`
+      : 'The current ICP assessment has unresolved qualification criteria.';
+  } else {
+    status = score?.qualified ? 'QUALIFIED' : 'NOT_QUALIFIED';
+    reason = score?.qualified ? 'The current ICP assessment qualifies this prospect.' : 'The prospect did not meet the current ICP criteria.';
+  }
+  return { identity, qualification: { qualified: status === 'QUALIFIED', status, reason }, importedExclusions };
 }
 
 export async function buildContext(workspaceId: string, campaign: Awaited<ReturnType<typeof loadCampaign>>, lead: LeadWithCompany, stepId: string): Promise<BuiltContext> {
@@ -166,24 +214,7 @@ export async function buildContext(workspaceId: string, campaign: Awaited<Return
   const { snapshot, frozen } = await effectiveSnapshot(workspaceId, campaign);
   const resolved = resolveFromSnapshot(snapshot, step, variant, lead);
   const ev = await evidenceForLead(workspaceId, lead, resolved.research);
-  const latestScore = await db().leadScore.findFirst({ where: { workspaceId, leadId: lead.id, ...(snapshot.icp ? { icpId: snapshot.icp.id } : {}), icp: { workspaceId, isActive: true } }, orderBy: { createdAt: 'desc' }, select: { qualified: true, reasons: true } });
-  const scoreReasons = Array.isArray(latestScore?.reasons) ? latestScore.reasons as Array<Record<string, unknown>> : [];
-  const identityReason = scoreReasons.find((r) => r.criterion === 'professional_identity');
-  const identity = identityFromScoreReason(
-    { firstName: lead.firstName, lastName: lead.lastName, companyName: lead.company?.name },
-    identityReason as { met?: boolean; identityStatus?: string; claimIds?: unknown } | undefined,
-    ev.claims.map((c) => ({ id: c.id, text: c.quote, category: c.category, sourceType: c.evidence.sourceType })),
-  );
-  const companyData = lead.company?.customFields as Record<string, unknown> | null | undefined;
-  const importedExclusions = await getImportExclusions(workspaceId, {
-    industry: lead.company?.industry, geography: lead.country ?? lead.company?.country, title: lead.title,
-    companyType: typeof companyData?.companyType === 'string' ? companyData.companyType : null,
-  });
-  const exclusion = importedExclusions.find(rule => rule.match || rule.conditions.some(condition => !scoreReasons.some(reason => reason.criterion === condition && reason.met === false)));
-  const qualification = {
-    qualified: !!latestScore?.qualified && !exclusion,
-    reason: exclusion ? `Workspace exclusion applies or requires qualification review: ${exclusion.name}.` : !latestScore ? 'No lead qualification score exists; run research and qualification first.' : !latestScore.qualified ? 'The latest ICP qualification decision is not QUALIFIED.' : 'The latest ICP qualification decision is QUALIFIED.',
-  };
+  const { identity, qualification, importedExclusions } = await assessProspectQualification(workspaceId, lead, snapshot.icp?.id, ev.claims);
   const report = ev.reportIds.length ? await db().researchReport.findFirst({ where: { id: { in: ev.reportIds } }, orderBy: { completedAt: 'desc' } }) : null;
   const selectedServices = snapshot.selectedServices ?? [];
   const referenceDocuments = snapshot.documents.filter(document => document.usage !== 'CAMPAIGN_PREFERENCE');
@@ -410,8 +441,8 @@ export async function generateForLead(workspaceId: string, campaignId: string, l
 
     if (gates.gates.identity === 'BLOCKED' || gates.gates.qualification === 'BLOCKED') {
       const failures = [
-        ...(gates.gates.identity === 'BLOCKED' ? [{ id: 'verified_identity', label: 'Verified professional identity', detail: ctx.identity.reason }] : []),
-        ...(gates.gates.qualification === 'BLOCKED' ? [{ id: 'icp_qualification', label: 'ICP qualification', detail: ctx.qualification.reason }] : []),
+        ...(gates.gates.identity === 'BLOCKED' ? [{ id: 'verified_identity', label: 'Identity not verified', detail: ctx.identity.reason }] : []),
+        ...(gates.gates.qualification === 'BLOCKED' ? [{ id: 'icp_qualification', label: ctx.qualification.status === 'EXCLUDED' ? 'Excluded' : ctx.qualification.status === 'REVIEW_REQUIRED' ? 'Qualification review required' : 'Not qualified', detail: ctx.qualification.reason }] : []),
       ];
       const reason = `Personalization held: ${failures.map((f) => `${f.label}: ${f.detail}`).join('; ')}`;
       const report = { passed: false, score: 0, checks: failures.map((f) => ({ ...f, status: 'fail' })) };
@@ -670,12 +701,25 @@ export async function leadReview(workspaceId: string, campaignId: string, leadId
   const { snapshot } = await effectiveSnapshot(workspaceId, campaign);
   const research = resolveFromSnapshot(snapshot, null, null).research;
   const ev = await evidenceForLead(workspaceId, lead, research);
-  const reports = await db().researchReport.findMany({ where: { workspaceId, ...prospectReportScope(leadId, lead.companyId) }, orderBy: { createdAt: 'desc' }, take: 5, include: { evidence: { select: { id: true, url: true, title: true, sourceType: true, fetchedAt: true } } } });
+  const { identity, qualification } = await assessProspectQualification(workspaceId, lead, snapshot.icp?.id, ev.claims);
+  const reports = await db().researchReport.findMany({ where: { workspaceId, ...prospectReportScope(leadId, lead.companyId) }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 5, include: { evidence: { select: { id: true, url: true, title: true, sourceType: true, fetchedAt: true } } } });
+  const [pendingClaims, extractionAttempts] = await Promise.all([
+    db().researchClaim.findMany({
+      where: { workspaceId, status: 'NEEDS_REVIEW', reportId: { in: await currentProspectReportIds(workspaceId, lead.id, lead.companyId) } },
+      select: { id: true, reportId: true, text: true, quote: true, evidence: { select: { url: true, title: true } } },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    }),
+    db().aiExecution.findMany({
+      where: { workspaceId, task: 'FACT_EXTRACTION', entityType: 'research_report', entityId: { in: reports.map(report => report.id) } },
+      select: { id: true, entityId: true, provider: true, model: true, status: true, usedFallback: true, errorMessage: true },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    }),
+  ]);
   const cost = await db().aiExecution.aggregate({ where: { workspaceId, campaignId, leadId }, _sum: { costUsd: true } });
   return {
-    lead, steps: (campaign.sequence?.steps ?? []).map((s) => ({ id: s.id, order: s.order, personalizationMode: s.personalizationMode, threadMode: s.threadMode })),
+    lead, identity, qualification, steps: (campaign.sequence?.steps ?? []).map((s) => ({ id: s.id, order: s.order, personalizationMode: s.personalizationMode, threadMode: s.threadMode })),
     personalizations: rows.map((r) => ({ ...r, contentHashMatches: r.status === 'APPROVED' ? r.approvedContentHash === contentHashOf(r) : null })),
-    research: { claims: ev.claims.map((c) => ({ id: c.id, text: c.text, quote: c.quote, category: c.category, confidence: c.confidence, url: c.evidence.url, title: c.evidence.title, fetchedAt: c.evidence.fetchedAt, sourceType: c.evidence.sourceType })), excludedByRules: ev.excluded, reports: reports.map((r) => ({ id: r.id, status: r.status, summary: r.summary, error: r.error, createdAt: r.createdAt, completedAt: r.completedAt, sources: r.evidence })) },
+    research: { readiness: researchReadiness(reports[0]?.status, ev.claims.length, pendingClaims.length, research.minClaims), pendingClaims, claims: ev.claims.map((c) => ({ id: c.id, text: c.text, quote: c.quote, category: c.category, confidence: c.confidence, url: c.evidence.url, title: c.evidence.title, fetchedAt: c.evidence.fetchedAt, sourceType: c.evidence.sourceType })), excludedByRules: ev.excluded, reports: reports.map((r) => ({ id: r.id, leadId: r.leadId, status: r.status, summary: r.summary, error: r.error, createdAt: r.createdAt, completedAt: r.completedAt, sources: r.evidence, extractionAttempts: extractionAttempts.filter(a => a.entityId === r.id) })) },
     aiCostUsd: Number(cost._sum.costUsd ?? 0),
   };
 }
@@ -798,16 +842,33 @@ export const ListSchema = z.object({
 });
 
 export async function listForCampaign(workspaceId: string, campaignId: string, q: z.infer<typeof ListSchema>) {
-  await loadCampaign(workspaceId, campaignId);
+  const campaign = await loadCampaign(workspaceId, campaignId);
   const where: Prisma.LeadPersonalizationWhereInput = { workspaceId, campaignId, ...(q.status ? { status: q.status } : {}), ...(q.stepId ? { stepId: q.stepId } : {}), ...(q.q ? { lead: { OR: [{ emailNormalized: { contains: q.q.toLowerCase() } }, { firstName: { contains: q.q, mode: 'insensitive' } }, { lastName: { contains: q.q, mode: 'insensitive' } }] } } : {}) };
   const [items, total, byStatus, cost] = await Promise.all([
-    db().leadPersonalization.findMany({ where, orderBy: [{ updatedAt: 'desc' }], skip: (q.page - 1) * q.pageSize, take: q.pageSize, select: { id: true, leadId: true, stepId: true, status: true, subject: true, openingLine: true, score: true, qualityPassed: true, quality: true, costUsd: true, costIsEstimate: true, manuallyEdited: true, revision: true, error: true, configHash: true, updatedAt: true, lead: { select: { id: true, email: true, firstName: true, lastName: true, title: true, company: { select: { name: true } } } }, step: { select: { order: true } }, variant: { select: { label: true } } } }),
+    db().leadPersonalization.findMany({ where, orderBy: [{ updatedAt: 'desc' }], skip: (q.page - 1) * q.pageSize, take: q.pageSize, select: { id: true, leadId: true, stepId: true, status: true, subject: true, openingLine: true, score: true, qualityPassed: true, quality: true, costUsd: true, costIsEstimate: true, manuallyEdited: true, revision: true, error: true, configHash: true, updatedAt: true, lead: { select: { id: true, email: true, firstName: true, lastName: true, title: true, companyId: true, company: { select: { name: true } } } }, step: { select: { order: true } }, variant: { select: { label: true } } } }),
     db().leadPersonalization.count({ where }),
     db().leadPersonalization.groupBy({ by: ['status'], where: { workspaceId, campaignId }, _count: { _all: true } }),
     db().aiExecution.aggregate({ where: { workspaceId, campaignId }, _sum: { costUsd: true } }),
   ]);
+  const readiness = new Map<string, ReturnType<typeof researchReadiness>>();
+  if (items.length) {
+    const { snapshot } = await effectiveSnapshot(workspaceId, campaign);
+    const policy = resolveFromSnapshot(snapshot, null, null).research;
+    const leads = new Map(items.map(item => [item.lead.id, item.lead]));
+    await Promise.all([...leads.values()].map(async lead => {
+      const [latest, reportIds] = await Promise.all([
+        db().researchReport.findFirst({ where: { workspaceId, ...prospectReportScope(lead.id, lead.companyId) }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { status: true } }),
+        currentProspectReportIds(workspaceId, lead.id, lead.companyId),
+      ]);
+      const [evidence, pending] = await Promise.all([
+        evidenceForLead(workspaceId, lead, policy, reportIds),
+        db().researchClaim.count({ where: { workspaceId, reportId: { in: reportIds }, status: 'NEEDS_REVIEW' } }),
+      ]);
+      readiness.set(lead.id, researchReadiness(latest?.status, evidence.claims.length, pending, policy.minClaims));
+    }));
+  }
   return {
-    items: items.map((i) => ({ ...i, warnings: ((i.quality as unknown as QualityReport | null)?.checks ?? []).filter((c) => c.status !== 'pass').map((c) => `${c.label}: ${c.detail}`), quality: undefined })),
+    items: items.map((i) => ({ ...i, research: readiness.get(i.leadId), warnings: ((i.quality as unknown as QualityReport | null)?.checks ?? []).filter((c) => c.status !== 'pass').map((c) => `${c.label}: ${c.detail}`), quality: undefined })),
     total,
     summary: { byStatus: Object.fromEntries(byStatus.map((b) => [b.status, b._count._all])), aiCostUsd: Number(cost._sum.costUsd ?? 0) },
   };
@@ -924,13 +985,11 @@ export async function processBatchLead(workspaceId: string, data: { campaignId: 
     if (lead && !(await stopReason(workspaceId, campaign, lead))) {
       await runResearch(workspaceId, { leadId: data.leadId, campaignId: data.campaignId });
       // A draft run should not reset a human-approved qualification used by another campaign.
-      const reviewedScore = lead.qualificationReview === 'QUALIFIED' && lead.qualificationReviewScoreId
-        ? await db().leadScore.findFirst({
-          where: { id: lead.qualificationReviewScoreId, workspaceId, leadId: lead.id, qualified: true,
-            ...(campaign.icpId ? { icpId: campaign.icpId } : {}), icp: { isActive: true } }, select: { id: true },
-        })
-        : null;
-      if (!reviewedScore && (await supportedClaims(workspaceId, data.leadId)).length) await scoreLead(workspaceId, data.leadId, campaign.icpId);
+      const reviewedScore = lead.qualificationReview === 'QUALIFIED'
+        ? await prospectQualificationScore(workspaceId, lead.id, campaign.icpId) : null;
+      const currentReview = reviewedScore?.qualified && reviewedScore.id === lead.qualificationReviewScoreId &&
+        isCurrentQualificationScore(reviewedScore, await getImportExclusions(workspaceId, prospectExclusionSubject(lead)));
+      if (!currentReview && (await supportedClaims(workspaceId, data.leadId)).length) await scoreLead(workspaceId, data.leadId, campaign.icpId);
     }
   }
   for (const stepId of data.stepIds) {

@@ -203,18 +203,33 @@ export async function captureCampaignTaskExecution(workspaceId: string, tasks: A
   return captured;
 }
 
+function fallbackConsent(settings: unknown, task: AiTaskName): string | undefined {
+  return (settings as { paidAiFallbacks?: Record<string, string> } | null)?.paidAiFallbacks?.[task];
+}
+
+function fallbackKey(provider: string, model: string) {
+  return JSON.stringify([provider, model]);
+}
+
 async function resolveCandidates(workspaceId: string, task: AiTaskName): Promise<{ candidates: Candidate[]; maxOutputTokens: number; temperature?: number; budget: number | null }> {
   const providers = await db().aiProvider.findMany({ where: { workspaceId, isEnabled: true } });
   if (providers.length === 0) throw new AppError('PROVIDER_NOT_CONFIGURED', 'No AI provider is configured. Add a provider in AI settings.', 400);
   const route = await db().aiModelRoute.findUnique({ where: { workspaceId_task: { workspaceId, task } } });
   const defaultProviderName = !route || route.useWorkspaceDefault ? await workspaceDefaultProvider(workspaceId) : null;
   const defaultProvider = defaultProviderName ? providers.find((p) => p.provider === defaultProviderName) : undefined;
-  const primary = defaultProvider ?? (route ? providers.find((p) => p.provider === route.provider) : undefined);
+  const primary = defaultProviderName ? defaultProvider : providers.find(p => p.provider === route?.provider);
   const candidates: Candidate[] = [];
   if (primary) candidates.push({ provider: primary.provider, model: defaultProvider ? primary.defaultModel : route?.model ?? primary.defaultModel, fallback: false });
-  const fallback = route?.fallbackProvider ? providers.find((p) => p.provider === route.fallbackProvider) : undefined;
-  if (fallback && route?.fallbackModel && fallback.provider !== primary?.provider) candidates.push({ provider: fallback.provider, model: route.fallbackModel, fallback: true });
-  if (candidates.length === 0) for (const p of providers) candidates.push({ provider: p.provider, model: p.defaultModel, fallback: candidates.length > 0 });
+  const workspace = await db().workspace.findUnique({ where: { id: workspaceId }, select: { settings: true } });
+  const fallback = route?.fallbackProvider && route.fallbackModel &&
+    fallbackConsent(workspace?.settings, task) === fallbackKey(route.fallbackProvider, route.fallbackModel)
+    ? providers.find((p) => p.provider === route.fallbackProvider) : undefined;
+  if (primary && fallback && route?.fallbackModel && fallback.provider !== primary.provider) candidates.push({ provider: fallback.provider, model: route.fallbackModel, fallback: true });
+  if (!candidates.length && !route && !defaultProviderName && providers.length === 1) {
+    const [provider] = providers;
+    candidates.push({ provider: provider.provider, model: provider.defaultModel, fallback: false });
+  }
+  if (!candidates.length) throw new AppError('PROVIDER_NOT_CONFIGURED', 'Select an enabled provider for this AI task.', 400);
   return { candidates, maxOutputTokens: route?.maxOutputTokens ?? defaultOutputTokens(task), temperature: route?.temperature ?? undefined, budget: route?.monthlyBudgetUsd ? Number(route.monthlyBudgetUsd) : null };
 }
 
@@ -249,7 +264,7 @@ export async function runAi<T = unknown>(
   if (!isProspectResearch && frozenCampaign && ['APPROVED', 'RUNNING', 'PAUSED'].includes(frozenCampaign.status) && !rawFrozenTask) throw new AppError('CAMPAIGN_INVALID', `Approved campaign has no frozen ${task} execution configuration; reapprove it before generation`, 409, { reasonCode: 'FROZEN_TASK_CONFIG_MISSING', task });
   const importTask = task === 'KNOWLEDGE_IMPORT_EXTRACTION';
   const capturedRoute = importTask ? opts.importExtractionRoute : undefined;
-  const frozenTask = (capturedRoute ?? rawFrozenTask) as FrozenTaskExecution | null;
+  const frozenTask = (capturedRoute ?? (isProspectResearch ? null : rawFrozenTask)) as FrozenTaskExecution | null;
   const campaignSnapshotId = frozenSnapshot && typeof frozenSnapshot.executionSnapshotId === 'string' ? frozenSnapshot.executionSnapshotId : null;
   if (frozenTask && (frozenTask.task !== task || frozenTask.schemaHash !== createHash('sha256').update(JSON.stringify(jsonSchemaFor(task))).digest('hex'))) {
     if (capturedRoute) throw new AppError('AI_OUTPUT_INVALID', 'The importer extraction schema changed. Start a new import to use the current schema.', 409);
@@ -272,7 +287,10 @@ export async function runAi<T = unknown>(
   }
   const liveRoute = frozenTask ? null : await resolveCandidates(workspaceId, task);
   const candidates: Candidate[] = frozenTask ? frozenTask.candidates.map(({ provider, model, fallback }) => ({ provider, model, fallback })) : liveRoute!.candidates;
-  const maxOutputTokens = frozenTask?.maxOutputTokens ?? liveRoute!.maxOutputTokens;
+  const configuredOutputTokens = frozenTask?.maxOutputTokens ?? liveRoute!.maxOutputTokens;
+  // A Responses API completion includes reasoning tokens as well as the structured result.
+  const maxOutputTokens = task === 'FACT_EXTRACTION' && candidates.some(candidate => candidate.provider === 'OPENAI')
+    ? Math.max(configuredOutputTokens, 3200) : configuredOutputTokens;
   const temperature = frozenTask ? frozenTask.temperature ?? undefined : liveRoute!.temperature;
   const budget = frozenTask ? frozenTask.monthlyBudgetUsd : liveRoute!.budget;
   if (budget !== null && !opts.critical && (await monthSpend(workspaceId, task)) >= budget) {
@@ -306,16 +324,18 @@ export async function runAi<T = unknown>(
       where: { workspaceId, leadId: att.leadId, campaignId: null, task: { in: ['FACT_EXTRACTION', 'LEAD_QUALIFICATION'] } },
       _sum: { costUsd: true },
     }))._sum.costUsd ?? 0);
-    const est = await estimateCallCost(workspaceId, task, prompt.systemPrompt.length + userPrompt.length, Math.min(maxOutputTokens, 1500));
+    const est = await estimateCallCost(workspaceId, task, prompt.systemPrompt.length + userPrompt.length, task === 'FACT_EXTRACTION' ? maxOutputTokens : Math.min(maxOutputTokens, 1500));
     if (spent + est.usd > opts.maxLeadCostUsd) {
       throw new AppError('AI_COST_LIMIT', `AI cost limit per lead reached ($${spent.toFixed(4)} spent + ~$${est.usd.toFixed(4)} estimated > $${opts.maxLeadCostUsd})`, 402, { spentUsd: spent, estimateUsd: est.usd, limitUsd: opts.maxLeadCostUsd });
     }
   }
   const preview = importTask ? null : redactForLog(userPrompt).slice(0, 1500);
   let lastError = 'unknown error';
-  let lastProviderError: ProviderError | null = null;
+  let primaryError: AppError | undefined;
+  const failures: Array<{ provider: string; model: string; fallback: boolean; error: string }> = [];
 
   for (const cand of candidates) {
+    if (cand.fallback && fallbackConsent(ws?.settings, task) !== fallbackKey(cand.provider, cand.model)) continue;
     const prov = await db().aiProvider.findUnique({ where: { workspaceId_provider: { workspaceId, provider: cand.provider } } });
     if (!prov || !prov.isEnabled) continue;
     const apiKey = decryptSecret(prov.encryptedApiKey);
@@ -325,7 +345,7 @@ export async function runAi<T = unknown>(
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
         const frozenBaseUrl = frozenTask?.candidates.find((c) => c.provider === cand.provider && c.model === cand.model)?.baseUrl;
-        const res = await adapter.generateStructured(apiKey, { model: cand.model, system: prompt.systemPrompt, user, jsonSchema, schemaName: task.toLowerCase(), maxOutputTokens, temperature: temperature ?? undefined }, { baseUrl: frozenTask ? frozenBaseUrl ?? undefined : prov.baseUrl });
+        const res = await adapter.generateStructured(apiKey, { model: cand.model, system: prompt.systemPrompt, user, jsonSchema, schemaName: task.toLowerCase(), maxOutputTokens: cand.provider === 'OPENAI' ? maxOutputTokens : configuredOutputTokens, temperature: temperature ?? undefined }, { baseUrl: frozenTask ? frozenBaseUrl ?? undefined : prov.baseUrl });
         const price = await priceFor(cand.provider, cand.model);
         const { cost, priced } = computeCost(price, res.usage);
         const parsed = schema.safeParse(res.data);
@@ -354,11 +374,14 @@ export async function runAi<T = unknown>(
         usage.meter({ workspaceId, metric: 'ai_cost_micro_usd', quantity: Math.round(Number(cost ?? 0) * 1_000_000), key: `ai-cost:${exec.id}` });
         if (parsed.success) return { data: parsed.data as T, executionId: exec.id, provider: cand.provider, model: cand.model };
         lastError = `schema invalid: ${exec.errorMessage}`;
-        lastProviderError = null;
+        failures.push({ provider: cand.provider, model: cand.model, fallback: cand.fallback, error: lastError });
+        primaryError ??= new AppError('AI_OUTPUT_INVALID', `AI task ${task} returned invalid structured data.`, 502);
         user = `${userPrompt}\n\nCONTROLLED SCHEMA REPAIR (one retry only): Your previous JSON response failed validation: ${exec.errorMessage}. Return a corrected complete JSON object. Include every required property exactly as named; never omit a property. Use null for nullable string fields when there is no value, and an empty array when no IDs apply. Follow the JSON Schema supplied with this request and output JSON only.`;
       } catch (e) {
         lastError = (e as Error).message;
-        lastProviderError = e instanceof ProviderError ? e : null;
+        const failure = e instanceof ProviderError ? aiProviderFailure(e) : new AppError('AI_OUTPUT_INVALID', `AI task ${task} failed.`, 502);
+        primaryError ??= failure;
+        failures.push({ provider: cand.provider, model: cand.model, fallback: cand.fallback, error: importTask ? failure.message : redactForLog(lastError).slice(0, 1000) });
         await db().aiExecution.create({
           data: { workspaceId, task, provider: cand.provider, model: cand.model, promptTemplateId: prompt.id, status: 'FAILED', usedFallback: cand.fallback, errorMessage: importTask ? 'Import extraction provider request failed' : redactForLog(lastError).slice(0, 1000), entityType: opts.entity?.type, entityId: opts.entity?.id, campaignSnapshotId, ...att, inputPreview: preview },
         });
@@ -368,7 +391,7 @@ export async function runAi<T = unknown>(
       }
     }
   }
-  if (lastProviderError) throw aiProviderFailure(lastProviderError);
+  if (primaryError) throw new AppError(primaryError.code, primaryError.message, primaryError.status, { attempts: failures });
   throw new AppError('AI_OUTPUT_INVALID', importTask ? 'Import extraction provider could not return valid structured data' : `AI task ${task} failed: ${lastError}`, 502);
 }
 
@@ -534,20 +557,18 @@ export async function providerModels(workspaceId: string, provider: ProviderName
   catch { return { models: [], warning: 'Could not load models. Check the provider connection or enter a model ID manually.' }; }
 }
 
-/** Make sure every task has a route; add the other provider as fallback when both exist. */
+/** Create missing primary routes. Paid fallback requires an explicit route update. */
 export async function ensureDefaultRoutes(workspaceId: string) {
   const providers = await db().aiProvider.findMany({ where: { workspaceId, isEnabled: true }, orderBy: { provider: 'asc' } });
   if (providers.length === 0) return;
   const defaultName = await workspaceDefaultProvider(workspaceId);
   const primary = providers.find((p) => p.provider === defaultName) ?? providers.find((p) => p.provider === 'ANTHROPIC') ?? providers[0];
-  const secondary = providers.find((p) => p.provider !== primary.provider) ?? null;
   for (const task of AI_TASKS) {
     const existing = await db().aiModelRoute.findUnique({ where: { workspaceId_task: { workspaceId, task } } });
     const model = primary.provider === 'ANTHROPIC' && FAST_TASKS.includes(task) ? SUGGESTED_MODELS.ANTHROPIC.fast : primary.defaultModel;
     if (!existing) {
-      await db().aiModelRoute.create({ data: { workspaceId, task, provider: primary.provider, model, maxOutputTokens: defaultOutputTokens(task), useWorkspaceDefault: !!defaultName, fallbackProvider: secondary?.provider ?? null, fallbackModel: secondary?.defaultModel ?? null } });
-    } else if (!existing.fallbackProvider && secondary && secondary.provider !== existing.provider) {
-      await db().aiModelRoute.update({ where: { id: existing.id }, data: { fallbackProvider: secondary.provider, fallbackModel: secondary.defaultModel } });
+      await db().aiModelRoute.create({ data: { workspaceId, task, provider: primary.provider, model, maxOutputTokens: defaultOutputTokens(task), useWorkspaceDefault: !!defaultName } });
+
     }
   }
 }
@@ -557,6 +578,7 @@ export const RouteUpdateSchema = z.object({
   provider: z.enum(AI_PROVIDER_NAMES),
   model: z.string().min(1),
   useWorkspaceDefault: z.boolean().optional(),
+  fallbackEnabled: z.boolean().optional(),
   fallbackProvider: z.enum(AI_PROVIDER_NAMES).nullable().optional(),
   fallbackModel: z.string().nullable().optional(),
   temperature: z.number().min(0).max(2).nullable().optional(),
@@ -566,14 +588,18 @@ export const RouteUpdateSchema = z.object({
 });
 
 export async function listRoutes(workspaceId: string) {
-  const [routes, defaultName] = await Promise.all([
+  const [routes, defaultName, workspace] = await Promise.all([
     db().aiModelRoute.findMany({ where: { workspaceId }, orderBy: { task: 'asc' } }),
     workspaceDefaultProvider(workspaceId),
+    db().workspace.findUnique({ where: { id: workspaceId }, select: { settings: true } }),
   ]);
-  if (!defaultName) return routes;
-  const provider = await db().aiProvider.findUnique({ where: { workspaceId_provider: { workspaceId, provider: defaultName } }, select: { provider: true, defaultModel: true } });
-  if (!provider) return routes;
-  return routes.map(route => route.useWorkspaceDefault ? { ...route, provider: provider.provider, model: provider.defaultModel } : route);
+  const provider = defaultName ? await db().aiProvider.findUnique({ where: { workspaceId_provider: { workspaceId, provider: defaultName } }, select: { provider: true, defaultModel: true } }) : null;
+  return routes.map(route => ({
+    ...route,
+    ...(route.useWorkspaceDefault && provider ? { provider: provider.provider, model: provider.defaultModel } : {}),
+    fallbackEnabled: !!(route.fallbackProvider && route.fallbackModel &&
+      fallbackConsent(workspace?.settings, route.task) === fallbackKey(route.fallbackProvider, route.fallbackModel)),
+  }));
 }
 
 export async function updateRoute(workspaceId: string, input: z.infer<typeof RouteUpdateSchema>, actor: Actor) {
@@ -588,7 +614,19 @@ export async function updateRoute(workspaceId: string, input: z.infer<typeof Rou
     maxInputTokens: input.maxInputTokens ?? null,
     monthlyBudgetUsd: input.monthlyBudgetUsd ?? null,
   };
-  const r = await db().aiModelRoute.upsert({ where: { workspaceId_task: { workspaceId, task: input.task } }, update: data, create: { workspaceId, task: input.task, ...data } });
+  if (input.fallbackEnabled && (!data.fallbackProvider || !data.fallbackModel?.trim())) {
+    throw new AppError('VALIDATION_FAILED', 'Choose a fallback provider and model before enabling paid fallback.', 400);
+  }
+  const r = await db().$transaction(async tx => {
+    const route = await tx.aiModelRoute.upsert({ where: { workspaceId_task: { workspaceId, task: input.task } }, update: data, create: { workspaceId, task: input.task, ...data } });
+    if (input.fallbackEnabled !== undefined) {
+      const consent = input.fallbackEnabled ? fallbackKey(data.fallbackProvider!, data.fallbackModel!) : null;
+      await tx.$executeRaw`UPDATE "Workspace" SET settings = jsonb_set(COALESCE(settings, '{}'::jsonb),
+        '{paidAiFallbacks}', COALESCE(settings->'paidAiFallbacks', '{}'::jsonb) || ${JSON.stringify({ [input.task]: consent })}::jsonb)
+        WHERE id = ${workspaceId}::uuid`;
+    }
+    return route;
+  });
   await audit(workspaceId, actor, 'ai_route.updated', { type: 'ai_route', id: r.id }, { task: input.task, provider: input.provider, model: input.model });
   return r;
 }
