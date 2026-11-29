@@ -61,7 +61,7 @@ function AiSettingsInner() {
       {shown === 'queue' && owner.allowed && <AiQueue />}
       {shown === 'routes' && <Routes />}
       {shown === 'prompts' && <Prompts />}
-      {shown === 'logs' && <Logs />}
+      {shown === 'logs' && <Logs campaignId={params.get('campaignId') ?? undefined} />}
       {shown === 'prices' && <Prices />}
     </>
   );
@@ -128,7 +128,7 @@ function Routes() {
   const providerChoices = (providers.data?.providers ?? []).map((p) => ({ value: p.provider, label: AI_PROVIDERS.find(([id]) => id === p.provider)?.[1] ?? p.provider }));
   const [edits, setEdits] = useState<Record<string, any>>({});
   const [customModels, setCustomModels] = useState<Record<string, boolean>>({});
-  const save = useWsMutation<string>((task) => ({ path: '/ai/routes', method: 'PUT', body: { task, ...edits[task], monthlyBudgetUsd: edits[task].monthlyBudgetUsd === '' || edits[task].monthlyBudgetUsd === null ? null : Number(edits[task].monthlyBudgetUsd) } }), { success: 'Route saved' });
+  const save = useWsMutation<{ task: string; edit: Record<string, any> }>(({ task, edit }) => ({ path: '/ai/routes', method: 'PUT', body: { task, ...edit, monthlyBudgetUsd: edit.monthlyBudgetUsd === '' || edit.monthlyBudgetUsd === null ? null : Number(edit.monthlyBudgetUsd) } }), { success: 'Route saved' });
   return (
     <QueryView q={q} isEmpty={(d) => d.length === 0} empty={<Notice>Add an AI provider first; default routes are created automatically.</Notice>}>
       {(rows) => (
@@ -158,7 +158,7 @@ function Routes() {
                   : <Input value={e.fallbackModel ?? ''} placeholder="Fallback model ID" onChange={(x) => set('fallbackModel', x.target.value)} />}{customModels[`${t}-fallback`] && <button className="mt-1 text-xs text-brand-700" onClick={() => setCustomModels({ ...customModels, [`${t}-fallback`]: false })}>Choose from model list</button>}</td>
                 <td className="td w-24"><Input type="number" value={e.maxOutputTokens} onChange={(x) => set('maxOutputTokens', Number(x.target.value))} /></td>
                 <td className="td w-28"><Input type="number" value={e.monthlyBudgetUsd ?? ''} onChange={(x) => set('monthlyBudgetUsd', x.target.value)} /></td>
-                <td className="td"><Button variant="secondary" disabled={!e.model} onClick={() => { setEdits({ ...edits, [t]: e }); save.mutate(t); }}>Save</Button></td>
+                <td className="td"><Button variant="secondary" disabled={!e.model} onClick={() => save.mutate({ task: t, edit: e })}>Save</Button></td>
               </tr>
             );
           })}
@@ -203,11 +203,12 @@ function Prompts() {
   );
 }
 
-function Logs() {
+function Logs({ campaignId }: { campaignId?: string }) {
   const [f, setF] = useState({ task: '', status: '', page: 1 });
-  const q = useWsQuery<Paged<any>>(`/ai/executions${qs({ ...f, pageSize: 30 })}`);
+  const q = useWsQuery<Paged<any>>(`/ai/executions${qs({ ...f, campaignId, pageSize: 30 })}`);
   return (
     <>
+      {campaignId && <p className="mb-3 text-sm">Executions recorded for this campaign.</p>}
       <div className="mb-3 flex gap-2"><Select className="w-64" value={f.task} onChange={(e) => setF({ ...f, task: e.target.value, page: 1 })} options={[{ value: '', label: 'All tasks' }, ...AI_TASKS.map((t) => ({ value: t, label: t }))]} /><Select className="w-48" value={f.status} onChange={(e) => setF({ ...f, status: e.target.value, page: 1 })} options={[{ value: '', label: 'All statuses' }, ...['SUCCEEDED', 'FAILED', 'SCHEMA_INVALID', 'BLOCKED'].map((s) => ({ value: s, label: s }))]} /></div>
       <QueryView q={q}>
         {(d) => (

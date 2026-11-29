@@ -19,7 +19,7 @@ import { getAuth, markNeedsReauth } from './accounts.js';
 import { readSettings, unsubscribeToken } from './workspace.js';
 import { factCheck, generateEmail, leadVars } from './intelligence.js';
 import { emitEvent } from './automation.js';
-import { variantSeedFor, contentHashOf, createBatch, WAITING_MARKER } from './personalization.js';
+import { variantSeedFor, contentHashOf, createBatch, cancelPreparationBatches, WAITING_MARKER } from './personalization.js';
 import { buildSnapshot } from './ai-studio.js';
 import { CampaignAiOverridesSchema } from '../../../shared/src/ai-studio.js';
 import { captureCampaignTaskExecution } from './ai.js';
@@ -305,22 +305,31 @@ async function assertHash(workspaceId: string, id: string) {
 }
 
 /** Preparation uses the personalization queue and never enrolls a prospect or schedules delivery. */
-export async function activatePreparation(workspaceId: string, id: string, actor: Actor) {
+export async function activatePreparation(workspaceId: string, id: string, actor: Actor, autonomous = false, afterLeadId?: string, previousBatchId?: string) {
   const release = await acquireLock(`campaign:prepare:${id}`, 300_000);
   if (!release) throw new AppError('CONFLICT', 'Campaign preparation is already being queued', 409);
   try {
     const campaign = await getCampaignOr404(workspaceId, id);
+    if (previousBatchId) {
+      const latest = await db().personalizationBatch.findFirst({
+        where: { workspaceId, campaignId: id, options: { path: ['prepareProspects'], equals: true } },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { id: true, status: true },
+      });
+      if (campaign.status !== 'PREPARING' || latest?.id !== previousBatchId || latest.status !== 'COMPLETED') {
+        return { skipped: true };
+      }
+    }
     if (!['DRAFT', 'PREPARING'].includes(campaign.status)) throw new AppError('CAMPAIGN_STATE', 'Only draft campaigns can activate preparation', 409);
     await (await import('./billing.js')).assertEntitled(workspaceId, 'active');
-    const changed = await db().campaign.updateMany({ where: { workspaceId, id, status: campaign.status }, data: { status: 'PREPARING' } });
+    const changed = await db().campaign.updateMany({ where: { workspaceId, id, status: campaign.status }, data: { status: 'PREPARING', pausedAt: null, pauseReason: null } });
     if (!changed.count) throw new AppError('CONFLICT', 'Campaign state changed', 409);
     try {
-      const batch = await createBatch(workspaceId, id, { force: false, onlyMissing: true }, actor, { prepareProspects: true });
+      const batch = await createBatch(workspaceId, id, { force: false, onlyMissing: true }, actor, { prepareProspects: true, autonomous, afterLeadId });
       await audit(workspaceId, actor, 'campaign.preparation_activated', { type: 'campaign', id }, { batchId: batch.batchId });
       await publish(workspaceId, 'campaign.updated', { campaignId: id });
       return { status: 'PREPARING', ...batch };
     } catch (error) {
-      if (campaign.status === 'DRAFT') await db().campaign.updateMany({ where: { workspaceId, id, status: 'PREPARING' }, data: { status: 'DRAFT' } });
+      if (campaign.status === 'DRAFT') await db().campaign.updateMany({ where: { workspaceId, id, status: 'PREPARING' }, data: { status: 'DRAFT', pausedAt: campaign.pausedAt, pauseReason: campaign.pauseReason } });
       throw error;
     }
   } finally {
@@ -346,10 +355,18 @@ export async function startCampaign(workspaceId: string, id: string, actor: Acto
 export async function pauseCampaign(workspaceId: string, id: string, reason: string, actor: Actor) {
   const c = await getCampaignOr404(workspaceId, id);
   if (c.status === 'PREPARING') {
-    const changed = await db().campaign.updateMany({ where: { id, workspaceId, status: 'PREPARING' }, data: { status: 'DRAFT' } });
-    if (!changed.count) throw new AppError('CONFLICT', 'Campaign state changed', 409);
-    await audit(workspaceId, actor, 'campaign.preparation_stopped', { type: 'campaign', id });
-    return { status: 'DRAFT' };
+    const release = await acquireLock(`campaign:prepare:${id}`, 300_000);
+    if (!release) throw new AppError('CONFLICT', 'Preparation is being queued. Try pausing again shortly.', 409);
+    try {
+      await db().$transaction(async tx => {
+        const changed = await tx.campaign.updateMany({ where: { id, workspaceId, status: 'PREPARING' }, data: { status: 'DRAFT', pausedAt: new Date(), pauseReason: 'AI preparation paused' } });
+        if (!changed.count) throw new AppError('CONFLICT', 'Campaign state changed', 409);
+        await cancelPreparationBatches(tx, workspaceId, id);
+      });
+      await audit(workspaceId, actor, 'campaign.preparation_stopped', { type: 'campaign', id });
+      await publish(workspaceId, 'campaign.updated', { campaignId: id });
+      return { status: 'DRAFT' };
+    } finally { await release(); }
   }
   if (c.status !== 'RUNNING') throw new AppError('CAMPAIGN_STATE', 'Only active campaigns can be paused', 409);
   await db().campaign.update({ where: { id }, data: { status: 'PAUSED', pausedAt: new Date(), pauseReason: reason } });
@@ -1274,10 +1291,22 @@ export const TestEmailSchema = z.object({ leadId: z.string().uuid(), stepOrder: 
  * Send one rendered step to a workspace member's own address. Never to prospects, never counted as a
  * campaign send, no tracking. Restricting the recipient to members stops "test" from becoming a bypass.
  */
+export async function workspaceCampaignDeliveryEnabled(workspaceId: string) {
+  const workspace = await db().workspace.findUniqueOrThrow({ where: { id: workspaceId }, select: { settings: true } });
+  const settings = readSettings(workspace.settings);
+  return settings.automaticCampaignSending && !settings.emergencyPause;
+}
+
+export async function assertManualCampaignDelivery(workspaceId: string, campaign: { status: string; pauseReason: string | null }) {
+  if (campaign.status === 'PREPARING' || (campaign.status === 'DRAFT' && campaign.pauseReason === 'AI preparation paused') || !await workspaceCampaignDeliveryEnabled(workspaceId)) {
+    throw new AppError('CAMPAIGN_STATE', 'Campaign email sending is off.', 409);
+  }
+}
+
 export async function sendTestEmail(workspaceId: string, id: string, input: z.infer<typeof TestEmailSchema>, actor: Actor) {
   blockBrowserE2eDelivery('campaign.test-send');
   const c = await getCampaign(workspaceId, id);
-  if (c.status === 'PREPARING') throw new AppError('CAMPAIGN_STATE', 'Campaign email sending is off', 409);
+  await assertManualCampaignDelivery(workspaceId, c);
   const to = input.to.toLowerCase();
   const member = await db().workspaceMember.findFirst({ where: { workspaceId, user: { email: to } } });
   if (!member) throw new AppError('FORBIDDEN', 'Test emails can only be sent to the email address of a member of this workspace', 403);

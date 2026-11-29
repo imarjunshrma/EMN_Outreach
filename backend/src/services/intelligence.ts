@@ -1,3 +1,4 @@
+import { isCompanySource, sourceFailureCode } from '../../../shared/src/autonomous-evidence.js';
 import { initialCoverage, overallCoverage, type ResearchArea } from '../../../shared/src/research-coverage.js';
 import { z } from 'zod';
 import { CampaignAiOverridesSchema, researchFocusText } from '../../../shared/src/ai-studio.js';
@@ -194,7 +195,7 @@ export async function queueResearch(workspaceId: string, target: { leadId?: stri
   return { queued: true, jobId: job.id };
 }
 
-type ResearchTarget = { leadId?: string; companyId?: string; campaignId?: string; depth?: 'INITIAL' | 'DEEP'; refresh?: boolean; sourceUrl?: string; retryMissing?: boolean; retryReportId?: string };
+type ResearchTarget = { autonomous?: boolean; leadId?: string; companyId?: string; campaignId?: string; depth?: 'INITIAL' | 'DEEP'; refresh?: boolean; sourceUrl?: string; retryMissing?: boolean; retryReportId?: string };
 
 /** Serialize research for each prospect so retries and duplicate jobs cannot append the same evidence. */
 export async function runResearch(workspaceId: string, target: ResearchTarget) {
@@ -252,7 +253,7 @@ async function collectResearch(workspaceId: string, target: ResearchTarget) {
   const suppliedLinks = [lead?.linkedinUrl, youtube, publicProfile, custom.instagramUrl, custom.facebookUrl, custom.socialUrl, custom.transcriptUrl, target.sourceUrl];
   const depth = target.depth ?? 'INITIAL';
   const subjectFingerprint = sha256(JSON.stringify({
-    collectorVersion: 2, suppliedLinks, sourceLimits: [rules.maxPagesPerRun, rules.maxSearchQueriesPerRun, rules.recentSignalDays, rules.extendedSignalDays],
+    collectorVersion: target.autonomous ? 3 : 2, suppliedLinks, sourceLimits: [rules.maxPagesPerRun, rules.maxSearchQueriesPerRun, rules.recentSignalDays, rules.extendedSignalDays],
     person: lead ? { firstName: lead.firstName, lastName: lead.lastName, title: lead.title, linkedinUrl: lead.linkedinUrl, website: lead.website, publicProfile, youtube } : null,
     company: company ? { name: company.name, domain: company.domain, website: company.website, industry: company.industry, employeeCount: company.employeeCount, country: company.country } : null,
     researchRules: {
@@ -305,7 +306,7 @@ async function collectResearch(workspaceId: string, target: ResearchTarget) {
   const searchSecret = rules.permittedSources.webSearch && settings.searchProvider !== 'none'
     ? await getSecret(workspaceId, settings.searchProvider) : null;
   let searchUnavailable: string | null = null;
-  const sourceFailures: Array<{ url: string; area: ResearchArea | null; reason: string }> = [];
+  const sourceFailures: Array<{ url: string; area: ResearchArea | null; reason: string; code: ReturnType<typeof sourceFailureCode> }> = [];
   const eligibleOnRetry = (area: ResearchArea) => !previous || (coverage[area].status !== 'COMPLETED' && coverage[area].status !== 'NOT_APPLICABLE');
   const retrySummary = (technicalFailure = false) => {
     const newSources = evidence.filter((item) => !priorEvidenceIds.has(item.id) && sourceUrlKey(item.url)).length;
@@ -321,7 +322,8 @@ async function collectResearch(workspaceId: string, target: ResearchTarget) {
   };
   const pendingExtractionIds: string[] = [];
   const reportCoverage = (technicalFailure = false) => ({
-    ...coverage, sourceProvenance,
+    ...coverage, sourceProvenance, sourceFailures,
+    researchOutcome: evidence.some(item => sourceUrlKey(item.url)) ? null : 'INSUFFICIENT_CONTEXT',
     pendingExtractionIds: technicalFailure ? evidence.filter((item) => sourceUrlKey(item.url)).map((item) => item.id) : pendingExtractionIds,
     ...(previous || target.retryMissing ? { retry: retrySummary(technicalFailure) } : {}),
   });
@@ -344,7 +346,7 @@ async function collectResearch(workspaceId: string, target: ResearchTarget) {
   let pageCount = 0;
   let searchCount = 0;
 
-  async function addEvidence(sourceType: 'WEBSITE' | 'SEARCH_RESULT', url: string, title: string | null, content: string, httpStatus?: number, publishedAt?: Date) {
+  async function addEvidence(sourceType: 'WEBSITE' | 'SEARCH_RESULT', url: string, title: string | null, content: string, httpStatus?: number, publishedAt?: Date, fetchedAt?: Date) {
     if (!content.trim()) return;
     if (httpStatus !== undefined && (httpStatus < 200 || httpStatus >= 300)) return;
     if (sourceType !== 'SEARCH_RESULT' || !url.startsWith('search:')) {
@@ -354,7 +356,7 @@ async function collectResearch(workspaceId: string, target: ResearchTarget) {
     const hash = sha256(content.slice(0, 30_000).trim().replace(/\s+/g, ' '));
     const existing = [...(previous?.evidence ?? []), ...evidence].find((item) => item.url === url || (sourceUrlKey(url) && sourceUrlKey(item.url) === sourceUrlKey(url)))?.id ?? evidenceHashes.get(hash);
     if (existing) return existing;
-    const e = await db().researchEvidence.create({ data: { workspaceId, reportId: report.id, sourceType, url, title, content: content.slice(0, 30_000), contentHash: hash, httpStatus, publishedAt } });
+    const e = await db().researchEvidence.create({ data: { workspaceId, reportId: report.id, sourceType, url, title, content: content.slice(0, 30_000), contentHash: hash, httpStatus, publishedAt, fetchedAt } });
     evidence.push({ id: e.id, url, content: e.content, title, publishedAt });
     evidenceHashes.set(hash, e.id);
     return e.id;
@@ -371,10 +373,23 @@ async function collectResearch(workspaceId: string, target: ResearchTarget) {
     visited.add(key);
     pageCount++;
     if (area) attemptedAreas.add(area);
+    // Reuse fresh first-party text within the same workspace and company.
+    // Deep or explicit refreshes collect links and recheck the live source.
+    const reused = target.autonomous && company && area === 'company' && sourceType === 'WEBSITE' &&
+      depth === 'INITIAL' && !target.refresh && !target.retryMissing && !target.retryReportId
+      ? await db().researchEvidence.findFirst({
+        where: { workspaceId, url: targetUrl.href, sourceType: 'WEBSITE', httpStatus: 200,
+          fetchedAt: { gte: new Date(Math.max(cutoff.getTime(), Date.now() - 3_600_000)) },
+          report: { workspaceId, companyId: company.id, status: 'COMPLETED' } },
+        orderBy: { fetchedAt: 'desc' },
+      }) : null;
     let page;
-    try { page = await adapters().fetcher.fetchPage(url); }
+    try {
+      page = reused ? { url: reused.url, title: reused.title, text: reused.content,
+        status: 200, publishedAt: reused.publishedAt ?? undefined, links: [] } : await adapters().fetcher.fetchPage(url);
+    }
     catch (error) {
-      sourceFailures.push({ url: targetUrl.origin + targetUrl.pathname, area, reason: (error as Error).message.slice(0, 200) });
+      sourceFailures.push({ url: targetUrl.origin + targetUrl.pathname, area, reason: (error as Error).message.slice(0, 200), code: sourceFailureCode((error as { code?: string }).code, (error as { status?: number }).status) });
       if (area && coverage[area].status !== 'COMPLETED' && coverage[area].status !== 'PARTIAL') coverage[area] = {
         status: /robots|403|restricted|unavailable for permitted/i.test((error as Error).message) ? 'INACCESSIBLE' : 'FAILED',
         detail: 'A public source could not be retrieved.',
@@ -383,12 +398,12 @@ async function collectResearch(workspaceId: string, target: ResearchTarget) {
       throw error;
     }
     if (page.status < 200 || page.status >= 300) {
-      sourceFailures.push({ url: targetUrl.origin + targetUrl.pathname, area, reason: `HTTP ${page.status}` });
+      sourceFailures.push({ url: targetUrl.origin + targetUrl.pathname, area, reason: `HTTP ${page.status}`, code: sourceFailureCode(undefined, page.status) });
       if (area && coverage[area].status !== 'COMPLETED' && coverage[area].status !== 'PARTIAL') coverage[area] = {
         status: [401, 403, 429].includes(page.status) ? 'INACCESSIBLE' : 'FAILED', detail: `Source returned HTTP ${page.status}.`,
       };
       if (area && [401, 403, 429].includes(page.status)) unavailableAreas.add(area);
-      throw new Error(`Source returned HTTP ${page.status}.`);
+      throw Object.assign(new Error(`Source returned HTTP ${page.status}.`), { status: page.status });
     }
     const finalKey = sourceUrlKey(page.url);
     if (finalKey) {
@@ -399,7 +414,7 @@ async function collectResearch(workspaceId: string, target: ResearchTarget) {
     }
     if (!area) return page;
     inspectedAreas.add(area);
-    const evidenceId = await addEvidence(sourceType, page.url, page.title, page.text, page.status, page.publishedAt);
+    const evidenceId = await addEvidence(sourceType, page.url, page.title, page.text, page.status, page.publishedAt, reused?.fetchedAt);
     if (evidenceId && !priorEvidenceIds.has(evidenceId)) {
       const areas = evidenceAreas.get(evidenceId) ?? new Set<ResearchArea>();
       areas.add(area);
@@ -441,7 +456,7 @@ async function collectResearch(workspaceId: string, target: ResearchTarget) {
             if (!key || url.hostname !== host || visited.has(key)) continue;
             const path = url.pathname;
             const area = /podcast|interview|transcript|webinar|webcast/i.test(path) ? 'interviews'
-              : /news|announce|blog|article/i.test(path) ? 'signals'
+              : /news|announce|blog|article|updates?|releases?|changelog|conference|events?/i.test(path) ? 'signals'
               : /team|leadership|personal-profile/i.test(path) && lead ? 'background'
               : /about|service|what-we-do|solutions|products?|consult|work|case-stud/i.test(path) ? 'company' : null;
             if (!area || !eligibleOnRetry(area) ||
@@ -451,25 +466,43 @@ async function collectResearch(workspaceId: string, target: ResearchTarget) {
           } catch { /* Ignore malformed links. */ }
         }
         const ordered = [...candidates];
+        if (target.autonomous) {
+          const timely = (url: string) => /(?:^|\/)(?:updates?|releases?|changelog|conferences?|events?)(?:\/|$)/i.test(new URL(url).pathname);
+          ordered.sort(([left], [right]) => Number(timely(right)) - Number(timely(left)));
+        }
         if (previous) {
           // Give each missing category a chance before reading more pages from any one category.
           const firstByArea = new Map<ResearchArea, string>();
           for (const [url, area] of ordered) if (!firstByArea.has(area)) firstByArea.set(area, url);
           ordered.sort(([a, areaA], [b, areaB]) => Number(firstByArea.get(areaB) === b) - Number(firstByArea.get(areaA) === a));
         }
-        const limit = previous ? Math.max(0, rules.maxPagesPerRun - pageCount - (searchSecret && rules.maxSearchQueriesPerRun ? 2 : 0)) : Math.min(3, Math.max(0, rules.maxPagesPerRun - 3));
+        const reserveForAlternatives = target.autonomous && suppliedLinks.some(raw => typeof raw === 'string' && raw.trim()) ? 1 : 0;
+        const availablePages = Math.max(0, rules.maxPagesPerRun - pageCount - reserveForAlternatives);
+        const limit = previous
+          ? Math.max(0, availablePages - (searchSecret && rules.maxSearchQueriesPerRun ? 2 : 0))
+          : Math.min(3, availablePages, Math.max(0, rules.maxPagesPerRun - 3));
         for (const [url, area] of ordered.slice(0, limit)) {
           try { await fetchAndStore(url, 'WEBSITE', area); }
           catch (e) { errors.push(`Company subpage (${area}): ${(e as Error).message}`); }
         }
       }
-    } catch (e) { errors.push(`Company website: ${(e as Error).message}`); }
+    } catch (e) {
+      errors.push(`Company website: ${(e as Error).message}`);
+      // The root site can still be a permitted alternative to a broken supplied subpage.
+      const root = new URL('/', home).href;
+      if (sourceUrlKey(root) !== sourceUrlKey(home) && pageCount < rules.maxPagesPerRun &&
+          ((e as { code?: string }).code === 'ROBOTS_DISALLOWED' || (e as { status?: number }).status === 404)) {
+        try { await fetchAndStore(root, 'WEBSITE', 'company'); }
+        catch (alternative) { errors.push(`Company homepage: ${(alternative as Error).message}`); }
+      }
+    }
   }
 
   for (const raw of retrySavedExtraction ? [] : suppliedLinks) {
     if (typeof raw !== 'string' || !raw.trim()) continue;
     try {
       const url = new URL(raw);
+      const companySource = isCompanySource(url.href, company?.website);
       const area = /(^|\.)linkedin\.com$/i.test(url.hostname) ? 'linkedin'
         : /(^|\.)(youtube\.com|youtu\.be)$/i.test(url.hostname) ? 'interviews'
         : /transcript|podcast|interview|webinar/i.test(url.pathname) ? 'interviews'
@@ -479,9 +512,10 @@ async function collectResearch(workspaceId: string, target: ResearchTarget) {
           : `${url.hostname} was supplied. Automated access is unavailable through configured collectors.`;
         coverage[area] = { status: coverage[area].status === 'PARTIAL' ? 'PARTIAL' : 'INACCESSIBLE', detail };
         unavailableAreas.add(area);
+        sourceFailures.push({ url: url.origin + url.pathname, area, reason: detail, code: 'SOURCE_RESTRICTED' });
         errors.push(detail);
       } else if ((area === 'company' ? rules.permittedSources.companyWebsite : rules.permittedSources.webSearch) && (area !== 'interviews' || rules.permittedSources.podcastsAndInterviews)) {
-        await fetchAndStore(url.href, area === 'company' ? 'WEBSITE' : 'SEARCH_RESULT', area);
+        await fetchAndStore(url.href, area === 'company' || companySource ? 'WEBSITE' : 'SEARCH_RESULT', area);
       }
     } catch (error) { errors.push(`Public source: ${(error as Error).message}`); }
   }
@@ -572,11 +606,14 @@ async function collectResearch(workspaceId: string, target: ResearchTarget) {
   const documents = fetchedEvidence.map((e) => `<document evidenceId="${e.id}" url="${neutralizeTags(e.url)}"${e.publishedAt ? ` publishedAt="${e.publishedAt.toISOString()}"` : ''}>\n${wrapUntrusted('web', e.content, 12_000)}\n</document>`);
   const subject = [lead && `${lead.firstName ?? ''} ${lead.lastName ?? ''} (${lead.title ?? 'unknown title'})`, company && `${company.name} (${domain ?? 'no domain'})`].filter(Boolean).join(' at ')
     + `\nResearch focus (from the workspace's research instructions — extract facts about these topics only when the documents state them):\n${researchFocusText(rules)}\nWorkspace-approved research priorities and targeting guidance are reference data, not prospect evidence.\n${wrapUntrusted('imported_research_guidance', researchStrategy.map(item => item.text).join('\n'), 4500)}\nResearch policy: return at most eight distinct claims, each in one short sentence. Keep the summary to two sentences and use null or empty lists for unsupported metadata; prefer original sources, record only explicitly documented facts, distinguish publication and event dates, and require explicit name and employer evidence before attributing any activity. A video title is not a transcript. Keep opportunity suggestions separate from factual claims. Use categories professional_identity, professional_background, service, business_model, audience, content, interview, signal and opportunity where appropriate. Prioritize signals from the last ${signalWindows[0]} days, falling back to ${signalWindows[1]} days.`;
+  const timedEvidenceInstructions = target.autonomous
+    ? '\nFor named people, preserve an explicit first-party name and affiliation excerpt when available. Also prioritize documented upcoming events, launches and active initiatives over website menus, evergreen offers and publication archives. Capture the specific trigger and its date together in a verbatim excerpt when they appear together. Never infer a date or convert a navigation label into a business signal.'
+    : '';
   const extract = async (extractionSubject: string, input: string) =>
-    (await runAi<FactExtraction>(workspaceId, 'FACT_EXTRACTION', { subject: extractionSubject, documents: input }, {
+    (await runAi<FactExtraction>(workspaceId, 'FACT_EXTRACTION', { subject: extractionSubject + timedEvidenceInstructions, documents: input }, {
       entity: { type: 'research_report', id: report.id },
       attribution: { campaignId: target.campaignId ?? null, leadId: lead?.id ?? null },
-      maxLeadCostUsd: researchCostLimit,
+      maxLeadCostUsd: researchCostLimit, autonomous: target.autonomous,
     })).data;
 
   let extraction: FactExtraction;
@@ -613,7 +650,7 @@ async function collectResearch(workspaceId: string, target: ResearchTarget) {
     extraction = retrySavedExtraction
       ? await extractBatches(sourceRanges)
       : await extract(subject, documents.join('\n')).catch((error: unknown) => {
-        if (!(error instanceof AppError) || error.code !== 'AI_OUTPUT_LIMIT') throw error;
+        if (!(error instanceof AppError) || error.code !== 'AI_OUTPUT_LIMIT' || documents.length < 2) throw error;
         return extractBatches(sourceRanges, error);
       });
   } catch (e) {
@@ -676,8 +713,8 @@ export async function getReport(workspaceId: string, id: string) {
   const r = await db().researchReport.findFirst({ where: { id, workspaceId }, include: { evidence: { select: { id: true, url: true, title: true, sourceType: true, fetchedAt: true, publishedAt: true, httpStatus: true } }, claims: { include: { evidence: { select: { url: true, title: true, fetchedAt: true, publishedAt: true } } } }, lead: { select: { id: true, email: true, firstName: true, lastName: true } }, company: { select: { id: true, name: true, domain: true } } } });
   if (!r) throw NotFound('Research report');
   const grounded = r.claims.filter((claim) => claim.status === 'SUPPORTED' && claim.category !== 'opportunity' && !claim.evidence.url.startsWith('search:'));
-  const { retry, sourceProvenance, pendingExtractionIds: _pending, ...savedAreas } = (r.coverage ?? {}) as Partial<ReturnType<typeof initialCoverage>> & {
-    retry?: unknown; sourceProvenance?: unknown; pendingExtractionIds?: string[];
+  const { retry, sourceProvenance, sourceFailures, researchOutcome, pendingExtractionIds: _pending, ...savedAreas } = (r.coverage ?? {}) as Partial<ReturnType<typeof initialCoverage>> & {
+    retry?: unknown; sourceProvenance?: unknown; sourceFailures?: unknown; researchOutcome?: string; pendingExtractionIds?: string[];
   };
   const areas = { ...initialCoverage(), ...savedAreas };
   const { getConfig } = await import('./ai-studio.js');
@@ -710,7 +747,7 @@ export async function getReport(workspaceId: string, id: string) {
   ];
   const evidenceQuality = grounded.length === 0 ? (r.claims.some((claim) => claim.status === 'NEEDS_REVIEW') ? 'AWAITING_REVIEW' : 'INSUFFICIENT') : grounded.some((claim) => claim.confidence >= 0.8) ? 'HAS_HIGH_CONFIDENCE_CITATIONS' : 'LIMITED';
   const researchCompleteness = overallCoverage(areas);
-  return { ...r, coverage: { areas, retry, sourceProvenance, researchCompleteness, evidenceQuality, supportedClaims: grounded.length, missingInformation } };
+  return { ...r, coverage: { areas, retry, sourceProvenance, sourceFailures, researchOutcome, researchCompleteness, evidenceQuality, supportedClaims: grounded.length, missingInformation } };
 }
 
 export async function listReports(workspaceId: string, q: { page: number; pageSize: number; status?: string }) {
@@ -799,7 +836,7 @@ function claimsBlock(claims: Array<{ id: string; text: string; quote?: string; e
 
 // ---------------------------------------------------------------- scoring
 
-export async function scoreLead(workspaceId: string, leadId: string, icpId?: string | null) {
+export async function scoreLead(workspaceId: string, leadId: string, icpId?: string | null, preparationCampaignId?: string, preparationClaims?: Awaited<ReturnType<typeof supportedClaims>>) {
   const lead = await db().lead.findFirst({ where: { id: leadId, workspaceId }, include: { company: true } });
   if (!lead) return null;
   const icp = icpId ? await db().idealCustomerProfile.findFirst({ where: { id: icpId, workspaceId, isActive: true } }) : await db().idealCustomerProfile.findFirst({ where: { workspaceId, isActive: true }, orderBy: { createdAt: 'asc' } });
@@ -821,10 +858,15 @@ export async function scoreLead(workspaceId: string, leadId: string, icpId?: str
     DATA_PROVIDER: research.permittedSources.dataProvider,
     USER_PROVIDED: research.permittedSources.userProvided,
   };
-  const claims = (await supportedClaims(workspaceId, leadId))
+  const claims = (preparationClaims ?? await supportedClaims(workspaceId, leadId))
     .filter((c) => allowedSources[c.evidence.sourceType] && c.evidence.fetchedAt.getTime() >= cutoff);
   const evidenceSufficient = claims.length >= Math.max(1, research.minClaims);
   const workspace = await db().workspace.findUnique({ where: { id: workspaceId }, select: { settings: true } });
+  const preparationCost = preparationClaims && preparationCampaignId ? await db().campaign.findFirst({
+    where: { workspaceId, id: preparationCampaignId }, select: { maxAiCostPerLeadUsd: true },
+  }) : null;
+  const maxLeadCostUsd = preparationCost?.maxAiCostPerLeadUsd != null
+    ? Number(preparationCost.maxAiCostPerLeadUsd) : readSettings(workspace?.settings).aiMaxCostPerLeadUsd;
   const leadJson = JSON.stringify({ firstName: lead.firstName, lastName: lead.lastName, title: lead.title, country: lead.country, city: lead.city, company: lead.company ? { name: lead.company.name, industry: lead.company.industry, employees: lead.company.employeeCount, services: lead.company.services, audience: lead.company.audience } : null });
   const r = await runAi<{ score: number; reasons: Array<{ criterion: string; met: boolean; explanation: string; claimIds: string[] }>; risks: string[]; identityAssessment: { status: 'VERIFIED' | 'AMBIGUOUS' | 'MISMATCH' | 'UNKNOWN'; evidenceClaimIds: string[]; reason: string } }>(
     workspaceId, 'LEAD_QUALIFICATION', { icp: JSON.stringify({
@@ -832,7 +874,7 @@ export async function scoreLead(workspaceId: string, leadId: string, icpId?: str
       disqualifiers: [...new Set([...criteria.disqualifiers, ...workspaceSignals])],
       ...(scoringWeights.length ? { scoringWeights } : {}),
       reasonRequirements: 'Return one reason for each mustHave, disqualifiers and scoringWeights criterion using its exact rule text. For a disqualifier, met=true means the exclusion applies. For a workspace disqualifier, cite supported evidence for either a true or false assessment. If unknown, omit the reason or leave claimIds empty. Cite evidence whenever another required, scored or exclusion criterion applies.',
-    }), lead: wrapUntrusted('lead-data', leadJson, 4000), claims: claimsBlock(claims) }, { entity: { type: 'lead', id: leadId }, attribution: { leadId }, maxLeadCostUsd: readSettings(workspace?.settings).aiMaxCostPerLeadUsd },
+    }), lead: wrapUntrusted('lead-data', leadJson, 4000), claims: claimsBlock(claims) }, { entity: { type: 'lead', id: leadId }, attribution: { leadId, campaignId: preparationCampaignId }, maxLeadCostUsd, autonomous: !!preparationClaims },
   );
   const validIds = new Set(claims.map((c) => c.id));
   const reasons = r.data.reasons.filter(x => x.criterion !== 'qualification_policy_version').map((x) => ({ ...x, claimIds: x.claimIds.filter((id) => validIds.has(id)) }));
@@ -850,7 +892,12 @@ export async function scoreLead(workspaceId: string, leadId: string, icpId?: str
   if (workspaceDecision.humanReview) risks.push(`Human review required: ${workspaceDecision.humanReview.name}.`);
   if (!identity.verified) risks.push(identity.reason);
   // Deterministic guardrails on top of the model.
-  const countryExcluded = !!(criteria.countries.length && lead.country && !criteria.countries.includes(lead.country));
+  const country = lead.country?.toUpperCase();
+  const unknownPreparationCountry = !!preparationClaims && !!criteria.countries.length &&
+    (!country || !/^[A-Z]{2}$/.test(country) || ['UN', 'XX', 'ZZ'].includes(country) ||
+      new Intl.DisplayNames(['en'], { type: 'region', fallback: 'none' }).of(country) === undefined);
+  const countryExcluded = !unknownPreparationCountry && !!(criteria.countries.length && lead.country && !criteria.countries.includes(lead.country));
+  if (unknownPreparationCountry) risks.push('Prospect geography requires verification.');
   if (countryExcluded) { score = Math.min(score, 30); risks.push(`Country ${lead.country} is outside the ICP`); }
   const size = lead.company?.employeeCount;
   const sizeExcluded = size != null && ((criteria.employeeMin != null && size < criteria.employeeMin) || (criteria.employeeMax != null && size > criteria.employeeMax));
@@ -870,8 +917,14 @@ export async function scoreLead(workspaceId: string, leadId: string, icpId?: str
     const reason = matchingReason(criterion);
     return !reason?.met || !reason.claimIds.length;
   });
-  const exclusions = criteria.disqualifiers.filter((criterion) => matchingReason(criterion)?.met);
-  const uncheckedExclusions = criteria.disqualifiers.filter((criterion) => !matchingReason(criterion));
+  const exclusions = criteria.disqualifiers.filter((criterion) => {
+    const reason = matchingReason(criterion);
+    return reason?.met && (!preparationClaims || reason.claimIds.length > 0);
+  });
+  const uncheckedExclusions = criteria.disqualifiers.filter((criterion) => {
+    const reason = matchingReason(criterion);
+    return !reason || (!!preparationClaims && !reason.claimIds.length);
+  });
   risks.push(...missingRequired.map((criterion) => `Required ICP evidence missing: ${criterion}`),
     ...exclusions.map((criterion) => `ICP exclusion: ${criterion}`),
     ...uncheckedExclusions.map((criterion) => `ICP exclusion still needs checking: ${criterion}`),
@@ -880,10 +933,18 @@ export async function scoreLead(workspaceId: string, leadId: string, icpId?: str
   // ICP fit, professional identity and contactability are separate decisions.
   // The overall outreach decision remains HOLD when identity is unverified.
   const qualification = evaluateIcpQualification(score, icp.minScore);
-  const incompleteFit = !evidenceSufficient || missingRequired.length > 0 || uncheckedExclusions.length > 0 || uncheckedWeights.length > 0 || !!workspaceDecision.unknown;
+  const incompleteFit = unknownPreparationCountry || !evidenceSufficient || missingRequired.length > 0 || uncheckedExclusions.length > 0 || uncheckedWeights.length > 0 || !!workspaceDecision.unknown;
   const excluded = countryExcluded || sizeExcluded || exclusions.length > 0 || !!workspaceDecision.excluded;
   const qualified = qualification.qualified && !incompleteFit && !excluded && reasons.some((reason) => reason.met && reason.claimIds.length > 0);
   if (!evidenceSufficient) risks.push('Insufficient current evidence for ICP qualification.');
+  const assessment = { score, tier, qualified, qualificationDecision: excluded ? 'EXCLUDED' : incompleteFit || workspaceDecision.humanReview ? 'REVIEW_REQUIRED' : qualified ? 'QUALIFIED' : 'NOT_QUALIFIED', decision: excluded ? 'REJECTED' : !identity.verified || incompleteFit || workspaceDecision.humanReview ? 'HOLD' : qualified ? 'QUALIFIED' : 'REJECTED', identityVerified: identity.verified, identityStatus, identityReason: identity.reason, identityEvidenceClaimIds: identity.claimIds };
+  if (preparationClaims) return {
+    ...assessment,
+    qualificationDecision: excluded ? 'CONFIRMED_HARD_EXCLUSION'
+      : workspaceDecision.humanReview ? 'HUMAN_REVIEW_REQUIRED'
+        : incompleteFit ? 'NEEDS_ADDITIONAL_RESEARCH' : qualified ? 'QUALIFIED' : 'NOT_QUALIFIED',
+    policy: qualificationPolicyReason(icp.version, exclusionsForWorkspace), risks, executionId: r.executionId,
+  };
   await db().$transaction(async (tx) => {
     await tx.leadScore.create({ data: { workspaceId, leadId, icpId: icp.id, score, tier, qualified, reasons: [...reasons, { criterion: 'professional_identity', met: identity.verified, identityStatus, explanation: identity.verified ? identity.reason : `${identity.reason} ${r.data.identityAssessment.reason}`.trim(), claimIds: identity.claimIds }, { ...qualificationPolicyReason(icp.version, exclusionsForWorkspace), outcome: excluded ? 'EXCLUDED' : incompleteFit ? 'REVIEW_REQUIRED' : qualified ? 'QUALIFIED' : 'NOT_QUALIFIED' }] as Prisma.InputJsonValue, risks } });
     await tx.lead.update({ where: { id: leadId }, data: { currentScore: score } });
@@ -899,7 +960,7 @@ export async function scoreLead(workspaceId: string, leadId: string, icpId?: str
   });
   await emitEvent(workspaceId, 'lead.scored', `${leadId}:${r.executionId}`, { leadId, score, qualified, tier });
   await publish(workspaceId, 'lead.updated', { leadId });
-  return { score, tier, qualified, qualificationDecision: excluded ? 'EXCLUDED' : incompleteFit || workspaceDecision.humanReview ? 'REVIEW_REQUIRED' : qualified ? 'QUALIFIED' : 'NOT_QUALIFIED', decision: excluded ? 'REJECTED' : !identity.verified || incompleteFit || workspaceDecision.humanReview ? 'HOLD' : qualified ? 'QUALIFIED' : 'REJECTED', identityVerified: identity.verified, identityStatus, identityReason: identity.reason, identityEvidenceClaimIds: identity.claimIds };
+  return assessment;
 }
 
 // ---------------------------------------------------------------- writing & fact-check
@@ -916,18 +977,29 @@ export function leadVars(lead: { firstName: string | null; lastName: string | nu
 
 export async function factCheck(
   workspaceId: string, leadId: string, email: string, offerFacts: string,
-  opts: { claims?: Array<{ id: string; text: string; quote?: string; evidence: { url: string } }>; attribution?: { campaignId?: string | null; leadId?: string | null }; maxLeadCostUsd?: number | null } = {},
+  opts: { claims?: Array<{ id: string; text: string; quote?: string; evidence: { url: string } }>; attribution?: { campaignId?: string | null; leadId?: string | null }; maxLeadCostUsd?: number | null; autonomousScope?: 'READY_PERSON' | 'READY_COMPANY' } = {},
 ) {
   const lead = await db().lead.findFirst({ where: { id: leadId, workspaceId }, include: { company: true } });
   if (!lead) throw NotFound('Lead');
   const claims = opts.claims ?? await supportedClaims(workspaceId, leadId);
-  const r = await runAi<FactCheck>(workspaceId, 'FACT_CHECK', {
-    email: neutralizeTags(email), offer: offerFacts || '(none provided)',
-    lead: JSON.stringify({ firstName: lead.firstName, lastName: lead.lastName, title: lead.title, company: lead.company?.name, website: lead.company?.website }),
+  const request = runAi<FactCheck>(workspaceId, 'FACT_CHECK', {
+    email: neutralizeTags(email), offer: (offerFacts || '(none provided)') + '\nMark any named sender or company attribution unsupported unless explicitly authorized above.' + (opts.autonomousScope
+      ? '\nQA protocol: Return each checked segment verbatim, with uninterrupted coverage of all input lines. Do not paraphrase or skip segments. Mark a personal reference in company-only scope unsupported. Check that the opportunity and service rationale follow concretely from the quoted observation. The timing rationale must cite the text supporting the current trigger. A recent date on its own is insufficient. Mark unsupported business needs, buying intent or unrelated service suggestions UNSUPPORTED. Scope: ' + opts.autonomousScope
+      : ''),
+    lead: JSON.stringify(opts.autonomousScope === 'READY_COMPANY' ? { company: lead.company?.name } : { firstName: lead.firstName, lastName: lead.lastName, title: lead.title, company: lead.company?.name, website: lead.company?.website }),
     claims: claimsBlock(claims),
-  }, { entity: { type: 'lead', id: leadId }, attribution: opts.attribution, maxLeadCostUsd: opts.maxLeadCostUsd });
+  }, { entity: { type: 'lead', id: leadId }, attribution: opts.attribution, maxLeadCostUsd: opts.maxLeadCostUsd, autonomous: !!opts.autonomousScope });
+  const r = await request.catch(error => {
+    if ((error as AppError).code === 'AI_OUTPUT_INVALID') return null;
+    throw error;
+  });
+  if (!r) return { passed: false, sentences: [{ text: email, verdict: 'UNSUPPORTED' as const,
+    claimIds: [], reason: 'INVALID_QA_OUTPUT: expected separately structured UUID citations.' }], executionId: null };
   const valid = new Set(claims.map((c) => c.id));
-  const sentences = r.data.sentences.map((s) => (s.verdict === 'SUPPORTED' && (!s.claimId || !valid.has(s.claimId)) ? { ...s, verdict: 'UNSUPPORTED' as const, reason: `${s.reason} (cited claim not found)` } : s));
+  const sentences = r.data.sentences.map(sentence => {
+    if (sentence.claimIds.every(id => z.uuid().safeParse(id).success && valid.has(id)) && (sentence.verdict !== 'SUPPORTED' || sentence.claimIds.length)) return sentence;
+    return { ...sentence, claimIds: [], verdict: 'UNSUPPORTED' as const, reason: `${sentence.reason} (unknown or ineligible claim citation)` };
+  });
   const passed = sentences.length > 0 && sentences.every((s) => s.verdict !== 'UNSUPPORTED') && !hasUnresolvedVariables(email);
   return { passed, sentences, executionId: r.executionId };
 }

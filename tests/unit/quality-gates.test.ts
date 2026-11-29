@@ -4,7 +4,7 @@ import { runQualityChecks, type QualityInput } from '../../shared/src/quality.js
 
 const writing = WritingSchema.parse({ minWords: 10, maxWords: 80, personalizationIntensity: 'light' });
 const supported = [{ id: 'claim-1', text: 'The firm publishes a weekly advisory podcast.' }];
-const factCheck = [{ text: 'The firm publishes a weekly advisory podcast.', verdict: 'SUPPORTED' as const, claimId: 'claim-1', reason: 'Supported by the supplied research.' }];
+const factCheck = [{ text: 'The firm publishes a weekly advisory podcast.', verdict: 'SUPPORTED' as const, claimIds: ['9ac91bfa-50f1-4b65-8f84-4707d0416f50'], reason: 'Supported by the supplied research.' }];
 
 function input(overrides: Partial<QualityInput> = {}): QualityInput {
   return {

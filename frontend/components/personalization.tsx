@@ -215,7 +215,7 @@ function PersonalizationTable({ campaign }: { campaign: any }) {
                   <td><input type="checkbox" disabled={!r.qualityPassed || r.status === 'APPROVED'} checked={selected.includes(r.id)} onChange={(e) => setSelected(e.target.checked ? [...selected, r.id] : selected.filter((x) => x !== r.id))} /></td>
                   <td>{fullName(r.lead) || r.lead.email}<div className="text-xs text-slate-500">{r.lead.title}{r.lead.company?.name ? ` · ${r.lead.company.name}` : ''}</div></td>
                   <td>{r.step.order}{r.variant ? r.variant.label : ''}</td>
-                  <td><Badge color={STATUS_COLOR[r.status]}>{r.status}</Badge>{r.status === 'GENERATED' && <div className="text-xs">Draft Generated</div>}{r.research && <div className="text-xs">{RESEARCH_LABELS[r.research.status]}</div>}{r.manuallyEdited && <div className="text-xs">edited</div>}</td>
+                  <td><Badge color={STATUS_COLOR[r.status]}>{r.status}</Badge>{r.status === 'GENERATED' && <div className="text-xs">Draft Generated</div>}{r.draftScope ? <div className="text-xs">{r.draftScope === 'READY_COMPANY' ? 'Company-level evidence' : 'Person-level evidence'}</div> : r.research && <div className="text-xs">{RESEARCH_LABELS[r.research.status]}</div>}{r.manuallyEdited && <div className="text-xs">edited</div>}</td>
                   <td>{r.score ?? '—'}</td>
                   <td className="max-w-xs truncate text-xs">{r.openingLine ?? r.error ?? ''}</td>
                   <td className="text-xs">{r.warnings.length ? <span title={r.warnings.join('\n')}>{r.warnings.length}</span> : '—'}</td>
@@ -250,19 +250,29 @@ export function LeadReviewModal({ campaignId, leadId, onClose }: { campaignId: s
           const latest = d.research.reports[0];
           const failed = latest?.status === 'FAILED';
           const readiness = d.research.readiness;
+          const autonomousDraft = d.personalizations.find((row: any) => row.scoreExplanation?.preparationPolicyVersion || row.scoreExplanation?.draftScope);
+          const autonomousDecision = autonomousDraft?.scoreExplanation?.qualification;
+          const evidenceAssessments = Object.values(autonomousDraft?.scoreExplanation?.evidenceAssessments ?? {});
+          const machineEvidence = evidenceAssessments.filter(status => status === 'STRONGLY_SUPPORTED_OBSERVATION').length;
           return (
           <div className="space-y-4">
             <div className="text-sm"><b>{fullName(d.lead) || d.lead.email}</b> · {d.lead.title ?? 'no title'} · {d.lead.company?.name ?? 'no company'} · {d.lead.email} · AI cost for this lead {usd(d.aiCostUsd)}</div>
+            {d.aiStages?.length > 0 && <div className="text-xs text-slate-600">
+              {d.aiStages.map((stage: { task: string; estimated: boolean; costUsd: number; inputTokens: number; outputTokens: number }) =>
+                <div key={stage.task + String(stage.estimated)}>{stage.task.replaceAll('_', ' ')} · {stage.inputTokens} in / {stage.outputTokens} out · {usd(stage.costUsd)}{stage.estimated ? ' estimated' : ''}</div>)}
+            </div>}
             <div className="flex flex-wrap gap-2 text-sm">
               <Badge>{d.lead.emailVerificationStatus}</Badge>
               <Badge>{d.lead.qualificationReview?.replaceAll('_', ' ') ?? 'Qualification not reviewed'}</Badge>
-              {d.qualification && <Badge>{({ EXCLUDED: 'Excluded', REVIEW_REQUIRED: 'Qualification review required', QUALIFIED: 'Qualified', NOT_QUALIFIED: 'Not qualified' } as Record<string, string>)[d.qualification.status]}</Badge>}
-              {d.identity && !d.identity.verified && <Badge>Identity not verified</Badge>}
-              <span>ICP score {d.lead.currentScore ?? 'unavailable'}</span>
+              {autonomousDecision && <Badge>ICP assessment · {autonomousDecision.qualificationDecision.replaceAll('_', ' ').toLowerCase()}</Badge>}
+              {!autonomousDecision && d.qualification && <Badge>{({ EXCLUDED: 'Excluded', REVIEW_REQUIRED: 'Qualification review required', QUALIFIED: 'Qualified', NOT_QUALIFIED: 'Not qualified' } as Record<string, string>)[d.qualification.status]}</Badge>}
+              {d.identity && !d.identity.verified && autonomousDraft?.scoreExplanation?.draftScope !== 'READY_PERSON' && <Badge>Identity not verified</Badge>}
+              {autonomousDraft?.scoreExplanation?.draftScope && <Badge>{autonomousDraft.scoreExplanation.draftScope === 'READY_COMPANY' ? 'Company-level draft' : 'Person-level draft'}</Badge>}
+              <span>ICP score {autonomousDecision?.score ?? d.lead.currentScore ?? 'unavailable'}</span>
             </div>
             {(d.qualification && !d.qualification.qualified || d.identity && !d.identity.verified) && <Notice kind="warning">
-              {d.identity && !d.identity.verified && <div>{d.identity.reason}</div>}
-              {d.qualification && !d.qualification.qualified && <div>{d.qualification.reason}</div>}
+              {d.identity && !d.identity.verified && autonomousDraft?.scoreExplanation?.draftScope !== 'READY_PERSON' && <div>{d.identity.reason}</div>}
+              {!autonomousDecision && d.qualification && !d.qualification.qualified && <div>{d.qualification.reason}</div>}
             </Notice>}
             <div className="flex flex-wrap items-center gap-3">
               <Button variant="secondary" loading={research.isPending} onClick={() => research.mutate(failed && latest.leadId === leadId ? latest.id : undefined)}>{failed ? 'Retry research' : 'Research this prospect'}</Button>
@@ -272,12 +282,17 @@ export function LeadReviewModal({ campaignId, leadId, onClose }: { campaignId: s
               }}>Exclude from outreach</Button>}
               <Link className="text-sm underline" href={`/w/${ws}/copilot?leadId=${leadId}&campaignId=${campaignId}`}>Research with Copilot</Link>
             </div>
-            {readiness && <Notice kind={failed ? 'danger' : 'info'}>
+            {autonomousDraft && <Notice kind="info">
+              <strong>Automated evidence assessment</strong>
+              <div>{machineEvidence} source-verified observations · {readiness?.approved ?? 0} human-supported claims</div>
+              <div>Draft QA and sending authorization are separate.</div>
+            </Notice>}
+            {readiness && !autonomousDraft && <Notice kind={failed ? 'danger' : 'info'}>
               <strong>{RESEARCH_LABELS[readiness.status]}</strong>
               <div>{readiness.approved} eligible approved claims · {readiness.minimum} required · {readiness.pending} pending review</div>
               {readiness.status === 'READY' && d.personalizations.some((row: any) => row.status === 'NEEDS_RESEARCH')
                 && <div>Close Review and select Run preparation again to generate drafts.</div>}
-              {readiness.pending > 0 && readiness.status !== 'READY'
+              {readiness.pending > 0 && readiness.status !== 'READY' && !autonomousDraft
                 && <div>Review the claims in the research report. Once enough claims are supported, run preparation again.</div>}
             </Notice>}
             {latest && (failed || latest.extractionAttempts.length > 0) && (
@@ -349,6 +364,9 @@ function StepReview({ campaignId, leadId, step, row }: { campaignId: string; lea
             <div className="text-xs text-slate-500">Revision {row.revision} · generated {fmtDate(row.generatedAt)} · cost {usd(row.costUsd)}{row.costIsEstimate ? ' (estimate)' : ''}{row.profileVersionId ? ' · prompt profile version pinned' : ''}</div>
           </div>
           <div className="space-y-2">
+            {row.scoreExplanation?.draftScope && <p className="text-xs text-slate-600">
+              {row.scoreExplanation.draftScope === 'READY_COMPANY' ? 'Company-level evidence' : 'Person-level evidence'} · {row.qualityPassed ? 'Automated QA passed' : 'Automated QA pending or blocked'}
+            </p>}
             {row.scoreExplanation?.rewriteAttempted && <p className="text-xs text-slate-600">One rewrite attempted · {row.scoreExplanation.decision === 'PASS' ? 'passed evaluation' : 'held for review'}</p>}
             <CheckList quality={row.quality} /><ScoreBox score={row.score} explanation={row.scoreExplanation} />
           </div>
@@ -447,7 +465,7 @@ export function PreviewPanel({ campaign }: { campaign: any }) {
           <pre className="whitespace-pre-wrap rounded border border-slate-200 bg-white p-3 font-sans">{pv.data.body}</pre>
           <div className="flex flex-wrap items-end gap-2">
             <Field label="Send test to (must be a workspace member's address)"><Input value={to} onChange={(e) => setTo(e.target.value)} className="w-72" /></Field>
-            <Button disabled={!accounts.length || !to} loading={send.isPending} onClick={() => send.mutate()}>Send test email</Button>
+            <Button disabled={!accounts.length || !to || campaign.status === 'PREPARING' || (campaign.status === 'DRAFT' && campaign.pauseReason === 'AI preparation paused') || !campaign.workspaceDeliveryEnabled} loading={send.isPending} onClick={() => send.mutate()}>Send test email</Button>
             {!accounts.length && <span className="text-xs text-slate-500">Connect a mailbox to this campaign first.</span>}
           </div>
         </div>

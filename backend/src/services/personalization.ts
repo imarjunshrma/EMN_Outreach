@@ -5,15 +5,16 @@ import { sha256 } from '../core/crypto.js';
 import { AppError, NotFound } from '../core/errors.js';
 import { audit, publish, notifyWorkspace, WORKER_ACTOR, type Actor } from '../core/audit.js';
 import { acquireLock } from '../core/redis.js';
-import { enqueue, QUEUES } from '../core/queues.js';
+import { enqueue, QUEUES, queue } from '../core/queues.js';
 import { logger } from '../core/logger.js';
 import { wrapUntrusted, neutralizeTags } from '../../../integrations/src/ai/guard.js';
-import { instructionText, knowledgeText, KnowledgeSchema, type ResolvedConfig } from '../../../shared/src/ai-studio.js';
+import { instructionText, KnowledgeSchema, type ResolvedConfig } from '../../../shared/src/ai-studio.js';
 import { runQualityChecks, similarity, type QualityReport, type FactCheckSentence } from '../../../shared/src/quality.js';
+import { assessOpportunityTiming, assessPreparationEvidence, hasApprovedScope, hasCommercialOutreachContext, isCompanySource, resolveDraftSender, uncoveredDraftText } from '../../../shared/src/autonomous-evidence.js';
 import type { Personalization } from '../../../shared/src/ai-schemas.js';
 import { checkRuleTriggerTerms, renderOutreachRules, renderRelevantExamples, retrieveRelevantExamples, type OutreachExampleLike } from '../../../shared/src/outreach-brain.js';
 import { filterEligibleServices } from '../../../shared/src/service-eligibility.js';
-import { identityFromScoreReason } from '../../../shared/src/identity.js';
+import { identityFromScoreReason, verifyProspectIdentity } from '../../../shared/src/identity.js';
 import { assessWorkspaceExclusions, evaluatePersonalizationGates, isCurrentQualificationScore, qualificationReasons } from '../../../shared/src/personalization-gates.js';
 import { runAi, estimateCallCost, routeLimits } from './ai.js';
 import { effectiveSnapshot, resolveFromSnapshot, renderProfilePrompt, configHash, type AiSnapshot } from './ai-studio.js';
@@ -80,26 +81,46 @@ function stripFooter(body: string | null) { return (body ?? '').split('\n\n--\n'
 
 // ------------------------------------------------------------------ evidence
 
-export async function evidenceForLead(workspaceId: string, lead: { id: string; companyId: string | null }, r: ResolvedConfig['research'], selectedReportIds?: string[]) {
+export async function evidenceForLead(workspaceId: string, lead: { id: string; companyId: string | null }, r: ResolvedConfig['research'], selectedReportIds?: string[], autonomous?: { companyWebsite?: string | null }) {
   const reportIds = selectedReportIds ?? await currentProspectReportIds(workspaceId, lead.id, lead.companyId);
   const claims = await db().researchClaim.findMany({
-    where: { workspaceId, status: 'SUPPORTED', category: { not: 'opportunity' }, reportId: { in: reportIds }, evidence: { NOT: { url: { startsWith: 'search:' } } } },
+    where: { workspaceId, status: autonomous ? { in: ['SUPPORTED', 'NEEDS_REVIEW', 'REJECTED'] } : 'SUPPORTED', category: { not: 'opportunity' }, reportId: { in: reportIds }, evidence: { NOT: { url: { startsWith: 'search:' } } } },
     include: { evidence: { select: { id: true, url: true, title: true, sourceType: true, fetchedAt: true } } },
     orderBy: { createdAt: 'desc' }, take: 80,
   });
   const allowed: Record<string, boolean> = { WEBSITE: r.permittedSources.companyWebsite, SEARCH_RESULT: r.permittedSources.webSearch, DATA_PROVIDER: r.permittedSources.dataProvider, USER_PROVIDED: r.permittedSources.userProvided };
   const cutoff = r.maxEvidenceAgeDays ? Date.now() - r.maxEvidenceAgeDays * 86400_000 : 0;
+  const rejectedClaims = autonomous ? await db().researchClaim.findMany({
+    where: { workspaceId, status: 'REJECTED', report: { workspaceId, ...prospectReportScope(lead.id, lead.companyId) } },
+    select: { text: true, quote: true },
+  }) : [];
+  const normalizedEvidence = (value: string) => value.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
+  const rejectedText = new Set(rejectedClaims.map(claim => normalizedEvidence(claim.text)));
+  const rejectedQuotes = new Set(rejectedClaims.map(claim => normalizedEvidence(claim.quote)).filter(Boolean));
+  const candidateSourceIds = autonomous ? [...new Set(claims.filter(claim => claim.status === 'NEEDS_REVIEW').map(claim => claim.evidence.id))] : [];
+  const sources = candidateSourceIds.length ? await db().researchEvidence.findMany({
+    where: { workspaceId, id: { in: candidateSourceIds } }, select: { id: true, content: true },
+  }) : [];
+  const contentById = new Map(sources.map(source => [source.id, source.content]));
+  const assessments: Record<string, ReturnType<typeof assessPreparationEvidence>> = {};
   const seen = new Set<string>();
   const kept = claims.filter((c) => {
     if (!allowed[c.evidence.sourceType]) return false;
     if (c.evidence.fetchedAt.getTime() < cutoff) return false;
     const k = c.text.trim().toLowerCase();
-    if (seen.has(k)) return false;
+    if (c.status === 'REJECTED' || rejectedText.has(normalizedEvidence(c.text)) || rejectedQuotes.has(normalizedEvidence(c.quote)) || seen.has(k)) return false;
+    if (autonomous) {
+      const assessment = assessPreparationEvidence({
+        ...c, evidence: { ...c.evidence, content: contentById.get(c.evidence.id) ?? '' },
+      }, autonomous.companyWebsite);
+      assessments[c.id] = assessment;
+      if (assessment === 'UNCERTAIN' || assessment === 'UNSUPPORTED') return false;
+    }
     seen.add(k);
     return true;
   }).slice(0, 25);
   const excluded = claims.length - kept.length;
-  return { claims: kept, excluded, reportIds: [...new Set(kept.map((c) => c.reportId))] };
+  return { claims: kept, excluded, assessments, reportIds: [...new Set(kept.map((c) => c.reportId))] };
 }
 
 function researchReadiness(latest: string | undefined, approved: number, pending: number, minimum: number) {
@@ -149,6 +170,8 @@ export interface BuiltContext {
   frozen: boolean;
   claims: Awaited<ReturnType<typeof evidenceForLead>>['claims'];
   writerClaimIds: Set<string>;
+  draftScope?: 'READY_PERSON' | 'READY_COMPANY';
+  evidenceAssessments: Record<string, string>;
   excludedClaims: number;
   reportIds: string[];
   previous: Array<{ stepOrder: number; subject: string | null; openingLine: string | null; body: string }>;
@@ -206,17 +229,29 @@ async function assessProspectQualification(
   return { identity, qualification: { qualified: status === 'QUALIFIED', status, reason }, importedExclusions };
 }
 
-export async function buildContext(workspaceId: string, campaign: Awaited<ReturnType<typeof loadCampaign>>, lead: LeadWithCompany, stepId: string): Promise<BuiltContext> {
+export async function buildContext(workspaceId: string, campaign: Awaited<ReturnType<typeof loadCampaign>>, lead: LeadWithCompany, stepId: string, autonomous = false): Promise<BuiltContext> {
   const steps = campaign.sequence?.steps ?? [];
   const step = steps.find((s) => s.id === stepId);
   if (!step) throw NotFound('Sequence step');
   const variant = pickVariant(step.variants, variantSeedFor(campaign.id, lead.id));
   const { snapshot, frozen } = await effectiveSnapshot(workspaceId, campaign);
   const resolved = resolveFromSnapshot(snapshot, step, variant, lead);
-  const ev = await evidenceForLead(workspaceId, lead, resolved.research);
+  const ev = await evidenceForLead(workspaceId, lead, resolved.research, undefined, autonomous ? { companyWebsite: lead.company?.website } : undefined);
+  const identityClaims = autonomous ? ev.claims.filter(claim => claim.evidence.sourceType === 'WEBSITE' &&
+    isCompanySource(claim.evidence.url, lead.company?.website) && ['professional_identity', 'professional_background'].includes(claim.category))
+    .map(claim => ({ id: claim.id, category: 'professional_identity', text: claim.quote, sourceType: claim.evidence.sourceType })) : [];
+  const personVerified = identityClaims.length > 0 && verifyProspectIdentity({
+    firstName: lead.firstName, lastName: lead.lastName, companyName: lead.company?.name,
+  }, 'VERIFIED', identityClaims.map(claim => claim.id), identityClaims).verified;
+  const draftScope = !autonomous ? undefined : personVerified ? 'READY_PERSON'
+    : lead.company?.name && lead.company.website ? 'READY_COMPANY' : undefined;
+  if (draftScope === 'READY_COMPANY') {
+    ev.claims = ev.claims.filter(claim => claim.evidence.sourceType === 'WEBSITE' && isCompanySource(claim.evidence.url, lead.company?.website) &&
+      !['professional_identity', 'professional_background'].includes(claim.category));
+  }
   const { identity, qualification, importedExclusions } = await assessProspectQualification(workspaceId, lead, snapshot.icp?.id, ev.claims);
   const report = ev.reportIds.length ? await db().researchReport.findFirst({ where: { id: { in: ev.reportIds } }, orderBy: { completedAt: 'desc' } }) : null;
-  const selectedServices = snapshot.selectedServices ?? [];
+  const selectedServices = (snapshot.selectedServices ?? []).filter(hasApprovedScope);
   const referenceDocuments = snapshot.documents.filter(document => document.usage !== 'CAMPAIGN_PREFERENCE');
   const companyCustom = lead.company?.customFields && typeof lead.company.customFields === 'object' ? lead.company.customFields as Record<string, unknown> : {};
   const leadCustom = lead.customFields && typeof lead.customFields === 'object' ? lead.customFields as Record<string, unknown> : {};
@@ -283,11 +318,16 @@ export async function buildContext(workspaceId: string, campaign: Awaited<Return
     `Commercial boundaries: ${s.commercialBoundaries.join('; ')}`,
     `Approved proof: ${s.proof.map((p) => `${p.claim}${p.sourceUrl ? ` (source: ${p.sourceUrl})` : ''}`).join('; ')}`,
   ].join('\n')]));
-  const profileFacts = [knowledgeData.companyName, knowledgeData.website, knowledgeData.description].filter(Boolean).join('\n');
-  const knowledge = [knowledgeText(knowledgeData, relevantDocuments), ...approvedOfferFacts.values()].join('\n\n');
-  const approvedServicesText = allowedServices.length ? allowedServices.map((s) => JSON.stringify({ id: s.serviceVersionId, name: s.name, version: s.version, description: s.description, targetIndustries: s.targetIndustries, targetGeographies: s.targetGeographies, employeeCountBounds: [s.minEmployeeCount, s.maxEmployeeCount], targetCustomerProfiles: s.targetCustomerProfiles, customerProblems: s.customerProblems, desiredOutcomes: s.desiredOutcomes, deliverables: s.deliverables, eligibilityCriteria: s.eligibilityCriteria, exclusions: s.exclusions, commercialBoundaries: s.commercialBoundaries, approvedProof: s.proof })).join('\n') : '(none eligible for this prospect; return no service match and hold)';
+  const workspaceSender = await db().workspace.findUnique({ where: { id: workspaceId }, select: { senderLegalName: true, name: true } });
   const sender = campaign.accounts[0]?.emailAccount;
-  const pv = promptVars({ lead, claimCount: ev.claims.length, summary: report?.summary ?? null, stepOrder: step.order, campaignName: campaign.name, icpName: snapshot.icp?.name ?? null, senderName: sender?.displayName ?? sender?.emailAddress?.split('@')[0] ?? '', ourCompany: knowledgeData.companyName });
+  const { company: ourCompany, sender: senderName } = resolveDraftSender({
+    mailboxName: sender?.displayName, legalName: workspaceSender?.senderLegalName,
+    approvedCompany: knowledgeData.companyName, workspaceName: workspaceSender?.name,
+  });
+  const profileFacts = [senderName && `Authorized sender name: ${senderName}`, ourCompany && `Authorized company name: ${ourCompany}`].filter(Boolean).join('\n');
+  const knowledge = [profileFacts, ...approvedOfferFacts.values()].join('\n\n');
+  const approvedServicesText = allowedServices.length ? allowedServices.map((s) => JSON.stringify({ id: s.serviceVersionId, name: s.name, version: s.version, description: s.description, targetIndustries: s.targetIndustries, targetGeographies: s.targetGeographies, employeeCountBounds: [s.minEmployeeCount, s.maxEmployeeCount], targetCustomerProfiles: s.targetCustomerProfiles, customerProblems: s.customerProblems, desiredOutcomes: s.desiredOutcomes, deliverables: s.deliverables, eligibilityCriteria: s.eligibilityCriteria, exclusions: s.exclusions, commercialBoundaries: s.commercialBoundaries, approvedProof: s.proof })).join('\n') : '(none eligible for this prospect; return no service match and hold)';
+  const pv = promptVars({ lead, claimCount: ev.claims.length, summary: report?.summary ?? null, stepOrder: step.order, campaignName: campaign.name, icpName: snapshot.icp?.name ?? null, senderName, ourCompany });
   const profilePrompt = snapshot.profile ? renderProfilePrompt(snapshot.profile.instructions, pv) : { text: '(no prompt profile selected — follow the instructions above)', missing: [] };
   const rules = snapshot.outreachRules ?? [];
   const importedCampaignPreferences = snapshot.documents.filter(document => document.usage === 'CAMPAIGN_PREFERENCE');
@@ -330,7 +370,7 @@ export async function buildContext(workspaceId: string, campaign: Awaited<Return
     profilePrompt: profilePrompt.text,
     stepContext,
     template: `Subject: ${variant.subject}\n\n${variant.body}`,
-    lead: wrapUntrusted('lead-data', leadJson, 3000),
+    lead: wrapUntrusted('lead-data', draftScope === 'READY_COMPANY' ? JSON.stringify({ company: lead.company?.name, website: lead.company?.website }) : leadJson, 3000),
     claims: claimsText,
     previous: previous.length ? wrapUntrusted('previous-emails', previous.map((p) => `--- Step ${p.stepOrder}${p.subject ? ` (subject: ${p.subject})` : ''}\n${p.body}`).join('\n'), Math.floor(maxChars * 0.2)) : '(none — this is the first email)',
   };
@@ -341,7 +381,7 @@ export async function buildContext(workspaceId: string, campaign: Awaited<Return
     ...allowedServices.flatMap((s) => [s.serviceVersionId, ...s.proof.map((p) => p.id)]),
     ...memoryHits.map((hit) => hit.entityId),
   ].filter((id): id is string => !!id))];
-  return { vars, resolved, snapshot, frozen, claims: ev.claims, writerClaimIds, excludedClaims: ev.excluded, reportIds: ev.reportIds, previous, variant, step, profilePrompt, hash, profileFacts, approvedOfferFacts, allowedServices, serviceEligibilityExcluded: serviceEligibility.excluded, retrievedKnowledgeIds, retrievedExampleIds: examples.map((e) => e.id).filter((id): id is string => !!id), qualification, identity };
+  return { vars, resolved, snapshot, frozen, draftScope, evidenceAssessments: ev.assessments, claims: ev.claims, writerClaimIds, excludedClaims: ev.excluded, reportIds: ev.reportIds, previous, variant, step, profilePrompt, hash, profileFacts, approvedOfferFacts, allowedServices, serviceEligibilityExcluded: serviceEligibility.excluded, retrievedKnowledgeIds, retrievedExampleIds: examples.map((e) => e.id).filter((id): id is string => !!id), qualification, identity };
 }
 
 async function engagementState(campaignId: string, leadId: string) {
@@ -356,12 +396,12 @@ async function engagementState(campaignId: string, leadId: string) {
 
 // ------------------------------------------------------------------ eligibility
 
-async function stopReason(workspaceId: string, campaign: { id: string; status: string; requireVerifiedEmail: boolean; icpId?: string | null }, lead: LeadWithCompany): Promise<string | null> {
-  if (STOP_LEAD_STATUSES.includes(lead.status)) return `lead status is ${lead.status}`;
+async function stopReason(workspaceId: string, campaign: { id: string; status: string; requireVerifiedEmail: boolean; icpId?: string | null }, lead: LeadWithCompany, autonomous = false): Promise<string | null> {
+  if (STOP_LEAD_STATUSES.includes(lead.status) && !(autonomous && lead.status === 'DISQUALIFIED')) return `lead status is ${lead.status}`;
   const enrollment = await db().sequenceEnrollment.findUnique({ where: { campaignId_leadId: { campaignId: campaign.id, leadId: lead.id } } });
   if (enrollment && !['ACTIVE', 'PAUSED'].includes(enrollment.status)) return `sequence stopped (${enrollment.status}${enrollment.stopReason ? `: ${enrollment.stopReason}` : ''})`;
   if (campaign.status === 'PREPARING') {
-    if (lead.qualificationReview === 'DISQUALIFIED' || lead.emailVerificationStatus === 'INVALID') return 'prospect excluded from outreach';
+    if (lead.qualificationReview === 'DISQUALIFIED' || (!autonomous && lead.emailVerificationStatus === 'INVALID')) return 'prospect excluded from outreach';
     const suppression = await isSuppressed(workspaceId, lead.emailNormalized);
     return suppression.suppressed ? 'prospect suppressed' : null;
   }
@@ -382,7 +422,7 @@ function variantContextHash(ctx: BuiltContext) {
   return configHash({ settings: ctx.hash, vars: ctx.vars });
 }
 
-export interface GenerateOptions { force?: boolean; batchId?: string | null; actor?: Actor; note?: string; preview?: boolean; approach?: (typeof DRAFT_APPROACHES)[number] }
+export interface GenerateOptions { autonomous?: boolean; autonomousQualification?: Awaited<ReturnType<typeof scoreLead>>; force?: boolean; batchId?: string | null; actor?: Actor; note?: string; preview?: boolean; approach?: (typeof DRAFT_APPROACHES)[number] }
 
 export async function generateForLead(workspaceId: string, campaignId: string, leadId: string, stepId: string, opts: GenerateOptions = {}) {
   const campaign = await loadCampaign(workspaceId, campaignId);
@@ -391,10 +431,12 @@ export async function generateForLead(workspaceId: string, campaignId: string, l
   if (!(await campaignAudience(workspaceId, campaignId, [leadId])).includes(leadId)) throw NotFound('Campaign prospect');
   const actor = opts.actor ?? WORKER_ACTOR;
 
-  const release = opts.preview ? async () => undefined : await acquireLock(`pz:${campaignId}:${leadId}:${stepId}`, 180_000);
+  const release = opts.preview ? async () => undefined : await acquireLock(`pz:${campaignId}:${leadId}:${stepId}`, 180_000, { renewEveryMs: 30_000 });
   if (!release) return { status: 'GENERATING' as const, id: null, preserved: 'generation already in progress' };
   try {
     const existing = opts.preview ? null : await db().leadPersonalization.findUnique({ where: { campaignId_leadId_stepId: { campaignId, leadId, stepId } } });
+    if (opts.autonomous && campaign.status !== 'PREPARING') return { status: 'SKIPPED' as const, id: existing?.id ?? null, reason: 'Campaign preparation stopped.' };
+    if (opts.autonomous && existing?.status === 'REJECTED') return { status: 'REJECTED' as const, id: existing.id, preserved: 'Explicit rejection is preserved.' };
     if (existing && !opts.force) {
       if (existing.status === 'APPROVED') return { status: 'APPROVED' as const, id: existing.id, preserved: 'approved content is frozen; use force to regenerate' };
       if (existing.manuallyEdited) return { status: existing.status, id: existing.id, preserved: 'manually edited content is preserved; use force to regenerate' };
@@ -410,13 +452,14 @@ export async function generateForLead(workspaceId: string, campaignId: string, l
       });
     };
 
-    const stop = await stopReason(workspaceId, campaign, lead);
+    const autonomous = opts.autonomous === true && campaign.status === 'PREPARING';
+    const stop = await stopReason(workspaceId, campaign, lead, autonomous);
     if (stop) {
       const row = await save({ status: 'SKIPPED', error: `Not generated: ${stop}. Automated follow-ups never continue after a reply, opt-out or other stop condition.`, batchId: opts.batchId ?? undefined });
       return { status: 'SKIPPED' as const, id: row?.id ?? null, reason: stop, gateStatus: { contactability: 'BLOCKED' as const } };
     }
 
-    const ctx = await buildContext(workspaceId, campaign, lead, stepId);
+    const ctx = await buildContext(workspaceId, campaign, lead, stepId, autonomous);
     if (ctx.profilePrompt.missing.length && ctx.snapshot.profile) {
       // Missing variables in the PROMPT are allowed (they render empty) but are reported in quality.
       logger.debug({ missing: ctx.profilePrompt.missing }, 'prompt profile variables missing for lead');
@@ -430,7 +473,15 @@ export async function generateForLead(workspaceId: string, campaignId: string, l
       qualified: ctx.qualification.qualified,
       serviceEligible: ctx.allowedServices.length > 0,
     });
-    if (gates.gates.research === 'BLOCKED') {
+    if (autonomous && (!ctx.draftScope || !ctx.writerClaimIds.size)) {
+      const reason = 'INSUFFICIENT_CONTEXT: no eligible evidence for a reliable person or company pitch.';
+      const row = await save({ status: 'NEEDS_RESEARCH', error: reason, researchReportIds: ctx.reportIds, qualityPassed: false,
+        scoreExplanation: { preparationPolicyVersion: 1, draftScope: ctx.draftScope ?? null,
+          evidenceAssessments: ctx.evidenceAssessments, qualification: opts.autonomousQualification ?? { qualificationDecision: 'NEEDS_ADDITIONAL_RESEARCH' } } });
+      return { status: 'NEEDS_RESEARCH' as const, id: row?.id ?? null, reason };
+    }
+
+    if (!autonomous && gates.gates.research === 'BLOCKED') {
       {
         const status = mode === 'skip_lead' ? 'SKIPPED' : 'NEEDS_RESEARCH';
         const msg = `${ctx.claims.length} evidence-backed claim(s) available; ${ctx.resolved.research.minClaims} required. ${mode === 'skip_lead' ? 'Lead skipped by research rules.' : campaign.status === 'PREPARING' ? 'Review the prospect’s research claims, then run preparation again.' : 'Run research for this lead, then generate again.'}${ctx.excludedClaims ? ` (${ctx.excludedClaims} claim(s) excluded by source/age rules.)` : ''}`;
@@ -439,7 +490,7 @@ export async function generateForLead(workspaceId: string, campaignId: string, l
       }
     }
 
-    if (gates.gates.identity === 'BLOCKED' || gates.gates.qualification === 'BLOCKED') {
+    if (!autonomous && (gates.gates.identity === 'BLOCKED' || gates.gates.qualification === 'BLOCKED')) {
       const failures = [
         ...(gates.gates.identity === 'BLOCKED' ? [{ id: 'verified_identity', label: 'Identity not verified', detail: ctx.identity.reason }] : []),
         ...(gates.gates.qualification === 'BLOCKED' ? [{ id: 'icp_qualification', label: ctx.qualification.status === 'EXCLUDED' ? 'Excluded' : ctx.qualification.status === 'REVIEW_REQUIRED' ? 'Qualification review required' : 'Not qualified', detail: ctx.qualification.reason }] : []),
@@ -451,7 +502,10 @@ export async function generateForLead(workspaceId: string, campaignId: string, l
     }
 
     if (gates.gates.serviceEligibility === 'BLOCKED') {
-      const reason = ctx.snapshot.selectedServices?.length ? `No selected approved EMN service is eligible for this prospect: ${ctx.serviceEligibilityExcluded.map((x) => x.reason).join('; ')}` : 'No approved EMN service is selected for this campaign. Select an approved service version before generating outreach.';
+      const eligibilityReasons = ctx.serviceEligibilityExcluded.map(service => service.reason);
+      const reason = eligibilityReasons.length
+        ? `No selected approved EMN service is eligible for this prospect: ${eligibilityReasons.join('; ')}`
+        : 'No campaign-selected service has active, approved offer scope available for drafting.';
       const report = { passed: false, score: 0, checks: [{ id: 'approved_service', label: 'Approved service selection', status: 'fail', detail: reason }] };
       const row = await save({ status: 'BLOCKED', error: reason, quality: report as unknown as Prisma.InputJsonValue, qualityPassed: false, researchReportIds: ctx.reportIds, retrievedKnowledgeIds: ctx.retrievedKnowledgeIds, retrievedExampleIds: ctx.retrievedExampleIds, selectedServiceVersionIds: ctx.snapshot.selectedServices.map((s) => s.serviceVersionId), configHash: ctx.hash, batchId: opts.batchId ?? undefined });
       return { status: 'BLOCKED' as const, id: row?.id ?? null, ...(opts.preview ? { preview: true } : {}), reason, quality: report, gateStatus: gates.gates };
@@ -460,23 +514,57 @@ export async function generateForLead(workspaceId: string, campaignId: string, l
     await save({ status: 'GENERATING', error: null, batchId: opts.batchId ?? undefined });
     const maxLead = campaign.maxAiCostPerLeadUsd !== null ? Number(campaign.maxAiCostPerLeadUsd) : settings.aiMaxCostPerLeadUsd;
     const attribution = { campaignId, leadId, profileVersionId: ctx.snapshot.profile?.versionId ?? null };
-    const vars = {
+    const vars: Record<string, string> = {
       ...ctx.vars,
       profilePrompt: opts.note ? `${ctx.vars.profilePrompt}\n\nOne-off note for this regeneration: ${neutralizeTags(opts.note).slice(0, 1000)}` : ctx.vars.profilePrompt,
       instructions: opts.approach ? `${ctx.vars.instructions}\n\nDraft approach: ${opts.approach.instruction}` : ctx.vars.instructions,
     };
+    vars.instructions += '\nUse only the authorized sender identity and campaign-selected approved service scope in the business context. Omit a sender name if none is authorized.';
+    if (autonomous) {
+      vars.instructions += '\nAutonomous draft scope: ' + ctx.draftScope +
+        '. Use eligible claims only for prospect facts, and treat each exact source excerpt as authoritative over the extracted paraphrase. ' +
+        'For READY_COMPANY, address the company team, omit personal references, and do not infer a person’s role or activity. ' +
+        'Require four dimensions: a cited observable signal, a specific opportunity hypothesis, a direct approved service connection, and a defensible reason to contact now. ' +
+        `Evaluate timing as of ${new Date().toISOString().slice(0, 10)}. ` +
+        'Provide contactTiming using cited evidence of a launch, upcoming event, active initiative, or recent change. State its reason as one verifiable fact about the trigger. When the source excerpt says now available or now has, use that wording. Omit exact dates unless the cited excerpt includes them. The fact that content exists or recurs, an undated archive, public-service notices, and generic topical adjacency are insufficient. Do not assume demand or a distribution gap. Return null serviceVersionId if any dimension is missing. ' +
+        'A public-service or regulatory update is not a sales opportunity unless a cited source shows an applicable campaign, request for support, sponsorship, or external partnership. ' +
+        'Use only the authorized sender identity in the business context; when absent, omit names and sign-offs. Never invent a name. ' +
+        'The opportunity and serviceFit must explain the evidence-to-offer connection without asserting a pain point or buying intent.';
+      if (ctx.draftScope === 'READY_COMPANY') {
+        vars.template = '(company-level email; use no recipient placeholders)';
+        vars.previous = '(previous personal references omitted)';
+      }
+    }
     const executionIds: string[] = [];
     let out: Personalization;
     try {
-      const r = await runAi<Personalization>(workspaceId, 'PERSONALIZATION', vars, { entity: { type: 'lead_personalization', id: `${campaignId}:${leadId}:${stepId}` }, attribution, maxLeadCostUsd: maxLead });
+      const r = await runAi<Personalization>(workspaceId, 'PERSONALIZATION', vars, { entity: { type: 'lead_personalization', id: `${campaignId}:${leadId}:${stepId}` }, attribution, maxLeadCostUsd: maxLead, autonomous });
       executionIds.push(r.executionId);
       out = r.data;
     } catch (e) {
       const err = e as AppError;
+      if (autonomous && err.code === 'AI_PREPARATION_BUSY') throw e;
       const status = err.code === 'AI_COST_LIMIT' || err.code === 'AI_BUDGET_EXCEEDED' ? 'SKIPPED' : 'FAILED';
       const row = await save({ status, error: `${err.code ?? 'ERROR'}: ${err.message}`.slice(0, 1000) });
       if (opts.preview) throw e;
       return { status, id: row?.id ?? null, reason: err.message, code: err.code };
+    }
+
+    const validOpportunityClaims = new Map(ctx.claims.filter(claim => ctx.writerClaimIds.has(claim.id)).map(claim => [claim.id, claim]));
+    const hasSpecificOpportunity = (analysis: Personalization['opportunityAnalysis']) =>
+      ctx.allowedServices.some(service => service.serviceVersionId === analysis.serviceVersionId) &&
+      !!analysis.opportunity?.trim() && !!analysis.serviceFit?.trim() &&
+      analysis.serviceMatchClaimIds.length > 0 && analysis.serviceMatchClaimIds.every(id => validOpportunityClaims.has(id)) &&
+      analysis.facts.some(fact => fact.statement.trim() && analysis.serviceMatchClaimIds.includes(fact.claimId)) &&
+      assessOpportunityTiming(analysis.contactTiming, validOpportunityClaims) &&
+      hasCommercialOutreachContext(ctx.claims, analysis.serviceMatchClaimIds.map(id => validOpportunityClaims.get(id)!));
+    if (autonomous && !hasSpecificOpportunity(out.opportunityAnalysis)) {
+      const reason = 'NO_RELEVANT_OPPORTUNITY: no evidence-backed match to an approved service.';
+      const row = await save({ status: 'BLOCKED', error: reason, qualityPassed: false,
+        scoreExplanation: { preparationPolicyVersion: 1, draftScope: ctx.draftScope ?? null, evidenceAssessments: ctx.evidenceAssessments, executionIds,
+          qualification: opts.autonomousQualification ?? { qualificationDecision: 'NEEDS_ADDITIONAL_RESEARCH' } },
+        researchReportIds: ctx.reportIds });
+      return { status: 'BLOCKED' as const, id: row?.id ?? null, reason };
     }
 
     const others = opts.preview ? [] : await db().leadPersonalization.findMany({ where: { campaignId, stepId, leadId: { not: leadId }, openingLine: { not: null } }, select: { openingLine: true }, take: 300, orderBy: { updatedAt: 'desc' } });
@@ -507,10 +595,29 @@ export async function generateForLead(workspaceId: string, campaignId: string, l
       const factCheckRequired = true;
       try {
         const offerFacts = ctx.approvedOfferFacts.get(opportunityAnalysis.serviceVersionId ?? '');
-        const fc = await factCheck(workspaceId, leadId, [...new Set([subject, openingLine, body, out.cta].filter(Boolean))].join('\n'), [ctx.profileFacts, offerFacts].filter(Boolean).join('\n\n'), { claims: ctx.claims, attribution, maxLeadCostUsd: maxLead });
-        executionIds.push(fc.executionId);
+        const textToCheck = [...new Set([subject, openingLine, body, out.cta,
+          ...(autonomous ? [opportunityAnalysis.opportunity, opportunityAnalysis.serviceFit, opportunityAnalysis.contactTiming?.reason] : []),
+        ].filter(Boolean))].join('\n');
+        const fc = await factCheck(workspaceId, leadId, textToCheck, [ctx.profileFacts, offerFacts].filter(Boolean).join('\n\n'), { claims: autonomous ? [...valid.values()] : ctx.claims, attribution, maxLeadCostUsd: maxLead,
+          autonomousScope: autonomous ? ctx.draftScope : undefined });
+        if (fc.executionId) executionIds.push(fc.executionId);
         fcSentences = fc.sentences;
+        if (autonomous) {
+          fcSentences = [...fcSentences, ...uncoveredDraftText(textToCheck, fcSentences.map(sentence => sentence.text))
+            .map(text => ({ text, verdict: 'UNSUPPORTED' as const, claimIds: [], reason: 'Fact check did not cover this text verbatim.' }))];
+          if (!fcSentences.some(sentence => sentence.verdict === 'SUPPORTED' && sentence.claimIds?.some(id => opportunityAnalysis.serviceMatchClaimIds.includes(id)))) {
+            fcSentences.push({ text: opportunityAnalysis.opportunity ?? '', verdict: 'UNSUPPORTED', claimIds: [],
+              reason: 'No verified observation links the draft to the selected opportunity.' });
+          }
+          const timing = opportunityAnalysis.contactTiming;
+          if (timing && uncoveredDraftText(timing.reason, fcSentences.filter(sentence => sentence.verdict === 'SUPPORTED' &&
+            sentence.claimIds?.some(id => timing.claimIds.includes(id))).map(sentence => sentence.text)).length) {
+            fcSentences.push({ text: timing.reason, verdict: 'UNSUPPORTED', claimIds: [],
+              reason: 'The timing rationale was not supported by the cited signal.' });
+          }
+        }
       } catch (e) {
+        if (autonomous && (e as AppError).code === 'AI_PREPARATION_BUSY') throw e;
         logger.warn({ err: (e as Error).message }, 'fact-check failed during personalization');
       }
 
@@ -518,9 +625,14 @@ export async function generateForLead(workspaceId: string, campaignId: string, l
         subject, openingLine, body, stepOrder: ctx.step.order, newThread: ctx.step.threadMode === 'NEW_THREAD' || ctx.step.order === 1,
         writing: ctx.resolved.writing, usedClaims, invalidClaimIds, availableClaimCount: ctx.claims.length,
         previousEmails: ctx.previous, otherLeadOpenings: others.map((o) => o.openingLine!),
-        factCheck: fcSentences, factCheckRequired, postalAddressConfigured: !!ws.postalAddress?.trim(), insufficientContext: out.insufficientContext,
+        factCheck: fcSentences, factCheckRequired, draftOnly: autonomous, postalAddressConfigured: !!ws.postalAddress?.trim(), insufficientContext: out.insufficientContext,
       });
       applyCommercialRelevanceGate(quality, opportunityAnalysis, ctx.allowedServices);
+      if (autonomous && !hasSpecificOpportunity(opp)) {
+        quality.checks.push({ id: 'opportunity_timing', label: 'Evidence-backed opportunity', status: 'fail',
+          detail: 'No defensible current reason to contact this prospect was supported.' });
+        quality.passed = false;
+      }
       const ruleChecks = checkRuleTriggerTerms(ctx.snapshot.outreachRules ?? [], `${subject ?? ''}\n${openingLine ?? ''}\n${body}\n${out.cta ?? ''}`);
       quality.checks.push(...ruleChecks);
       if (ruleChecks.some((c) => c.status === 'fail')) quality.passed = false;
@@ -529,7 +641,7 @@ export async function generateForLead(workspaceId: string, campaignId: string, l
 
     let evaluated = await evaluate(out);
     let rewriteAttempted = false;
-    if (!evaluated.quality.passed && evaluated.fcSentences?.length) {
+    if (!evaluated.quality.passed && (evaluated.fcSentences?.length || autonomous)) {
       rewriteAttempted = true;
       const feedback = evaluated.quality.checks.filter((check) => check.status === 'fail')
         .map((check) => `${check.label}: ${check.detail}`).join('\n');
@@ -537,10 +649,11 @@ export async function generateForLead(workspaceId: string, campaignId: string, l
         const rewrite = await runAi<Personalization>(workspaceId, 'PERSONALIZATION', {
           ...vars,
           instructions: `${vars.instructions}\n\nRewrite once using the original approved offer and evidence. Address the following evaluation findings.\n${wrapUntrusted('evaluation', feedback, 2500)}`,
-        }, { entity: { type: 'lead_personalization', id: `${campaignId}:${leadId}:${stepId}` }, attribution, maxLeadCostUsd: maxLead });
+        }, { entity: { type: 'lead_personalization', id: `${campaignId}:${leadId}:${stepId}` }, attribution, maxLeadCostUsd: maxLead, autonomous });
         executionIds.push(rewrite.executionId);
         evaluated = await evaluate(rewrite.data);
       } catch (e) {
+        if (autonomous && (e as AppError).code === 'AI_PREPARATION_BUSY') throw e;
         logger.warn({ err: (e as Error).message }, 'controlled personalization rewrite failed');
       }
     }
@@ -549,11 +662,11 @@ export async function generateForLead(workspaceId: string, campaignId: string, l
     const costAgg = await db().aiExecution.aggregate({ where: { id: { in: executionIds } }, _sum: { costUsd: true } });
     const unpriced = await db().aiExecution.count({ where: { id: { in: executionIds }, costIsEstimate: true } });
     const cost = Number(costAgg._sum.costUsd ?? 0);
-    const citedIds = new Set([...usedClaims.map((claim) => claim.id), ...opportunityAnalysis.serviceMatchClaimIds, ...(fcSentences ?? []).flatMap((sentence) => sentence.claimId ? [sentence.claimId] : [])]);
+    const citedIds = new Set([...usedClaims.map((claim) => claim.id), ...opportunityAnalysis.serviceMatchClaimIds, ...(opportunityAnalysis.contactTiming?.claimIds ?? []).filter(id => validOpportunityClaims.has(id)), ...(fcSentences ?? []).flatMap(sentence => sentence.claimIds ?? []).filter(id => validOpportunityClaims.has(id))]);
     const selectedServiceVersionIds = opportunityAnalysis.serviceVersionId ? [opportunityAnalysis.serviceVersionId] : [];
     const provenance = { retrievedKnowledgeIds: ctx.retrievedKnowledgeIds, retrievedExampleIds: ctx.retrievedExampleIds,
       researchEvidenceIds: [...new Set(ctx.claims.filter((claim) => citedIds.has(claim.id)).map((claim) => claim.evidence.id))], selectedServiceVersionIds };
-    const explanation = { rewriteAttempted, decision: quality.passed ? 'PASS' : 'HOLD', factors: quality.scoreExplanation, disclaimer: quality.scoreDisclaimer, basis: out.personalizationBasis, opportunityAnalysis, factCheck: fcSentences, provenance, model: null as string | null, frozenConfig: ctx.frozen, missingPromptVariables: ctx.profilePrompt.missing };
+    const explanation = { ...(autonomous ? { preparationPolicyVersion: 1, draftScope: ctx.draftScope, evidenceAssessments: ctx.evidenceAssessments, qualification: opts.autonomousQualification ?? { qualificationDecision: 'NEEDS_ADDITIONAL_RESEARCH' }, executionIds } : {}), rewriteAttempted, decision: quality.passed ? 'PASS' : 'HOLD', factors: quality.scoreExplanation, disclaimer: quality.scoreDisclaimer, basis: out.personalizationBasis, opportunityAnalysis, factCheck: fcSentences, provenance, model: null as string | null, frozenConfig: ctx.frozen, missingPromptVariables: ctx.profilePrompt.missing };
 
     if (opts.preview) {
       return { status: quality.passed ? 'GENERATED' : 'BLOCKED', preview: true, subject, subjectAlternatives: out.subjectAlternatives, openingLine, body, cta: out.cta, usedClaims: usedClaims.map((c) => ({ id: c.id, text: c.text, url: c.evidence.url, fetchedAt: c.evidence.fetchedAt })), opportunityAnalysis, quality, costUsd: cost, costIsEstimate: unpriced > 0, prompt: { profile: ctx.profilePrompt.text, instructions: ctx.vars.instructions }, explanation, variantContextHash: variantContextHash(ctx), executionIds,
@@ -565,17 +678,26 @@ export async function generateForLead(workspaceId: string, campaignId: string, l
     const revision = prev.revision + 1;
     // Model output is never its own approval. Passing quality checks is necessary but not
     // sufficient; a human must explicitly approve this revision before send preparation.
-    const content = { subject, openingLine, body, cta: out.cta?.trim() || null };
+    const content = !quality.passed
+      ? { subject: null, openingLine: null, body: null, cta: null }
+      : { subject, openingLine, body, cta: out.cta?.trim() || null };
     const row = await db().$transaction(async (tx) => {
+      if (autonomous) {
+        const preparing = await tx.campaign.count({ where: { id: campaignId, workspaceId, status: 'PREPARING' } });
+        const safeIds = [...citedIds].filter(id => z.uuid().safeParse(id).success && validOpportunityClaims.has(id));
+        if (safeIds.length !== citedIds.size) throw new AppError('QUALITY_CHECK_FAILED', 'The draft references an invalid or ineligible claim.', 400);
+        const rejected = await tx.researchClaim.count({ where: { workspaceId, id: { in: safeIds }, status: 'REJECTED' } });
+        if (!preparing || rejected) throw new AppError('CONFLICT', 'Preparation stopped or a cited claim was rejected during generation.', 409);
+      }
       const r = await tx.leadPersonalization.update({
-        where: { id: prev.id, revision: prev.revision, ...(opts.force ? {} : { manuallyEdited: false }) },
+        where: { id: prev.id, revision: prev.revision, ...(autonomous ? { status: 'GENERATING' as const } : {}), ...(opts.force ? {} : { manuallyEdited: false }) },
         data: {
-          ...content, variantId: ctx.variant.id, subjectAlternatives: out.subjectAlternatives.slice(0, 5), usedClaimIds: usedClaims.map((c) => c.id), researchReportIds: ctx.reportIds, retrievedKnowledgeIds: ctx.retrievedKnowledgeIds, retrievedExampleIds: ctx.retrievedExampleIds, selectedServiceVersionIds,
+          ...content, variantId: ctx.variant.id, subjectAlternatives: autonomous || !quality.passed ? [] : out.subjectAlternatives.slice(0, 5), usedClaimIds: usedClaims.map((c) => c.id), researchReportIds: ctx.reportIds, retrievedKnowledgeIds: ctx.retrievedKnowledgeIds, retrievedExampleIds: ctx.retrievedExampleIds, selectedServiceVersionIds,
           quality: quality as unknown as Prisma.InputJsonValue, qualityPassed: quality.passed, score: quality.score, scoreExplanation: explanation as unknown as Prisma.InputJsonValue,
           costUsd: { increment: cost }, costIsEstimate: unpriced > 0, status: quality.passed ? 'GENERATED' : 'BLOCKED',
           manuallyEdited: false, editedById: null, editedAt: null,
           approvedById: null, approvedAt: null, approvedContentHash: null,
-          configHash: ctx.hash, profileVersionId: ctx.snapshot.profile?.versionId ?? null, revision, error: null, generatedAt: new Date(),
+          configHash: ctx.hash, profileVersionId: ctx.snapshot.profile?.versionId ?? null, revision, error: autonomous && !quality.passed ? 'QA_FAILED: automated correction did not pass evidence and quality checks.' : null, generatedAt: new Date(),
         },
       });
       await tx.personalizationRevision.create({ data: { workspaceId, personalizationId: r.id, revision, source: 'AI', ...content, usedClaimIds: r.usedClaimIds, retrievedKnowledgeIds: ctx.retrievedKnowledgeIds, retrievedExampleIds: ctx.retrievedExampleIds, selectedServiceVersionIds, quality: quality as unknown as Prisma.InputJsonValue, score: quality.score, costUsd: cost, executionIds, createdById: actor.userId ?? null } });
@@ -715,12 +837,17 @@ export async function leadReview(workspaceId: string, campaignId: string, leadId
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     }),
   ]);
-  const cost = await db().aiExecution.aggregate({ where: { workspaceId, campaignId, leadId }, _sum: { costUsd: true } });
+  const usage = await db().aiExecution.groupBy({
+    by: ['task', 'costIsEstimate'], where: { workspaceId, campaignId, leadId },
+    _sum: { costUsd: true, inputTokens: true, outputTokens: true }, _count: { _all: true },
+  });
   return {
     lead, identity, qualification, steps: (campaign.sequence?.steps ?? []).map((s) => ({ id: s.id, order: s.order, personalizationMode: s.personalizationMode, threadMode: s.threadMode })),
     personalizations: rows.map((r) => ({ ...r, contentHashMatches: r.status === 'APPROVED' ? r.approvedContentHash === contentHashOf(r) : null })),
     research: { readiness: researchReadiness(reports[0]?.status, ev.claims.length, pendingClaims.length, research.minClaims), pendingClaims, claims: ev.claims.map((c) => ({ id: c.id, text: c.text, quote: c.quote, category: c.category, confidence: c.confidence, url: c.evidence.url, title: c.evidence.title, fetchedAt: c.evidence.fetchedAt, sourceType: c.evidence.sourceType })), excludedByRules: ev.excluded, reports: reports.map((r) => ({ id: r.id, leadId: r.leadId, status: r.status, summary: r.summary, error: r.error, createdAt: r.createdAt, completedAt: r.completedAt, sources: r.evidence, extractionAttempts: extractionAttempts.filter(a => a.entityId === r.id) })) },
-    aiCostUsd: Number(cost._sum.costUsd ?? 0),
+    aiCostUsd: usage.reduce((total, stage) => total + Number(stage._sum.costUsd ?? 0), 0),
+    aiStages: usage.map(stage => ({ task: stage.task, estimated: stage.costIsEstimate, executions: stage._count._all,
+      costUsd: Number(stage._sum.costUsd ?? 0), inputTokens: stage._sum.inputTokens ?? 0, outputTokens: stage._sum.outputTokens ?? 0 })),
   };
 }
 
@@ -746,7 +873,7 @@ export async function editPersonalization(workspaceId: string, id: string, input
       const ws0 = await db().workspace.findUniqueOrThrow({ where: { id: workspaceId } });
       const maxLead = p.campaign.maxAiCostPerLeadUsd !== null ? Number(p.campaign.maxAiCostPerLeadUsd) : readSettings(ws0.settings).aiMaxCostPerLeadUsd;
       const r = await factCheck(workspaceId, p.leadId, [...new Set([content.subject, content.openingLine, content.body, content.cta].filter(Boolean))].join('\n'), [ctx.profileFacts, offerFacts].filter(Boolean).join('\n\n'), { claims: ctx.claims, attribution: { campaignId: p.campaignId, leadId: p.leadId }, maxLeadCostUsd: maxLead });
-      fc = r.sentences; executionIds.push(r.executionId);
+      fc = r.sentences; if (r.executionId) executionIds.push(r.executionId);
     } catch (e) { logger.warn({ err: (e as Error).message }, 'fact-check after edit failed'); }
   }
   const valid = new Map(ctx.claims.map((c) => [c.id, c]));
@@ -845,7 +972,7 @@ export async function listForCampaign(workspaceId: string, campaignId: string, q
   const campaign = await loadCampaign(workspaceId, campaignId);
   const where: Prisma.LeadPersonalizationWhereInput = { workspaceId, campaignId, ...(q.status ? { status: q.status } : {}), ...(q.stepId ? { stepId: q.stepId } : {}), ...(q.q ? { lead: { OR: [{ emailNormalized: { contains: q.q.toLowerCase() } }, { firstName: { contains: q.q, mode: 'insensitive' } }, { lastName: { contains: q.q, mode: 'insensitive' } }] } } : {}) };
   const [items, total, byStatus, cost] = await Promise.all([
-    db().leadPersonalization.findMany({ where, orderBy: [{ updatedAt: 'desc' }], skip: (q.page - 1) * q.pageSize, take: q.pageSize, select: { id: true, leadId: true, stepId: true, status: true, subject: true, openingLine: true, score: true, qualityPassed: true, quality: true, costUsd: true, costIsEstimate: true, manuallyEdited: true, revision: true, error: true, configHash: true, updatedAt: true, lead: { select: { id: true, email: true, firstName: true, lastName: true, title: true, companyId: true, company: { select: { name: true } } } }, step: { select: { order: true } }, variant: { select: { label: true } } } }),
+    db().leadPersonalization.findMany({ where, orderBy: [{ updatedAt: 'desc' }], skip: (q.page - 1) * q.pageSize, take: q.pageSize, select: { id: true, leadId: true, stepId: true, status: true, subject: true, openingLine: true, score: true, qualityPassed: true, quality: true, scoreExplanation: true, costUsd: true, costIsEstimate: true, manuallyEdited: true, revision: true, error: true, configHash: true, updatedAt: true, lead: { select: { id: true, email: true, firstName: true, lastName: true, title: true, companyId: true, company: { select: { name: true } } } }, step: { select: { order: true } }, variant: { select: { label: true } } } }),
     db().leadPersonalization.count({ where }),
     db().leadPersonalization.groupBy({ by: ['status'], where: { workspaceId, campaignId }, _count: { _all: true } }),
     db().aiExecution.aggregate({ where: { workspaceId, campaignId }, _sum: { costUsd: true } }),
@@ -868,7 +995,8 @@ export async function listForCampaign(workspaceId: string, campaignId: string, q
     }));
   }
   return {
-    items: items.map((i) => ({ ...i, research: readiness.get(i.leadId), warnings: ((i.quality as unknown as QualityReport | null)?.checks ?? []).filter((c) => c.status !== 'pass').map((c) => `${c.label}: ${c.detail}`), quality: undefined })),
+    items: items.map((i) => ({ ...i, draftScope: (i.scoreExplanation as { draftScope?: string } | null)?.draftScope,
+      scoreExplanation: undefined, research: readiness.get(i.leadId), warnings: ((i.quality as unknown as QualityReport | null)?.checks ?? []).filter((c) => c.status !== 'pass').map((c) => `${c.label}: ${c.detail}`), quality: undefined })),
     total,
     summary: { byStatus: Object.fromEntries(byStatus.map((b) => [b.status, b._count._all])), aiCostUsd: Number(cost._sum.costUsd ?? 0) },
   };
@@ -890,10 +1018,18 @@ export const BatchSchema = z.object({
   maxCostUsd: z.number().min(0).max(10000).nullable().optional(),
 });
 
-async function plannedPairs(workspaceId: string, campaignId: string, input: z.infer<typeof BatchSchema>) {
+async function plannedPairs(workspaceId: string, campaignId: string, input: z.infer<typeof BatchSchema>,
+  page?: { afterLeadId?: string }) {
   const campaign = await loadCampaign(workspaceId, campaignId);
   const steps = (campaign.sequence?.steps ?? []).filter((s) => s.personalizationMode !== 'TEMPLATE_ONLY' && (!input.stepIds?.length || input.stepIds.includes(s.id)));
-  const leads = await campaignAudience(workspaceId, campaignId, input.leadIds);
+  const pageSize = 250;
+  const pageRows = page ? await db().lead.findMany({
+    where: { workspaceId, ...(page.afterLeadId ? { id: { gt: page.afterLeadId } } : {}),
+      listMembers: { some: { workspaceId, list: { campaigns: { some: { workspaceId, campaignId } } } } } },
+    orderBy: { id: 'asc' }, take: pageSize + 1, select: { id: true },
+  }) : [];
+  const leads = page ? pageRows.slice(0, pageSize).map(row => row.id) : await campaignAudience(workspaceId, campaignId, input.leadIds);
+  const nextLeadId = pageRows.length > pageSize ? leads[leads.length - 1] : null;
   const existing = await db().leadPersonalization.findMany({ where: { campaignId, leadId: { in: leads }, stepId: { in: steps.map((s) => s.id) } }, select: { leadId: true, stepId: true, status: true, manuallyEdited: true } });
   const key = (l: string, s: string) => `${l}:${s}`;
   const ex = new Map(existing.map((e) => [key(e.leadId, e.stepId), e]));
@@ -902,17 +1038,18 @@ async function plannedPairs(workspaceId: string, campaignId: string, input: z.in
   for (const l of leads) for (const s of steps) {
     const e = ex.get(key(l, s.id));
     if (e && (['GENERATING', 'QUEUED'].includes(e.status) || (!input.force &&
-      (e.status === 'APPROVED' || e.manuallyEdited || (input.onlyMissing && (e.status === 'GENERATED' || (e.status === 'BLOCKED' && campaign.status !== 'PREPARING'))))))) {
+      (e.status === 'APPROVED' || (page && e.status === 'REJECTED') || e.manuallyEdited || (input.onlyMissing && (e.status === 'GENERATED' || (e.status === 'BLOCKED' && campaign.status !== 'PREPARING'))))))) {
       preserved++;
       continue;
     }
     pairs.push({ leadId: l, stepId: s.id });
   }
-  return { campaign, steps, leads, pairs, preserved };
+  return { campaign, steps, leads, pairs, preserved, nextLeadId };
 }
 
-export async function estimateBatch(workspaceId: string, campaignId: string, input: z.infer<typeof BatchSchema>) {
-  const { campaign, steps, leads, pairs, preserved } = await plannedPairs(workspaceId, campaignId, input);
+export async function estimateBatch(workspaceId: string, campaignId: string, input: z.infer<typeof BatchSchema>,
+  plan?: Awaited<ReturnType<typeof plannedPairs>>) {
+  const { campaign, steps, leads, pairs, preserved } = plan ?? await plannedPairs(workspaceId, campaignId, input);
   if (!pairs.length) return { leads: leads.length, steps: steps.length, generations: 0, preserved, estimatedUsd: 0, perGenerationUsd: 0, priced: true, note: 'Nothing to generate.' };
   // Build a real prompt for a sample pair to size the request.
   let chars = 9000;
@@ -931,29 +1068,36 @@ export async function estimateBatch(workspaceId: string, campaignId: string, inp
   };
 }
 
-export async function createBatch(workspaceId: string, campaignId: string, input: z.infer<typeof BatchSchema>, actor: Actor, { prepareProspects = false } = {}) {
-  const est = await estimateBatch(workspaceId, campaignId, input);
-  const { pairs } = await plannedPairs(workspaceId, campaignId, input);
-  if (!pairs.length) throw new AppError('CONFLICT', prepareProspects
+export async function createBatch(workspaceId: string, campaignId: string, input: z.infer<typeof BatchSchema>, actor: Actor, { prepareProspects = false, autonomous = false, afterLeadId }: { prepareProspects?: boolean; autonomous?: boolean; afterLeadId?: string } = {}) {
+  const plan = await plannedPairs(workspaceId, campaignId, input, autonomous ? { afterLeadId } : undefined);
+  const { pairs, nextLeadId } = plan;
+  const est = await estimateBatch(workspaceId, campaignId, input, plan);
+  if (!pairs.length && !nextLeadId && !afterLeadId) throw new AppError('CONFLICT', prepareProspects
     ? 'No drafts to prepare. Add prospects and an AI-enabled step, or check existing drafts and runs.'
     : 'Nothing to generate (everything is approved, edited or already generated). Use force to regenerate.', 409);
   if (pairs.length > 5000) throw new AppError('VALIDATION_FAILED', 'At most 5,000 generations per batch', 400);
-  const batch = await db().personalizationBatch.create({ data: { workspaceId, campaignId, status: 'RUNNING', total: pairs.length, estimatedCostUsd: est.estimatedUsd, maxCostUsd: input.maxCostUsd ?? null, options: { ...input, prepareProspects } as Prisma.InputJsonValue, createdById: actor.userId ?? null } });
-  const queued = [];
-  for (const p of pairs) {
-    const key = { workspaceId, campaignId, leadId: p.leadId, stepId: p.stepId };
-    const updated = await db().leadPersonalization.updateMany({
-      where: { ...key, status: { notIn: input.force ? ['GENERATING', 'QUEUED'] : ['APPROVED', 'GENERATING', 'QUEUED'] }, ...(input.force ? {} : { manuallyEdited: false }) },
-      data: { status: 'QUEUED', batchId: batch.id, error: null },
-    });
-    const created = updated.count ? 0 : (await db().leadPersonalization.createMany({
-      data: { ...key, status: 'QUEUED', batchId: batch.id }, skipDuplicates: true,
-    })).count;
-    if (updated.count || created) queued.push(p);
-  }
-  if (queued.length !== pairs.length) {
-    await db().personalizationBatch.update({ where: { id: batch.id }, data: { total: queued.length, ...(queued.length ? {} : { status: 'COMPLETED', completedAt: new Date() }) } });
-  }
+  const allocate = async (tx: Prisma.TransactionClient) => {
+    const batch = await tx.personalizationBatch.create({ data: { workspaceId, campaignId, status: pairs.length ? 'RUNNING' : 'COMPLETED', completedAt: pairs.length ? null : new Date(), total: pairs.length, estimatedCostUsd: est.estimatedUsd, maxCostUsd: input.maxCostUsd ?? null, options: { ...input, prepareProspects, autonomous, nextLeadId, ...(autonomous ? { preparationPolicyVersion: 1 } : {}) } as Prisma.InputJsonValue, createdById: actor.userId ?? null } });
+    const queued = [];
+    for (const p of pairs) {
+      const key = { workspaceId, campaignId, leadId: p.leadId, stepId: p.stepId };
+      const updated = await tx.leadPersonalization.updateMany({
+        where: { ...key, status: { notIn: [...(input.force ? ['GENERATING', 'QUEUED'] as const : ['APPROVED', 'GENERATING', 'QUEUED'] as const), ...(autonomous ? ['REJECTED'] as const : [])] }, ...(input.force ? {} : { manuallyEdited: false }) },
+        data: { status: 'QUEUED', batchId: batch.id, error: null },
+      });
+      const created = updated.count ? 0 : (await tx.leadPersonalization.createMany({
+        data: { ...key, status: 'QUEUED', batchId: batch.id }, skipDuplicates: true,
+      })).count;
+      if (updated.count || created) queued.push(p);
+    }
+    if (queued.length !== pairs.length) {
+      await tx.personalizationBatch.update({ where: { id: batch.id }, data: { total: queued.length, ...(queued.length ? {} : { status: 'COMPLETED', completedAt: new Date() }) } });
+    }
+    return { batch, queued };
+  };
+  const { batch, queued } = autonomous
+    ? await db().$transaction(allocate, { timeout: 60_000 })
+    : await allocate(db());
   // Steps are generated in order per lead so follow-ups can see earlier drafts.
   const byLead = new Map<string, string[]>();
   const order = new Map((await loadCampaign(workspaceId, campaignId)).sequence?.steps.map((s) => [s.id, s.order]) ?? []);
@@ -963,33 +1107,61 @@ export async function createBatch(workspaceId: string, campaignId: string, input
     try {
       await enqueue(QUEUES.personalize, 'personalize.lead', { workspaceId, campaignId, leadId, stepIds, batchId: batch.id, force: input.force }, { jobId: `pz-${batch.id}-${leadId}`, attempts: 3, backoff: { type: 'exponential', delay: 10_000 } });
     } catch (error) {
-      await markBatchLeadFailed(workspaceId, { campaignId, leadId, stepIds, batchId: batch.id }, `Could not queue draft generation: ${(error as Error).message}`);
+      if (autonomous) logger.error({ batchId: batch.id, leadId, err: (error as Error).message }, 'Preparation job awaiting reconciliation');
+      else await markBatchLeadFailed(workspaceId, { campaignId, leadId, stepIds, batchId: batch.id }, `Could not queue draft generation: ${(error as Error).message}`);
     }
   }
+  if (!queued.length && autonomous && nextLeadId) await queuePreparationContinuation(batch.id, workspaceId);
   await audit(workspaceId, actor, 'personalization.batch_created', { type: 'campaign', id: campaignId }, { batchId: batch.id, generations: queued.length, estimatedUsd: est.estimatedUsd });
-  return { batchId: batch.id, generations: queued.length, estimate: est };
+  return { batchId: batch.id, generations: queued.length, estimate: est, nextLeadId };
 }
 
 /** Worker: generate all requested steps for one lead within a batch, respecting the batch cost cap. */
 export async function processBatchLead(workspaceId: string, data: { campaignId: string; leadId: string; stepIds: string[]; batchId: string; force?: boolean }) {
   const batch = await db().personalizationBatch.findFirst({ where: { id: data.batchId, workspaceId } });
   if (!batch || batch.status !== 'RUNNING') return { skipped: 'batch is inactive' };
+  const autonomous = (batch.options as { autonomous?: boolean } | null)?.autonomous === true;
+  let autonomousQualification: Awaited<ReturnType<typeof scoreLead>> = null;
   const prepareProspects = (batch.options as { prepareProspects?: boolean } | null)?.prepareProspects === true;
   if (prepareProspects) {
+    const outstanding = await db().leadPersonalization.count({ where: {
+      workspaceId, batchId: batch.id, leadId: data.leadId, status: { in: ['QUEUED', 'GENERATING'] },
+    } });
+    if (!outstanding) return { skipped: 'all assigned steps already processed' };
     const campaign = await loadCampaign(workspaceId, data.campaignId);
     if (campaign.status !== 'PREPARING') {
       await markBatchLeadFailed(workspaceId, data, 'Campaign preparation stopped.');
       return { skipped: 'campaign preparation stopped' };
     }
     const lead = await db().lead.findFirst({ where: { workspaceId, id: data.leadId }, include: { company: true } });
-    if (lead && !(await stopReason(workspaceId, campaign, lead))) {
-      await runResearch(workspaceId, { leadId: data.leadId, campaignId: data.campaignId });
+    if (lead && !(await stopReason(workspaceId, campaign, lead, autonomous))) {
+      const research = await runResearch(workspaceId, { leadId: data.leadId, campaignId: data.campaignId, autonomous });
+      if (!await db().personalizationBatch.count({ where: { id: batch.id, status: 'RUNNING' } })) return { skipped: 'campaign preparation paused' };
       // A draft run should not reset a human-approved qualification used by another campaign.
       const reviewedScore = lead.qualificationReview === 'QUALIFIED'
         ? await prospectQualificationScore(workspaceId, lead.id, campaign.icpId) : null;
       const currentReview = reviewedScore?.qualified && reviewedScore.id === lead.qualificationReviewScoreId &&
         isCurrentQualificationScore(reviewedScore, await getImportExclusions(workspaceId, prospectExclusionSubject(lead)));
-      if (!currentReview && (await supportedClaims(workspaceId, data.leadId)).length) await scoreLead(workspaceId, data.leadId, campaign.icpId);
+      if (autonomous) {
+        const { snapshot } = await effectiveSnapshot(workspaceId, campaign);
+        const policy = resolveFromSnapshot(snapshot, null, null).research;
+        const evidencePolicy = { companyWebsite: lead.company?.website };
+        let evidence = await evidenceForLead(workspaceId, lead, policy, undefined, evidencePolicy);
+        if (research && !evidence.claims.length && await db().personalizationBatch.count({ where: { id: batch.id, status: 'RUNNING' } })) {
+          await runResearch(workspaceId, { leadId: data.leadId, campaignId: data.campaignId,
+            ...(research.claims ? { depth: 'DEEP' as const } : { retryMissing: true, retryReportId: research.reportId }),
+            autonomous });
+          evidence = await evidenceForLead(workspaceId, lead, policy, undefined, evidencePolicy);
+        }
+        if (campaign.icpId && evidence.claims.length && !currentReview) {
+          autonomousQualification = await scoreLead(workspaceId, data.leadId, campaign.icpId, data.campaignId, evidence.claims).catch(error => {
+            logger.warn({ leadId: data.leadId, code: (error as AppError).code }, 'Autonomous ICP assessment unresolved');
+            return null;
+          });
+        }
+      } else if (!currentReview && (await supportedClaims(workspaceId, data.leadId)).length) {
+        await scoreLead(workspaceId, data.leadId, campaign.icpId, data.campaignId);
+      }
     }
   }
   for (const stepId of data.stepIds) {
@@ -997,8 +1169,8 @@ export async function processBatchLead(workspaceId: string, data: { campaignId: 
     if (!row || row.batchId !== batch.id || !['QUEUED', 'GENERATING'].includes(row.status)) continue; // already handled (retry-safe)
     const fresh = await db().personalizationBatch.findUniqueOrThrow({ where: { id: batch.id } });
     if (fresh.status === 'CANCELLED') {
-      await db().leadPersonalization.update({ where: { id: row.id }, data: { status: 'SKIPPED', error: fresh.error ?? 'batch cancelled' } });
-      await bump(batch.id, 'skipped', 0);
+      const skipped = await db().leadPersonalization.updateMany({ where: { id: row.id, batchId: batch.id, status: 'QUEUED' }, data: { status: 'SKIPPED', error: fresh.error ?? 'batch cancelled' } });
+      if (skipped.count) await bump(batch.id, 'skipped', 0);
       continue;
     }
     if (prepareProspects && !await db().campaign.count({ where: { workspaceId, id: data.campaignId, status: 'PREPARING' } })) {
@@ -1006,13 +1178,87 @@ export async function processBatchLead(workspaceId: string, data: { campaignId: 
       break;
     }
     // Unexpected errors propagate: the row stays QUEUED so the BullMQ retry picks it up; the last attempt marks it failed.
-    const r = await generateForLead(workspaceId, data.campaignId, data.leadId, stepId, { batchId: batch.id, force: data.force });
+    const r = await generateForLead(workspaceId, data.campaignId, data.leadId, stepId, { batchId: batch.id, force: data.force, autonomous, autonomousQualification });
     if (r.status === 'GENERATING') throw new Error('Generation for this lead/step is already in progress; retrying later'); // lock held elsewhere — let BullMQ retry
     const cost = 'costUsd' in r && typeof r.costUsd === 'number' ? r.costUsd : 0;
     const kind = ['FAILED', 'BLOCKED'].includes(r.status) ? 'failed' : r.status === 'SKIPPED' || r.status === 'NEEDS_RESEARCH' ? 'skipped' : 'done';
     await bump(batch.id, kind, cost);
   }
   return { ok: true };
+}
+
+async function queuePreparationContinuation(batchId: string, workspaceId: string) {
+  await enqueue(QUEUES.personalize, 'personalize.continue', { workspaceId, batchId },
+    { jobId: `pz-continue-${batchId}`, delay: 2_000 }).catch(error => {
+    logger.error({ batchId, err: (error as Error).message }, 'Could not enqueue next preparation page');
+  });
+}
+
+export async function recoverAutonomousPreparation() {
+  const batches = await db().personalizationBatch.findMany({
+    where: { status: 'RUNNING', campaign: { status: 'PREPARING' }, options: { path: ['autonomous'], equals: true },
+      createdAt: { lt: new Date(Date.now() - 60_000) } },
+    orderBy: { createdAt: 'asc' }, take: 20,
+  });
+  for (const batch of batches) {
+    const pending = await db().leadPersonalization.findMany({
+      where: { batchId: batch.id, status: { in: ['QUEUED', 'GENERATING'] } },
+      orderBy: { step: { order: 'asc' } }, select: { leadId: true, stepId: true },
+    });
+    const leads = new Map<string, string[]>();
+    for (const row of pending) leads.set(row.leadId, [...(leads.get(row.leadId) ?? []), row.stepId]);
+    for (const [leadId, stepIds] of leads) {
+      const jobId = `pz-${batch.id}-${leadId}`;
+      const job = await queue(QUEUES.personalize).getJob(jobId);
+      const data = { workspaceId: batch.workspaceId, campaignId: batch.campaignId, batchId: batch.id, leadId, stepIds };
+      if (!job) {
+        await enqueue(QUEUES.personalize, 'personalize.lead', data, { jobId, attempts: 3, backoff: { type: 'exponential', delay: 10_000 } });
+      } else if (await job.getState() === 'failed') {
+        await markBatchLeadFailed(batch.workspaceId, data, job.failedReason || 'Preparation job exhausted its retry budget.');
+      }
+    }
+    if (!pending.length) {
+      const statuses = await db().leadPersonalization.groupBy({
+        by: ['status'], where: { batchId: batch.id }, _count: { _all: true },
+      });
+      const counts = { done: 0, failed: 0, skipped: 0 };
+      for (const row of statuses) {
+        const key = ['BLOCKED', 'FAILED'].includes(row.status) ? 'failed'
+          : ['SKIPPED', 'NEEDS_RESEARCH'].includes(row.status) ? 'skipped' : 'done';
+        counts[key] += row._count._all;
+      }
+      const completed = await db().personalizationBatch.updateMany({ where: { id: batch.id, status: 'RUNNING' },
+        data: { status: 'COMPLETED', completedAt: new Date(), ...counts } });
+      const options = batch.options as { nextLeadId?: string | null };
+      if (completed.count && options.nextLeadId) await queuePreparationContinuation(batch.id, batch.workspaceId);
+    }
+  }
+  const pages = await db().personalizationBatch.findMany({
+    where: { status: 'COMPLETED', campaign: { status: 'PREPARING' },
+      options: { path: ['autonomous'], equals: true },
+      NOT: { options: { path: ['nextLeadId'], equals: Prisma.AnyNull } },
+      completedAt: { gte: new Date(Date.now() - 86_400_000), lt: new Date(Date.now() - 60_000) } },
+    orderBy: { completedAt: 'desc' }, distinct: ['campaignId'], take: 20,
+    select: { id: true, workspaceId: true, campaignId: true },
+  });
+  for (const page of pages) {
+    const latest = await db().personalizationBatch.findFirst({
+      where: { workspaceId: page.workspaceId, campaignId: page.campaignId, options: { path: ['prepareProspects'], equals: true } },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { id: true },
+    });
+    if (latest?.id === page.id && !await queue(QUEUES.personalize).getJob(`pz-continue-${page.id}`)) {
+      await queuePreparationContinuation(page.id, page.workspaceId);
+    }
+  }
+  return { inspected: batches.length, continuationPages: pages.length };
+}
+
+export async function continuePreparation(workspaceId: string, batchId: string) {
+  const batch = await db().personalizationBatch.findFirst({ where: { id: batchId, workspaceId, status: 'COMPLETED' } });
+  const options = batch?.options as { autonomous?: boolean; nextLeadId?: string } | undefined;
+  if (!batch || !options?.autonomous || !options.nextLeadId) return { skipped: true };
+  const { activatePreparation } = await import('./engine.js');
+  return activatePreparation(workspaceId, batch.campaignId, WORKER_ACTOR, true, options.nextLeadId, batch.id);
 }
 
 async function bump(batchId: string, field: 'done' | 'failed' | 'skipped', cost: number) {
@@ -1022,7 +1268,12 @@ async function bump(batchId: string, field: 'done' | 'failed' | 'skipped', cost:
     await db().personalizationBatch.update({ where: { id: batchId }, data: { status: 'CANCELLED', skipped: { increment: sk.count }, error: `Batch cost cap $${Number(b.maxCostUsd)} reached ($${Number(b.spentUsd).toFixed(4)} spent)`, completedAt: new Date() } });
     await notifyWorkspace(b.workspaceId, 'MANAGER', { type: 'ai.budget', title: 'Personalization batch stopped at its cost cap', link: `/campaigns/${b.campaignId}` });
   } else if (b.status === 'RUNNING' && b.done + b.failed + b.skipped >= b.total) {
-    await db().personalizationBatch.update({ where: { id: batchId }, data: { status: 'COMPLETED', completedAt: new Date() } });
+    const finished = await db().personalizationBatch.updateMany({ where: { id: batchId, status: 'RUNNING' },
+      data: { status: 'COMPLETED', completedAt: new Date() } });
+    const options = b.options as { autonomous?: boolean; nextLeadId?: string } | null;
+    if (finished.count && options?.autonomous && options.nextLeadId) {
+      await queuePreparationContinuation(batchId, b.workspaceId);
+    }
   }
   await publish(b.workspaceId, 'personalization.batch', { batchId, campaignId: b.campaignId });
 }
@@ -1037,6 +1288,21 @@ export async function markBatchLeadFailed(workspaceId: string, data: { campaignI
 
 export async function listBatches(workspaceId: string, campaignId: string) {
   return db().personalizationBatch.findMany({ where: { workspaceId, campaignId }, orderBy: { createdAt: 'desc' }, take: 20 });
+}
+
+export async function cancelPreparationBatches(tx: Prisma.TransactionClient, workspaceId: string, campaignId: string) {
+  const batches = await tx.personalizationBatch.findMany({
+    where: { workspaceId, campaignId, status: 'RUNNING', options: { path: ['prepareProspects'], equals: true } },
+    select: { id: true },
+  });
+  for (const batch of batches) {
+    const stopped = await tx.personalizationBatch.updateMany({ where: { id: batch.id, status: 'RUNNING' },
+      data: { status: 'CANCELLED', error: 'AI preparation paused', completedAt: new Date() } });
+    if (!stopped.count) continue;
+    const pending = await tx.leadPersonalization.updateMany({ where: { batchId: batch.id, status: 'QUEUED' },
+      data: { status: 'SKIPPED', error: 'AI preparation paused' } });
+    await tx.personalizationBatch.update({ where: { id: batch.id }, data: { skipped: { increment: pending.count } } });
+  }
 }
 
 export async function cancelBatch(workspaceId: string, batchId: string, actor: Actor) {

@@ -68,7 +68,7 @@ export const FactCheckOutput = z.object({
     z.object({
       text: z.string(),
       verdict: z.enum(['SUPPORTED', 'GENERIC', 'UNSUPPORTED']),
-      claimId: z.string().nullable(),
+      claimIds: z.array(z.uuid()),
       reason: z.string(),
     }),
   ),
@@ -115,13 +115,14 @@ export const PersonalizationOutput = z.object({
     inferences: z.array(z.object({ statement: z.string(), claimIds: z.array(z.string()).min(1) })).max(10),
     unknowns: z.array(z.string()).max(10),
     opportunity: z.string().nullable(),
+    contactTiming: z.object({ reason: z.string(), signal: z.enum(['LAUNCH', 'UPCOMING_EVENT', 'ACTIVE_INITIATIVE', 'RECENT_CHANGE', 'NONE']), claimIds: z.array(z.uuid()) }).nullable().default(null),
     serviceFit: z.string().nullable(),
     serviceVersionId: z.string().uuid().nullable().default(null),
     serviceMatchClaimIds: z.array(z.string()).default([]),
     confidence: z.number().min(0).max(1),
     missingInformation: z.array(z.string()).max(10),
     recommendedApproach: z.string().nullable(),
-  }).default({ qualification: 'INSUFFICIENT_INFORMATION', businessModel: { statement: null, basis: 'UNKNOWN', claimIds: [] }, facts: [], inferences: [], unknowns: [], opportunity: null, serviceFit: null, serviceVersionId: null, serviceMatchClaimIds: [], confidence: 0, missingInformation: [], recommendedApproach: null }),
+  }).default({ qualification: 'INSUFFICIENT_INFORMATION', businessModel: { statement: null, basis: 'UNKNOWN', claimIds: [] }, facts: [], inferences: [], unknowns: [], opportunity: null, contactTiming: null, serviceFit: null, serviceVersionId: null, serviceMatchClaimIds: [], confidence: 0, missingInformation: [], recommendedApproach: null }),
 });
 export type Personalization = z.infer<typeof PersonalizationOutput>;
 

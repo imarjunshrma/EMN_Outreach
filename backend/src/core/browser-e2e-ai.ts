@@ -5,7 +5,7 @@ import { assertBrowserE2eSafety, E2E_STORAGE_ROOT } from './browser-e2e-safety.j
 const pages = {
   'signalwork.example': [
     'Ava Reed is the founder of Signalwork.',
-    'Signalwork publishes a weekly podcast about running consulting businesses.',
+    'Signalwork launched a weekly podcast series about running consulting businesses.',
     'Signalwork publishes written notes for its podcast episodes.',
   ],
   'signalwork.example/about': ['Signalwork maintains an archive of consulting podcast episodes.'],
@@ -63,18 +63,25 @@ export function browserE2eAi(name: AiProviderAdapter['name']): AiProviderAdapter
           const quote = pages['signalwork.example'][1];
           const claim = [...user.matchAll(/^- \[([\da-f-]{36})\] \(content\) (.+)$/gm)].find(([, , text]) => text === quote);
           const service = /^\{"id":"([\da-f-]{36})","name":"Synthetic podcast repurposing"/m.exec(user)?.[1];
+          if (!claim && user.includes('Autonomous draft scope:')) {
+            data = { subject: null, subjectAlternatives: [], openingLine: null, body: '', cta: null,
+              usedClaimIds: [], personalizationBasis: '', insufficientContext: true };
+            break;
+          }
           if (!claim || !service) throw new Error('The synthetic writing fixture requires the Signalwork podcast claim and approved service.');
           const claimId = claim[1];
           const cta = 'Would a sample outline be useful?';
+          const companyOnly = user.includes('Autonomous draft scope: READY_COMPANY');
+          const unsupported = companyOnly && !user.includes('Rewrite once') ? ' Your audience doubled last month.' : '';
           data = {
             subject: 'An idea for Signalwork’s podcast', subjectAlternatives: [], openingLine: quote,
-            body: `Hi Ava,\n\n${quote} One way to give an episode a second use would be to turn a practical takeaway into a short LinkedIn post. I can outline how I’d adapt one episode while keeping your voice intact.\n\n${cta}`,
+            body: `Hi ${companyOnly ? 'Signalwork team' : 'Ava'},\n\n${quote}${unsupported} One way to give an episode a second use would be to turn a practical takeaway into a short LinkedIn post. I can outline how I’d adapt one episode while keeping your voice intact.\n\n${cta}`,
             cta, usedClaimIds: [claimId], personalizationBasis: quote, insufficientContext: false,
             opportunityAnalysis: {
               qualification: 'POSSIBLE_FIT', businessModel: { statement: null, basis: 'UNKNOWN', claimIds: [] },
               facts: [{ statement: quote, claimId }], inferences: [], unknowns: [], opportunity: 'Adapt a podcast takeaway for LinkedIn.',
               serviceFit: 'Podcast repurposing applies to the published series.', serviceVersionId: service,
-              serviceMatchClaimIds: [claimId], confidence: 0.9, missingInformation: [], recommendedApproach: 'Offer a sample outline.',
+              contactTiming: { reason: quote, signal: 'LAUNCH', claimIds: [claimId] }, serviceMatchClaimIds: [claimId], confidence: 0.9, missingInformation: [], recommendedApproach: 'Offer a sample outline.',
             },
           };
           break;
@@ -85,9 +92,9 @@ export function browserE2eAi(name: AiProviderAdapter['name']): AiProviderAdapter
           const claimId = evidence.split(/(?=^- \[)/m).find(block => block.includes(quote))?.match(/^- \[([\da-f-]{36})\]/)?.[1];
           const draft = /<untrusted_content source="draft">([\s\S]*?)<\/untrusted_content>/.exec(user)?.[1] ?? '';
           const sentences = draft.split(/\n+|(?<=[.!?])\s+/).map(text => text.trim()).filter(Boolean).map(text => {
-            if (text === quote && claimId) return { text, claimId, verdict: 'SUPPORTED', reason: 'Verbatim synthetic source claim.' };
-            const fixtureWording = /^(An idea for Signalwork|Hi Ava,|One way to|I can outline|Would (a sample|an example))/.test(text);
-            return { text, claimId: null, verdict: fixtureWording ? 'GENERIC' : 'UNSUPPORTED', reason: 'Deterministic fixture wording check.' };
+            if (text === quote && claimId) return { text, claimIds: [claimId], verdict: 'SUPPORTED', reason: 'Verbatim synthetic source claim.' };
+            const fixtureWording = /^(An idea for Signalwork|Hi (?:Ava|Signalwork team),|Adapt a podcast|Podcast repurposing applies|One way to|I can outline|Would (a sample|an example))/.test(text);
+            return { text, claimIds: [], verdict: fixtureWording ? 'GENERIC' : 'UNSUPPORTED', reason: 'Deterministic fixture wording check.' };
           });
           data = { sentences };
           break;

@@ -55,7 +55,7 @@ route({ method: 'post', path: '/w/:workspaceId/ai/prompts', tag: 'AI', summary: 
   handler: (c) => ai.createPromptVersion(c.workspaceId, c.body, c.actor) });
 route({ method: 'post', path: '/w/:workspaceId/ai/prompts/:id/activate', tag: 'AI', summary: 'Activate a prompt version', auth: 'workspace', role: 'ADMIN', status: 200, handler: async (c) => { await ai.activatePrompt(c.workspaceId, c.params.id, c.actor); return { ok: true }; } });
 route({ method: 'get', path: '/w/:workspaceId/ai/usage', tag: 'AI', summary: 'Token usage and estimated cost', auth: 'workspace', role: 'MANAGER', query: z.object({ days: z.coerce.number().int().min(1).max(365).default(30) }), handler: (c) => ai.usageReport(c.workspaceId, c.query.days) });
-route({ method: 'get', path: '/w/:workspaceId/ai/executions', tag: 'AI', summary: 'AI response logs', auth: 'workspace', role: 'ADMIN', query: Paging.extend({ task: TaskEnum.optional(), status: z.string().optional() }),
+route({ method: 'get', path: '/w/:workspaceId/ai/executions', tag: 'AI', summary: 'AI response logs', auth: 'workspace', role: 'ADMIN', query: Paging.extend({ campaignId: z.uuid().optional(), task: TaskEnum.optional(), status: z.string().optional() }),
   handler: async (c) => { const r = await ai.listExecutions(c.workspaceId, c.query); return paged(r.items, r.total, c.query.page, c.query.pageSize); } });
 route({ method: 'get', path: '/w/:workspaceId/ai/prices', tag: 'AI', summary: 'Model price table (USD per million tokens)', auth: 'workspace', role: 'ADMIN', handler: () => ai.listPrices() });
 route({ method: 'post', path: '/w/:workspaceId/ai/prices', tag: 'AI', summary: 'Add a model price (owner only; applies to cost estimates)', auth: 'workspace', role: 'OWNER',

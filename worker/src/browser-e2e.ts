@@ -16,7 +16,7 @@ const allowlist = [
   [QUEUES.imports, ['import.csv']],
   [QUEUES.research, ['research.lead', 'research.company']],
   [QUEUES.ai, ['ai.qualify']],
-  [QUEUES.personalize, ['personalize.lead', 'personalize.single']],
+  [QUEUES.personalize, ['personalize.lead', 'personalize.single', 'personalize.continue']],
 ] as const;
 
 const workers = allowlist.map(([queue, jobs]) => {

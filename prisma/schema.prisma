@@ -1451,6 +1451,7 @@ model ResearchEvidence {
 
   @@index([reportId])
   @@index([workspaceId])
+  @@index([workspaceId, url, fetchedAt(sort: Desc)])
 }
 
 model ResearchClaim {
@@ -2565,6 +2566,7 @@ model PersonalizationBatch {
   campaign  Campaign  @relation(fields: [campaignId], references: [id], onDelete: Cascade)
 
   @@index([workspaceId, campaignId])
+  @@index([status, createdAt])
 }
 
 /// Immutable snapshot of a campaign's sequence + AI configuration, taken at every approval.

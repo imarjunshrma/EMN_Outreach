@@ -19,7 +19,7 @@ export interface QualityReport {
   wordCount: number;
 }
 
-export interface FactCheckSentence { text: string; verdict: 'SUPPORTED' | 'GENERIC' | 'UNSUPPORTED'; claimId: string | null; reason: string }
+export interface FactCheckSentence { text: string; verdict: 'SUPPORTED' | 'GENERIC' | 'UNSUPPORTED'; claimIds: string[]; reason: string }
 
 export interface QualityInput {
   subject: string | null;
@@ -35,6 +35,7 @@ export interface QualityInput {
   otherLeadOpenings: string[];
   factCheck: FactCheckSentence[] | null;
   factCheckRequired: boolean;
+  draftOnly?: boolean;
   postalAddressConfigured: boolean;
   insufficientContext?: boolean;
 }
@@ -152,7 +153,7 @@ export function runQualityChecks(q: QualityInput): QualityReport {
   const comp: string[] = [];
   let compFail = false;
   if (q.newThread && q.stepOrder === 1 && /^\s*(re|fw|fwd)\s*:/i.test(q.subject ?? '')) { comp.push('first email subject pretends to be a reply/forward'); compFail = true; }
-  if (!q.postalAddressConfigured) { comp.push('workspace postal address missing (required in the footer)'); compFail = true; }
+  if (!q.postalAddressConfigured) { comp.push('workspace postal address missing (required for delivery)'); compFail = !q.draftOnly; }
   const spam = SPAMMY.filter((r) => r.test(full)).map((r) => r.source);
   if (spam.length) comp.push(`spam-trigger wording: ${spam.join(', ')}`);
   if ((q.subject ?? '').length > 90) comp.push('subject longer than 90 characters');

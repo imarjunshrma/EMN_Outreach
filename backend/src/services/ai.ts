@@ -1,11 +1,14 @@
+import { OpenAiIncompleteError } from '../../../integrations/src/ai/openai.js';
+import { OutputLimitModeSchema, resolveOutputLimit } from '../../../shared/src/ai-output-limits.js';
 import { z } from 'zod';
 import { createHash } from 'node:crypto';
 import { db, Prisma } from '../core/db.js';
 import { adapters } from '../core/container.js';
 import { AppError, NotFound } from '../core/errors.js';
 import { audit, type Actor } from '../core/audit.js';
+import { acquireLock } from '../core/redis.js';
 import { logger } from '../core/logger.js';
-import { AI_OUTPUT_SCHEMAS, AI_TASKS, type AiTaskName } from '../../../shared/src/ai-schemas.js';
+import { AI_OUTPUT_SCHEMAS, AI_TASKS, FactCheckOutput, PersonalizationOutput, type AiTaskName } from '../../../shared/src/ai-schemas.js';
 import { correctCopilotPrompt, DEFAULT_PROMPTS } from '../../../shared/src/prompts.js';
 import { redactForLog } from '../../../integrations/src/ai/guard.js';
 import { AI_PROVIDER_NAMES, type AiProviderName } from '../../../integrations/src/ai/types.js';
@@ -47,8 +50,17 @@ export function renderPrompt(template: string, vars: Record<string, string>): st
   return template.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_m, k: string) => vars[k] ?? '');
 }
 
-export function jsonSchemaFor(task: AiTaskName): Record<string, unknown> {
-  const js = z.toJSONSchema(AI_OUTPUT_SCHEMAS[task], { target: 'draft-7', io: 'output' }) as Record<string, unknown>;
+// Match the original frozen schema property order and defaults.
+const legacyFactCheck = z.object({ sentences: z.array(z.object({
+  text: z.string(), verdict: FactCheckOutput.shape.sentences.element.shape.verdict,
+  claimId: z.string().nullable(), reason: z.string(),
+})) });
+const oldOpportunity = PersonalizationOutput.shape.opportunityAnalysis.unwrap().omit({ contactTiming: true });
+const { contactTiming: _timing, ...oldOpportunityDefault } = PersonalizationOutput.shape.opportunityAnalysis.parse(undefined);
+const legacyPersonalization = PersonalizationOutput.extend({ opportunityAnalysis: oldOpportunity.default(oldOpportunityDefault) });
+
+export function jsonSchemaFor(task: AiTaskName, schema: z.ZodType = AI_OUTPUT_SCHEMAS[task]): Record<string, unknown> {
+  const js = z.toJSONSchema(schema, { target: 'draft-7', io: 'output' }) as Record<string, unknown>;
   delete js.$schema;
   return js;
 }
@@ -69,6 +81,7 @@ function monthStart() { const start = new Date(); start.setUTCDate(1); start.set
 
 /** Convert provider failures into actionable, secret-safe API errors after fallback candidates are exhausted. */
 export function aiProviderFailure(error: ProviderError): AppError {
+  if (error.code === 'AI_OUTPUT_LIMIT') return new AppError('AI_OUTPUT_LIMIT', error.message, 502);
   if (error.code === 'OPENAI_OUTPUT_LIMIT') return new AppError('AI_OUTPUT_LIMIT', 'OpenAI reached this task’s output token limit before completing its response. Increase Max output tokens for the task in AI Studio → Models, or use a shorter input.', 502);
   if (error.code === 'OPENAI_REFUSAL' || error.code === 'OPENAI_CONTENT_FILTER') return new AppError('AI_RESPONSE_FILTERED', 'OpenAI declined to complete this request. Check the supplied content before trying again.', 502);
   if (error.code === 'OPENAI_INCOMPLETE') return new AppError('AI_INVALID_RESPONSE', 'OpenAI returned an incomplete response. Retry the task.', 502);
@@ -108,7 +121,9 @@ export async function estimateCallCost(workspaceId: string, task: AiTaskName, in
   const model = inheritedDefault ? provider.defaultModel : route?.model ?? provider.defaultModel;
   const price = await priceFor(provider.provider, model);
   const inputTokens = Math.ceil(inputChars / 4) + 600; // + system prompt
-  const out = outputTokens ?? route?.maxOutputTokens ?? defaultOutputTokens(task);
+  const workspace = await db().workspace.findUnique({ where: { id: workspaceId }, select: { settings: true } });
+  const limit = taskOutputLimit(workspace?.settings, task, provider.provider, model, route?.maxOutputTokens).tokens;
+  const out = outputTokens === undefined ? limit : Math.min(outputTokens, limit);
   const { cost, priced } = computeCost(price, { inputTokens, outputTokens: out, cachedTokens: 0 });
   return { usd: cost, priced, model };
 }
@@ -162,12 +177,12 @@ async function importExtractionPrompt(workspaceId: string, snapshot?: ImportExtr
   };
 }
 
-interface Candidate { provider: ProviderName; model: string; fallback: boolean }
+interface Candidate { provider: ProviderName; model: string; fallback: boolean; outputTokens?: number }
 
 export interface FrozenTaskExecution {
   task: AiTaskName; promptTemplateId: string | null; promptVersion: number | null;
   systemPrompt: string; userPromptTemplate: string; schemaHash: string;
-  candidates: Array<{ provider: ProviderName; model: string; fallback: boolean; baseUrl: string | null }>;
+  candidates: Array<{ provider: ProviderName; model: string; fallback: boolean; outputTokens?: number; baseUrl: string | null }>;
   maxOutputTokens: number; maxInputTokens: number | null; temperature: number | null; monthlyBudgetUsd: number | null;
 }
 
@@ -211,6 +226,15 @@ function fallbackKey(provider: string, model: string) {
   return JSON.stringify([provider, model]);
 }
 
+function taskOutputLimit(settings: unknown, task: AiTaskName, provider: string, model: string, custom?: number) {
+  const config = settings as { aiOutputMode?: unknown; aiOutputCustomTokens?: number; aiTaskOutputModes?: Record<string, unknown> } | null;
+  const override = OutputLimitModeSchema.safeParse(config?.aiTaskOutputModes?.[task]);
+  const inherited = OutputLimitModeSchema.safeParse(config?.aiOutputMode);
+  const mode = override.data ?? inherited.data ?? 'auto';
+  return { ...resolveOutputLimit(task, provider, model, mode, override.success ? custom : config?.aiOutputCustomTokens),
+    override: override.data ?? 'inherit' };
+}
+
 async function resolveCandidates(workspaceId: string, task: AiTaskName): Promise<{ candidates: Candidate[]; maxOutputTokens: number; temperature?: number; budget: number | null }> {
   const providers = await db().aiProvider.findMany({ where: { workspaceId, isEnabled: true } });
   if (providers.length === 0) throw new AppError('PROVIDER_NOT_CONFIGURED', 'No AI provider is configured. Add a provider in AI settings.', 400);
@@ -230,7 +254,8 @@ async function resolveCandidates(workspaceId: string, task: AiTaskName): Promise
     candidates.push({ provider: provider.provider, model: provider.defaultModel, fallback: false });
   }
   if (!candidates.length) throw new AppError('PROVIDER_NOT_CONFIGURED', 'Select an enabled provider for this AI task.', 400);
-  return { candidates, maxOutputTokens: route?.maxOutputTokens ?? defaultOutputTokens(task), temperature: route?.temperature ?? undefined, budget: route?.monthlyBudgetUsd ? Number(route.monthlyBudgetUsd) : null };
+  for (const candidate of candidates) candidate.outputTokens = taskOutputLimit(workspace?.settings, task, candidate.provider, candidate.model, route?.maxOutputTokens).tokens;
+  return { candidates, maxOutputTokens: candidates[0].outputTokens!,  temperature: route?.temperature ?? undefined, budget: route?.monthlyBudgetUsd ? Number(route.monthlyBudgetUsd) : null };
 }
 
 export interface AiRunResult<T> { data: T; executionId: string; provider: ProviderName; model: string }
@@ -240,20 +265,36 @@ export interface AiRunResult<T> { data: T; executionId: string; provider: Provid
  * attempt) → fallback provider on failure → cost + execution log.
  */
 export async function runAi<T = unknown>(
-  workspaceId: string,
-  task: AiTaskName,
-  vars: Record<string, string>,
-  opts: {
-    entity?: { type: string; id: string };
-    critical?: boolean;
-    importExtractionPrompt?: ImportExtractionPromptSnapshot;
-    importExtractionRoute?: FrozenTaskExecution;
-    importExtractionSource?: Pick<import('./ai-source.js').ResolvedSource, 'mode' | 'ownerUserId' | 'fallbackToApi'>;
-    /** Attribute cost to a campaign/lead (enables per-lead cost limits). */
-    attribution?: { campaignId?: string | null; leadId?: string | null; profileVersionId?: string | null };
-    /** Refuse if the estimated call would exceed the campaign-lead or standalone research budget. */
-    maxLeadCostUsd?: number | null;
-  } = {},
+  workspaceId: string, task: AiTaskName, vars: Record<string, string>, opts: AiRunOptions = {},
+): Promise<AiRunResult<T>> {
+  if (!opts.autonomous) return executeAi<T>(workspaceId, task, vars, opts);
+  // Hold the reservation lease until actual usage is recorded. Workspace-wide
+  // caps share a lease; uncapped work can proceed concurrently across leads.
+  const workspace = await db().workspace.findUnique({ where: { id: workspaceId }, select: { settings: true } });
+  const taskBudget = (await resolveCandidates(workspaceId, task)).budget;
+  const sharedBudget = taskBudget !== null || readSettings(workspace?.settings).aiMonthlyBudgetUsd !== null;
+  const key = sharedBudget ? workspaceId : `${workspaceId}:${opts.attribution?.leadId ?? 'shared'}`;
+  const release = await acquireLock(`autonomous-ai-budget:${key}`, 300_000, { renewEveryMs: 30_000 });
+  if (!release) throw new AppError('AI_PREPARATION_BUSY', 'Another preparation stage is reserving this AI budget.', 409);
+  try { return await executeAi<T>(workspaceId, task, vars, opts); }
+  finally { await release(); }
+}
+
+type AiRunOptions = {
+  autonomous?: boolean;
+  entity?: { type: string; id: string };
+  critical?: boolean;
+  importExtractionPrompt?: ImportExtractionPromptSnapshot;
+  importExtractionRoute?: FrozenTaskExecution;
+  importExtractionSource?: Pick<import('./ai-source.js').ResolvedSource, 'mode' | 'ownerUserId' | 'fallbackToApi'>;
+  /** Attribute cost to a campaign/lead (enables per-lead cost limits). */
+  attribution?: { campaignId?: string | null; leadId?: string | null; profileVersionId?: string | null };
+  /** Refuse if the estimated call would exceed the campaign-lead or standalone research budget. */
+  maxLeadCostUsd?: number | null;
+};
+
+async function executeAi<T>(
+  workspaceId: string, task: AiTaskName, vars: Record<string, string>, opts: AiRunOptions,
 ): Promise<AiRunResult<T>> {
   const frozenCampaign = opts.attribution?.campaignId ? await db().campaign.findFirst({ where: { id: opts.attribution.campaignId, workspaceId }, select: { status: true, aiConfigSnapshot: true } }) : null;
   const frozenSnapshot = frozenCampaign && ['APPROVED', 'RUNNING', 'PAUSED'].includes(frozenCampaign.status) && frozenCampaign.aiConfigSnapshot && typeof frozenCampaign.aiConfigSnapshot === 'object'
@@ -266,7 +307,11 @@ export async function runAi<T = unknown>(
   const capturedRoute = importTask ? opts.importExtractionRoute : undefined;
   const frozenTask = (capturedRoute ?? (isProspectResearch ? null : rawFrozenTask)) as FrozenTaskExecution | null;
   const campaignSnapshotId = frozenSnapshot && typeof frozenSnapshot.executionSnapshotId === 'string' ? frozenSnapshot.executionSnapshotId : null;
-  if (frozenTask && (frozenTask.task !== task || frozenTask.schemaHash !== createHash('sha256').update(JSON.stringify(jsonSchemaFor(task))).digest('hex'))) {
+  const legacySchema = task === 'FACT_CHECK' ? legacyFactCheck : task === 'PERSONALIZATION' ? legacyPersonalization : null;
+  const schemaHash = (candidate: z.ZodType) => createHash('sha256').update(JSON.stringify(jsonSchemaFor(task, candidate))).digest('hex');
+  const useLegacy = !!(frozenTask && legacySchema && frozenTask.schemaHash === schemaHash(legacySchema));
+  const schema = useLegacy ? legacySchema! : AI_OUTPUT_SCHEMAS[task];
+  if (frozenTask && (frozenTask.task !== task || frozenTask.schemaHash !== schemaHash(schema))) {
     if (capturedRoute) throw new AppError('AI_OUTPUT_INVALID', 'The importer extraction schema changed. Start a new import to use the current schema.', 409);
     throw new AppError('CAMPAIGN_INVALID', `Frozen ${task} prompt configuration or output schema is invalid; reapprove the campaign`, 409, { reasonCode: 'FROZEN_TASK_CONFIG_INVALID', task });
   }
@@ -278,6 +323,9 @@ export async function runAi<T = unknown>(
   if (frozenSource && (source.mode !== frozenSource.mode || source.ownerUserId !== frozenSource.ownerUserId || source.fallbackToApi !== frozenSource.fallbackToApi)) {
     throw new AppError('PROVIDER_NOT_CONFIGURED', 'The workspace AI source changed during extraction. Start a new import to use it.', 409);
   }
+  if (opts.autonomous && source.mode !== 'api') {
+    throw new AppError('PROVIDER_NOT_CONFIGURED', 'Autonomous preparation requires a workspace API provider for usage accounting and retry recovery.', 409);
+  }
   if (source.mode !== 'api') {
     try { return await runAiOnSubscription<T>(workspaceId, task, vars, opts, source); }
     catch (e) {
@@ -286,11 +334,8 @@ export async function runAi<T = unknown>(
     }
   }
   const liveRoute = frozenTask ? null : await resolveCandidates(workspaceId, task);
-  const candidates: Candidate[] = frozenTask ? frozenTask.candidates.map(({ provider, model, fallback }) => ({ provider, model, fallback })) : liveRoute!.candidates;
+  const candidates: Candidate[] = frozenTask ? frozenTask.candidates.map(({ provider, model, fallback, outputTokens }) => ({ provider, model, fallback, outputTokens })) : liveRoute!.candidates;
   const configuredOutputTokens = frozenTask?.maxOutputTokens ?? liveRoute!.maxOutputTokens;
-  // A Responses API completion includes reasoning tokens as well as the structured result.
-  const maxOutputTokens = task === 'FACT_EXTRACTION' && candidates.some(candidate => candidate.provider === 'OPENAI')
-    ? Math.max(configuredOutputTokens, 3200) : configuredOutputTokens;
   const temperature = frozenTask ? frozenTask.temperature ?? undefined : liveRoute!.temperature;
   const budget = frozenTask ? frozenTask.monthlyBudgetUsd : liveRoute!.budget;
   if (budget !== null && !opts.critical && (await monthSpend(workspaceId, task)) >= budget) {
@@ -311,20 +356,49 @@ export async function runAi<T = unknown>(
   const activePrompt = importTask ? await importExtractionPrompt(workspaceId, opts.importExtractionPrompt) : frozenTask ? null : await ensurePrompt(workspaceId, task);
   const prompt = frozenTask && !importTask ? { id: frozenTask.promptTemplateId, version: frozenTask.promptVersion, systemPrompt: frozenTask.systemPrompt, userPromptTemplate: frozenTask.userPromptTemplate } : activePrompt;
   if (!prompt) throw new AppError('PROVIDER_NOT_CONFIGURED', `No active prompt for ${task}`, 400);
-  const schema = AI_OUTPUT_SCHEMAS[task];
-  const jsonSchema = jsonSchemaFor(task);
+  const jsonSchema = jsonSchemaFor(task, schema);
   let userPrompt = renderPrompt(prompt.userPromptTemplate, vars);
-  const limits = { maxInputTokens: frozenTask ? frozenTask.maxInputTokens : (await routeLimits(workspaceId, task)).maxInputTokens, maxOutputTokens };
+  const limits = { maxInputTokens: frozenTask ? frozenTask.maxInputTokens : (await routeLimits(workspaceId, task)).maxInputTokens };
   if (limits.maxInputTokens && userPrompt.length > limits.maxInputTokens * 4) {
     userPrompt = `${userPrompt.slice(0, limits.maxInputTokens * 4)}\n[input truncated to the ${limits.maxInputTokens}-token limit for ${task}]`;
   }
   const att = { campaignId: opts.attribution?.campaignId ?? null, leadId: opts.attribution?.leadId ?? null, profileVersionId: opts.attribution?.profileVersionId ?? null };
+  if (opts.autonomous && opts.entity && task !== 'FACT_EXTRACTION') {
+    const fingerprint = createHash('sha256').update(JSON.stringify([task, jsonSchema, prompt.id, prompt.systemPrompt, userPrompt, candidates, temperature, att])).digest('hex');
+    const entity = { ...opts.entity, id: `${opts.entity.id}:${fingerprint}` };
+    opts = { ...opts, entity };
+    const cached = await db().aiExecution.findFirst({
+      where: { workspaceId, task, entityType: entity.type, entityId: entity.id, status: 'SUCCEEDED' },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (cached) {
+      const parsed = schema.safeParse(cached.output);
+      if (parsed.success) return { data: parsed.data as T, executionId: cached.id, provider: cached.provider, model: cached.model };
+    }
+  }
+  if (opts.autonomous && (budget !== null || wsBudget !== null)) {
+    const primary = candidates[0];
+    if (primary) {
+      const estimate = computeCost(await priceFor(primary.provider, primary.model), {
+        inputTokens: Math.ceil((prompt.systemPrompt.length + userPrompt.length) / 4) + 600,
+        outputTokens: primary.outputTokens ?? configuredOutputTokens, cachedTokens: 0,
+      });
+      if (!estimate.priced || (budget !== null && await monthSpend(workspaceId, task) + Number(estimate.cost) > budget) ||
+        (wsBudget !== null && await monthSpend(workspaceId) + Number(estimate.cost) > wsBudget)) {
+        throw new AppError('AI_BUDGET_EXCEEDED', 'The autonomous stage cannot reserve its estimated cost within the AI budget.', 402);
+      }
+    }
+  }
   if (opts.maxLeadCostUsd != null && att.leadId) {
     const spent = att.campaignId ? await leadSpend(workspaceId, att.campaignId, att.leadId) : Number((await db().aiExecution.aggregate({
       where: { workspaceId, leadId: att.leadId, campaignId: null, task: { in: ['FACT_EXTRACTION', 'LEAD_QUALIFICATION'] } },
       _sum: { costUsd: true },
     }))._sum.costUsd ?? 0);
-    const est = await estimateCallCost(workspaceId, task, prompt.systemPrompt.length + userPrompt.length, task === 'FACT_EXTRACTION' ? maxOutputTokens : Math.min(maxOutputTokens, 1500));
+    const estimates = await Promise.all(candidates.map(async candidate => computeCost(await priceFor(candidate.provider, candidate.model), { inputTokens: Math.ceil((prompt.systemPrompt.length + userPrompt.length) / 4) + 600, outputTokens: candidate.outputTokens ?? configuredOutputTokens, cachedTokens: 0 })));
+    if (opts.autonomous && !estimates[0]?.priced) {
+      throw new AppError('AI_BUDGET_EXCEEDED', 'Configure a model price before running autonomous preparation with a lead budget.', 402);
+    }
+    const est = { usd: Math.max(0, ...estimates.map(item => Number(item.cost))) };
     if (spent + est.usd > opts.maxLeadCostUsd) {
       throw new AppError('AI_COST_LIMIT', `AI cost limit per lead reached ($${spent.toFixed(4)} spent + ~$${est.usd.toFixed(4)} estimated > $${opts.maxLeadCostUsd})`, 402, { spentUsd: spent, estimateUsd: est.usd, limitUsd: opts.maxLeadCostUsd });
     }
@@ -335,6 +409,7 @@ export async function runAi<T = unknown>(
   const failures: Array<{ provider: string; model: string; fallback: boolean; error: string }> = [];
 
   for (const cand of candidates) {
+    if (cand.fallback && opts.autonomous) continue;
     if (cand.fallback && fallbackConsent(ws?.settings, task) !== fallbackKey(cand.provider, cand.model)) continue;
     const prov = await db().aiProvider.findUnique({ where: { workspaceId_provider: { workspaceId, provider: cand.provider } } });
     if (!prov || !prov.isEnabled) continue;
@@ -342,10 +417,10 @@ export async function runAi<T = unknown>(
     const adapter = adapters().ai[cand.provider];
     if (!adapter) { lastError = `AI adapter ${cand.provider} is not installed`; continue; }
     let user = userPrompt;
-    for (let attempt = 1; attempt <= 2; attempt++) {
+    for (let attempt = 1; attempt <= (opts.autonomous ? 1 : 2); attempt++) {
       try {
         const frozenBaseUrl = frozenTask?.candidates.find((c) => c.provider === cand.provider && c.model === cand.model)?.baseUrl;
-        const res = await adapter.generateStructured(apiKey, { model: cand.model, system: prompt.systemPrompt, user, jsonSchema, schemaName: task.toLowerCase(), maxOutputTokens: cand.provider === 'OPENAI' ? maxOutputTokens : configuredOutputTokens, temperature: temperature ?? undefined }, { baseUrl: frozenTask ? frozenBaseUrl ?? undefined : prov.baseUrl });
+        const res = await adapter.generateStructured(apiKey, { model: cand.model, system: prompt.systemPrompt, user, jsonSchema, schemaName: task.toLowerCase(), maxOutputTokens: cand.outputTokens ?? resolveOutputLimit(task, cand.provider, cand.model, 'custom', configuredOutputTokens).tokens, temperature: temperature ?? undefined }, { baseUrl: frozenTask ? frozenBaseUrl ?? undefined : prov.baseUrl });
         const price = await priceFor(cand.provider, cand.model);
         const { cost, priced } = computeCost(price, res.usage);
         const parsed = schema.safeParse(res.data);
@@ -372,7 +447,12 @@ export async function runAi<T = unknown>(
         usage.meter({ workspaceId, metric: 'ai_requests', quantity: 1, key: `ai:${exec.id}` });
         usage.meter({ workspaceId, metric: 'ai_tokens', quantity: (res.usage.inputTokens ?? 0) + (res.usage.outputTokens ?? 0), key: `ai-tok:${exec.id}` });
         usage.meter({ workspaceId, metric: 'ai_cost_micro_usd', quantity: Math.round(Number(cost ?? 0) * 1_000_000), key: `ai-cost:${exec.id}` });
-        if (parsed.success) return { data: parsed.data as T, executionId: exec.id, provider: cand.provider, model: cand.model };
+        if (parsed.success) {
+          const output = useLegacy && task === 'FACT_CHECK'
+            ? { sentences: legacyFactCheck.parse(parsed.data).sentences.map(({ claimId, ...sentence }) => ({ ...sentence, claimIds: claimId ? [claimId] : [] })) }
+            : parsed.data;
+          return { data: output as T, executionId: exec.id, provider: cand.provider, model: cand.model };
+        }
         lastError = `schema invalid: ${exec.errorMessage}`;
         failures.push({ provider: cand.provider, model: cand.model, fallback: cand.fallback, error: lastError });
         primaryError ??= new AppError('AI_OUTPUT_INVALID', `AI task ${task} returned invalid structured data.`, 502);
@@ -382,10 +462,30 @@ export async function runAi<T = unknown>(
         const failure = e instanceof ProviderError ? aiProviderFailure(e) : new AppError('AI_OUTPUT_INVALID', `AI task ${task} failed.`, 502);
         primaryError ??= failure;
         failures.push({ provider: cand.provider, model: cand.model, fallback: cand.fallback, error: importTask ? failure.message : redactForLog(lastError).slice(0, 1000) });
-        await db().aiExecution.create({
-          data: { workspaceId, task, provider: cand.provider, model: cand.model, promptTemplateId: prompt.id, status: 'FAILED', usedFallback: cand.fallback, errorMessage: importTask ? 'Import extraction provider request failed' : redactForLog(lastError).slice(0, 1000), entityType: opts.entity?.type, entityId: opts.entity?.id, campaignSnapshotId, ...att, inputPreview: preview },
+        const incomplete = e instanceof OpenAiIncompleteError ? e.diagnostics : undefined;
+        const usage = incomplete?.usage;
+        const cost = usage ? computeCost(await priceFor(cand.provider, cand.model), usage) : undefined;
+        const execution = await db().aiExecution.create({
+          data: { workspaceId, task, provider: cand.provider, model: cand.model, promptTemplateId: prompt.id, status: 'FAILED', usedFallback: cand.fallback, errorMessage: importTask ? 'Import extraction provider request failed' : redactForLog(lastError).slice(0, 1000), entityType: opts.entity?.type, entityId: opts.entity?.id, campaignSnapshotId, ...att, inputPreview: preview,
+            ...(usage ? { ...usage, costUsd: cost?.cost, costIsEstimate: !cost?.priced } : {}),
+            ...(incomplete ? { latencyMs: incomplete.latencyMs, output: {
+              incomplete: true, finishReason: incomplete.finishReason ?? null, maxOutputTokens: incomplete.maxOutputTokens,
+              responseId: incomplete.responseId ?? null, responseModel: incomplete.responseModel ?? null,
+              reasoningTokens: incomplete.reasoningTokens ?? null,
+              partialOutput: !importTask && incomplete.partialOutput ? redactForLog(incomplete.partialOutput).slice(0, 16_000) : null,
+            } } : {}),
+          },
         });
-        logger.warn({ task, provider: cand.provider, err: importTask ? undefined : lastError }, 'AI call failed');
+        if (usage) {
+          const { meter } = await import('./usage.js');
+          meter({ workspaceId, metric: 'ai_requests', quantity: 1, key: `ai:${execution.id}` });
+          meter({ workspaceId, metric: 'ai_tokens', quantity: usage.inputTokens + usage.outputTokens, key: `ai-tok:${execution.id}` });
+          meter({ workspaceId, metric: 'ai_cost_micro_usd', quantity: Math.round(Number(cost?.cost ?? 0) * 1_000_000), key: `ai-cost:${execution.id}` });
+        }
+        logger.warn({ task, provider: cand.provider, model: cand.model, maxOutputTokens: cand.outputTokens ?? configuredOutputTokens, err: importTask ? undefined : lastError }, 'AI call failed');
+        if (failure.code === 'AI_OUTPUT_LIMIT' && ['FACT_EXTRACTION', 'LEAD_QUALIFICATION'].includes(task)) {
+          throw new AppError(failure.code, failure.message, failure.status, { attempts: failures });
+        }
         if (e instanceof ProviderError && !e.retryable && e.status && e.status < 500 && e.status !== 429) break; // bad key/model → try fallback
         break; // transient errors already retried in the HTTP layer
       }
@@ -582,7 +682,8 @@ export const RouteUpdateSchema = z.object({
   fallbackProvider: z.enum(AI_PROVIDER_NAMES).nullable().optional(),
   fallbackModel: z.string().nullable().optional(),
   temperature: z.number().min(0).max(2).nullable().optional(),
-  maxOutputTokens: z.number().int().min(100).max(16000).optional(),
+  outputLimitMode: z.union([OutputLimitModeSchema, z.literal('inherit')]).optional(),
+  maxOutputTokens: z.number().int().min(100).max(1_000_000).optional(),
   maxInputTokens: z.number().int().min(500).max(200000).nullable().optional(),
   monthlyBudgetUsd: z.number().min(0).nullable().optional(),
 });
@@ -597,6 +698,7 @@ export async function listRoutes(workspaceId: string) {
   return routes.map(route => ({
     ...route,
     ...(route.useWorkspaceDefault && provider ? { provider: provider.provider, model: provider.defaultModel } : {}),
+    outputLimit: taskOutputLimit(workspace?.settings, route.task, route.useWorkspaceDefault && provider ? provider.provider : route.provider, route.useWorkspaceDefault && provider ? provider.defaultModel : route.model, route.maxOutputTokens),
     fallbackEnabled: !!(route.fallbackProvider && route.fallbackModel &&
       fallbackConsent(workspace?.settings, route.task) === fallbackKey(route.fallbackProvider, route.fallbackModel)),
   }));
@@ -614,11 +716,19 @@ export async function updateRoute(workspaceId: string, input: z.infer<typeof Rou
     maxInputTokens: input.maxInputTokens ?? null,
     monthlyBudgetUsd: input.monthlyBudgetUsd ?? null,
   };
+  if (input.outputLimitMode === 'custom' && input.maxOutputTokens === undefined) {
+    throw new AppError('VALIDATION_FAILED', 'Enter a custom output token limit.', 400);
+  }
   if (input.fallbackEnabled && (!data.fallbackProvider || !data.fallbackModel?.trim())) {
     throw new AppError('VALIDATION_FAILED', 'Choose a fallback provider and model before enabling paid fallback.', 400);
   }
   const r = await db().$transaction(async tx => {
     const route = await tx.aiModelRoute.upsert({ where: { workspaceId_task: { workspaceId, task: input.task } }, update: data, create: { workspaceId, task: input.task, ...data } });
+    if (input.outputLimitMode !== undefined) {
+      await tx.$executeRaw`UPDATE "Workspace" SET settings = jsonb_set(COALESCE(settings, '{}'::jsonb),
+        '{aiTaskOutputModes}', COALESCE(settings->'aiTaskOutputModes', '{}'::jsonb) || ${JSON.stringify({ [input.task]: input.outputLimitMode })}::jsonb)
+        WHERE id = ${workspaceId}::uuid`;
+    }
     if (input.fallbackEnabled !== undefined) {
       const consent = input.fallbackEnabled ? fallbackKey(data.fallbackProvider!, data.fallbackModel!) : null;
       await tx.$executeRaw`UPDATE "Workspace" SET settings = jsonb_set(COALESCE(settings, '{}'::jsonb),
@@ -677,8 +787,8 @@ export async function usageReport(workspaceId: string, days: number) {
   };
 }
 
-export async function listExecutions(workspaceId: string, q: { page: number; pageSize: number; task?: AiTaskName; status?: string }) {
-  const where: Prisma.AiExecutionWhereInput = { workspaceId, ...(q.task ? { task: q.task } : {}), ...(q.status ? { status: q.status as never } : {}) };
+export async function listExecutions(workspaceId: string, q: { page: number; pageSize: number; task?: AiTaskName; status?: string; campaignId?: string }) {
+  const where: Prisma.AiExecutionWhereInput = { workspaceId, ...(q.campaignId ? { campaignId: q.campaignId } : {}), ...(q.task ? { task: q.task } : {}), ...(q.status ? { status: q.status as never } : {}) };
   const [items, total] = await Promise.all([
     db().aiExecution.findMany({ where, orderBy: { createdAt: 'desc' }, skip: (q.page - 1) * q.pageSize, take: q.pageSize }),
     db().aiExecution.count({ where }),

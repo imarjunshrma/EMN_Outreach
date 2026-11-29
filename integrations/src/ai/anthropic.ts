@@ -50,6 +50,7 @@ export class AnthropicAdapter implements AiProviderAdapter {
         );
       },
     });
+    if (res.stop_reason === 'max_tokens') throw new ProviderError('anthropic', 'Claude stopped at its output token limit (max_tokens).', undefined, false, undefined, 'AI_OUTPUT_LIMIT');
     const tool = res.content?.find((c) => c.type === 'tool_use');
     let data: unknown;
     if (tool) data = tool.input;

@@ -24,6 +24,11 @@ export default function CampaignDetail() {
   const ws = useWs();
   const { id } = useParams<{ id: string }>();
   const q = useWsQuery<any>(`/campaigns/${id}`);
+  const preparation = useWsQuery<Array<{ status: string; options?: { prepareProspects?: boolean; autonomous?: boolean; nextLeadId?: string | null } }>>(
+    q.data?.status === 'PREPARING' ? `/campaigns/${id}/personalizations/batches` : null,
+    { refetchInterval: 5000 },
+  );
+  const latestPreparation = preparation.data?.find(batch => batch.options?.prepareProspects);
   const [tab, setTab] = useState('sequence');
   const owner = useAiOwner();
   const [validation, setValidation] = useState<{ blocking: string[]; warnings: string[]; recipients: { total: number; eligible: number; excluded: Record<string, number> } } | null>(null);
@@ -37,11 +42,18 @@ export default function CampaignDetail() {
     <QueryView q={q}>
       {(c) => (
         <>
-          <PageHeader title={c.name} subtitle={<><Badge>{c.status === 'PREPARING' ? 'Active · AI preparation' : c.status}</Badge><span className="ml-2 text-xs">Campaign email sending {c.status === 'RUNNING' ? 'enabled' : 'off'}</span>{c.approvedAt && <span className="ml-2 text-xs">approved {fmtDate(c.approvedAt)}</span>}{c.pauseReason && <span className="ml-2 text-xs text-amber-700">{c.pauseReason}</span>}</>}
+          <PageHeader title={c.name} subtitle={<>
+            <Badge>{c.status}</Badge>
+            {c.status === 'PREPARING' && <span className="ml-2 text-xs">{latestPreparation?.options?.autonomous ? 'Autonomous AI preparation' : 'AI preparation'} {latestPreparation?.status === 'RUNNING' ? 'active' : latestPreparation?.status === 'COMPLETED' ? 'completed' : latestPreparation?.status === 'CANCELLED' ? 'stopped' : 'enabled'}</span>}
+            <span className="ml-2 text-xs">Campaign email sending {c.status === 'RUNNING' && c.workspaceDeliveryEnabled ? 'enabled' : 'off'}</span>
+            {c.approvedAt && <span className="ml-2 text-xs">approved {fmtDate(c.approvedAt)}</span>}
+            {c.pauseReason && <span className="ml-2 text-xs text-amber-700">{c.pauseReason}</span>}
+          </>}
             actions={<>
               <Button variant="secondary" loading={validate.isPending} onClick={() => validate.mutate()}>Validate</Button>
-              {['DRAFT', 'PREPARING'].includes(c.status) && <Button loading={action.isPending} onClick={() => { setTab('ai'); action.mutate({ a: 'prepare' }); }}>{c.status === 'PREPARING' ? 'Run preparation again' : 'Activate AI preparation'}</Button>}
-              {c.status === 'PREPARING' && <Button variant="secondary" onClick={() => action.mutate({ a: 'pause' })}>Stop preparation</Button>}
+              {['DRAFT', 'PREPARING'].includes(c.status) && <Button loading={action.isPending} onClick={() => { setTab('ai'); action.mutate({ a: 'prepare' }); }}>{c.status === 'PREPARING' ? 'Run preparation again' : c.pauseReason === 'AI preparation paused' ? 'Resume AI preparation' : 'Activate AI preparation'}</Button>}
+              {['DRAFT', 'PREPARING'].includes(c.status) && <Button variant="secondary" loading={action.isPending} onClick={() => { setTab('ai'); action.mutate({ a: 'prepare', body: { autonomous: true, afterLeadId: latestPreparation?.options?.nextLeadId ?? undefined } }); }}>{latestPreparation?.options?.nextLeadId ? 'Continue autonomous preparation' : 'Run autonomous preparation'}</Button>}
+              {c.status === 'PREPARING' && <Button variant="secondary" onClick={() => action.mutate({ a: 'pause' })}>Pause AI preparation</Button>}
               {['DRAFT', 'PENDING_APPROVAL'].includes(c.status) && c.status === 'DRAFT' && <Button onClick={() => action.mutate({ a: 'submit' })} loading={action.isPending}>Submit for approval</Button>}
               {c.status === 'PENDING_APPROVAL' && <Button onClick={() => action.mutate({ a: 'approve' })} loading={action.isPending}>Approve</Button>}
               {['APPROVED', 'PAUSED'].includes(c.status) && <Button onClick={() => action.mutate({ a: 'start' })} loading={action.isPending}>{c.status === 'PAUSED' ? 'Resume' : 'Start sending'}</Button>}
@@ -50,7 +62,7 @@ export default function CampaignDetail() {
               <Button variant="ghost" loading={dup.isPending} onClick={() => dup.mutate()}>Duplicate</Button>
               {c.status === 'DRAFT' && <ConfirmButton variant="ghost" confirm="Delete this draft?" onConfirm={() => del.mutate()}>Delete</ConfirmButton>}
             </>} />
-          {c.status === 'PREPARING' && <div className="mb-4"><Notice>Review draft status and content in AI personalization. For new research, mark supported claims, then run preparation again. To enable campaign sending later, stop preparation and follow the campaign approval and start steps.</Notice></div>}
+          {c.status === 'PREPARING' && <div className="mb-4"><Notice>Review draft status and content in AI personalization. {latestPreparation?.options?.autonomous ? 'Autonomous preparation evaluates research sources and checks drafts automatically.' : 'For new research, mark supported claims, then run preparation again.'} Campaign sending requires separate approval and activation.</Notice></div>}
           {validation && (
             <div className="mb-4 space-y-2">
               {validation.blocking.length > 0 && <Notice kind="danger"><b>Must fix before approval:</b><ul className="list-disc pl-5">{validation.blocking.map((b) => <li key={b}>{b}</li>)}</ul></Notice>}
@@ -65,7 +77,18 @@ export default function CampaignDetail() {
           {tab === 'mygen' && owner.allowed && <MyAiGenerate campaignId={c.id} />}
           {tab === 'preview' && <PreviewPanel campaign={c} />}
           {tab === 'versions' && <VersionsPanel campaign={c} />}
-          {tab === 'settings' && <SettingsForm campaign={c} />}
+          {tab === 'settings' && <>
+            <Card title="Preparation and delivery" className="mb-4">
+              <p className="mb-2 text-sm">AI preparation uses lead lists and AI-enabled sequence steps. Delivery requires separate campaign approval and Start sending.</p>
+              <div className="flex flex-wrap gap-4 text-sm underline">
+                <button onClick={() => setTab('ai')}>Campaign AI settings</button>
+                <Link href={`/w/${ws}/settings/ai?tab=routes`}>Workspace model routing</Link>
+                <Link href={`/w/${ws}/settings/ai?tab=logs&campaignId=${id}`}>Campaign AI execution logs</Link>
+                <Link href={`/w/${ws}/settings/outreach`}>Workspace sending controls</Link>
+              </div>
+            </Card>
+            <SettingsForm campaign={c} />
+          </>}
           {tab === 'audience' && <Audience campaign={c} />}
           {tab === 'recipients' && <Recipients id={id} canGenerate={owner.allowed} />}
           {tab === 'review' && <ReviewPanel campaignId={id} />}

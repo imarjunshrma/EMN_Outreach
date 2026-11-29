@@ -1,5 +1,5 @@
 import { guardBrowserE2eQueue } from '../../backend/src/core/browser-e2e-safety.js';
-import { DelayedError, type Job } from 'bullmq';
+import { DelayedError, UnrecoverableError, type Job } from 'bullmq';
 import { redis } from '../../backend/src/core/redis.js';
 import { orgIdOf } from '../../backend/src/core/tenant.js';
 import { tenantState } from '../../backend/src/services/entitlements.js';
@@ -163,6 +163,7 @@ export const HANDLERS: Record<QueueName, Record<string, Handler>> = {
   [QUEUES.maintenance]: {
     'aiSubscriptions.refreshLimits': async () => (await import('../../backend/src/services/ai-subscriptions.js')).refreshLimits(),
     'reports.daily': async () => insights.runScheduledReports(),
+    'personalize.recover': async () => personalization.recoverAutonomousPreparation(),
     'maintenance.retention': async () => ops.runRetention(),
     'maintenance.taskReminders': async () => crm.sendTaskReminders(),
     'maintenance.mailboxReadiness': async () => accounts.advanceMailboxReadiness(),
@@ -185,12 +186,13 @@ export const HANDLERS: Record<QueueName, Record<string, Handler>> = {
     'webhook.deliver': async (j) => webhooks.deliver(s(j.data.workspaceId), s(j.data.deliveryId)),
   },
   [QUEUES.personalize]: {
+    'personalize.continue': async (j) => personalization.continuePreparation(s(j.data.workspaceId), s(j.data.batchId)),
     'personalize.lead': async (j) => {
       const d = { campaignId: s(j.data.campaignId), leadId: s(j.data.leadId), stepIds: (j.data.stepIds as string[]) ?? [], batchId: s(j.data.batchId), force: !!j.data.force };
       try {
         return await personalization.processBatchLead(s(j.data.workspaceId), d);
       } catch (e) {
-        if (j.attemptsMade + 1 >= (j.opts.attempts ?? 1)) await personalization.markBatchLeadFailed(s(j.data.workspaceId), d, (e as Error).message);
+        if (isOutputLimitFailure(e) || j.attemptsMade + 1 >= (j.opts.attempts ?? 1)) await personalization.markBatchLeadFailed(s(j.data.workspaceId), d, (e as Error).message);
         throw e;
       }
     },
@@ -212,7 +214,7 @@ const NOISY = new Set(['campaign.tick', 'sync.pollAll', 'sync.account', 'mainten
  */
 export const TENANT_GATED = new Set([
   'reply.send', 'reply.forward', 'ai.classifyReply', 'ai.replyAssist', 'ai.qualify', 'research.lead', 'research.company',
-  'import.csv', 'verify.lead', 'workflow.run', 'automation.dispatch', 'webhook.deliver', 'channel.notify', 'personalize.lead', 'personalize.single',
+  'import.csv', 'verify.lead', 'workflow.run', 'automation.dispatch', 'webhook.deliver', 'channel.notify', 'personalize.lead', 'personalize.single', 'personalize.continue',
 ]);
 /** Per-tenant fair share: at most N concurrent jobs of these queues per organization. */
 const FAIR_QUEUES = new Set<QueueName>([QUEUES.ai, QUEUES.research, QUEUES.personalize, QUEUES.verify, QUEUES.imports, QUEUES.knowledgeImport]);
@@ -253,6 +255,10 @@ export function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promis
   return Promise.race([p, new Promise<never>((_, rej) => { t = setTimeout(() => rej(new JobTimeoutError(`${label} exceeded ${Math.round(ms / 1000)} s`)), ms); })]).finally(() => clearTimeout(t));
 }
 
+function isOutputLimitFailure(error: unknown) {
+  return (error as { code?: string } | null)?.code === 'AI_OUTPUT_LIMIT';
+}
+
 /** Wraps a handler with JobRun bookkeeping and error logging. */
 export function processorFor(queueName: QueueName) {
   return async (job: Job<Data>, token?: string) => {
@@ -280,6 +286,7 @@ export function processorFor(queueName: QueueName) {
       const msg = (e as Error).message ?? String(e);
       await db().jobRun.create({ data: { workspaceId: wsOf(job.data), queue: queueName, jobName: job.name, jobId: String(job.id), status: 'FAILED', attempt: job.attemptsMade + 1, error: msg.slice(0, 1000), durationMs: Date.now() - started } }).catch(() => undefined);
       await logError('worker', `${queueName}/${job.name}`, msg, { workspaceId: wsOf(job.data), context: { jobId: job.id, attempt: job.attemptsMade + 1 } });
+      if (isOutputLimitFailure(e)) throw new UnrecoverableError(msg);
       throw e;
     } finally {
       if (release) await release().catch(() => undefined);

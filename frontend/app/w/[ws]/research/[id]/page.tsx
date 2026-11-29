@@ -25,13 +25,19 @@ export default function ReportDetail() {
             <p>Attempted {r.coverage.retry.attemptedCategories.map((key: keyof typeof RESEARCH_AREAS) => RESEARCH_AREAS[key]).join(', ') || 'none'}</p>
             <p>Completed {r.coverage.retry.completedCategories.map((key: keyof typeof RESEARCH_AREAS) => RESEARCH_AREAS[key]).join(', ') || 'none'}</p>
             {r.coverage.retry.unavailableCategories.length > 0 && <p>Inaccessible {r.coverage.retry.unavailableCategories.map((key: keyof typeof RESEARCH_AREAS) => RESEARCH_AREAS[key]).join(', ')}</p>}
-            {r.coverage.retry.sourceFailures?.length > 0 && <ul className="mt-2 list-disc pl-5">
+            {!r.coverage.sourceFailures?.length && r.coverage.retry.sourceFailures?.length > 0 && <ul className="mt-2 list-disc pl-5">
               {r.coverage.retry.sourceFailures.map((failure: { url: string; reason: string }, index: number) =>
                 <li key={index}>{failure.url} · {failure.reason}</li>)}
             </ul>}
             {r.coverage.retry.searchUnavailable && <p>{r.coverage.retry.searchUnavailable}</p>}
           </Notice></div>}
           {r.error && <div className="mb-4"><Notice kind="warning">{r.error}</Notice></div>}
+          {r.coverage?.sourceFailures?.length > 0 && <div className="mb-4"><Notice kind="warning">
+            {r.coverage.researchOutcome === 'INSUFFICIENT_CONTEXT' && <strong>Insufficient research context</strong>}
+            <ul className="list-disc pl-5">{r.coverage.sourceFailures.map((failure: { url: string; reason: string; code: string }, index: number) =>
+              <li key={index}>{failure.code.replaceAll('_', ' ').toLowerCase()} · {failure.url} · {failure.reason}</li>)}</ul>
+          </Notice></div>}
+
           <div className="grid gap-4 lg:grid-cols-3">
             <Card title="Research coverage" className="lg:col-span-1">
               {r.coverage && <dl className="mb-3 space-y-1 text-sm">

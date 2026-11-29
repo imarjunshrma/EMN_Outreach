@@ -319,7 +319,7 @@ export async function effectiveSnapshot(workspaceId: string, campaign: { id: str
     const selectedServices = Array.isArray(snapshot.selectedServices) ? snapshot.selectedServices : [];
     for (const selected of selectedServices) {
       const live = await db().businessServiceVersion.findFirst({ where: { id: selected.serviceVersionId, workspaceId }, include: { service: { select: { isArchived: true } }, proof: { where: { id: { in: selected.proof.map((p) => p.id) } }, select: { id: true, status: true, permittedUse: true, reviewDueAt: true } } } });
-      if (!live || ['REVOKED', 'EXPIRED'].includes(live.status) || (live.expiresAt && live.expiresAt <= new Date()) || live.service.isArchived) throw new AppError('CAMPAIGN_INVALID', 'A pinned service version is revoked, expired or archived; hold this campaign for manager review', 409, { reasonCode: 'PINNED_SERVICE_INVALID', serviceVersionId: selected.serviceVersionId });
+      if (!live || live.status !== 'APPROVED' || (live.expiresAt && live.expiresAt <= new Date()) || live.service.isArchived) throw new AppError('CAMPAIGN_INVALID', 'A pinned service version is no longer active and approved; hold this campaign for manager review', 409, { reasonCode: 'PINNED_SERVICE_INVALID', serviceVersionId: selected.serviceVersionId });
       const proofById = new Map(live.proof.map((p) => [p.id, p]));
       for (const pinnedProof of selected.proof) {
         const proof = proofById.get(pinnedProof.id);

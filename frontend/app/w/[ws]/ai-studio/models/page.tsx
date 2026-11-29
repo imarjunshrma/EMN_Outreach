@@ -1,10 +1,11 @@
 'use client';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import { modelOutputMaximum, recommendedOutputTokens } from '../../../../../../shared/src/ai-output-limits';
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { useWs, useWsMutation, useWsQuery } from '@/lib/hooks';
-import { Button, Card, Checkbox, Field, Input, Notice, PageHeader, QueryView, Table } from '@/components/ui';
+import { Button, Card, Checkbox, Field, Input, Notice, PageHeader, QueryView, Select, Table } from '@/components/ui';
 
 export default function Models() {
   const ws = useWs();
@@ -14,6 +15,10 @@ export default function Models() {
   const [b, setB] = useState<any>(null);
   useEffect(() => { if (w.data) setB({ aiMonthlyBudgetUsd: w.data.settings?.aiMonthlyBudgetUsd ?? '', aiMaxCostPerLeadUsd: w.data.settings?.aiMaxCostPerLeadUsd ?? '' }); }, [w.data]);
   const save = useWsMutation(() => ({ path: '', method: 'PATCH', body: { settings: { aiMonthlyBudgetUsd: b.aiMonthlyBudgetUsd === '' ? null : Number(b.aiMonthlyBudgetUsd), aiMaxCostPerLeadUsd: b.aiMaxCostPerLeadUsd === '' ? null : Number(b.aiMaxCostPerLeadUsd) } } }), { success: 'Budgets saved' });
+  const outputDefault = useWsMutation<{ aiOutputMode: string; aiOutputCustomTokens: number }>((settings) => ({ path: '', method: 'PATCH', body: { settings } }), { success: 'Output default saved' });
+  const [output, setOutput] = useState<{ aiOutputMode: string; aiOutputCustomTokens: number }>();
+  const outputSettings = output ?? { aiOutputMode: w.data?.settings.aiOutputMode ?? 'auto', aiOutputCustomTokens: w.data?.settings.aiOutputCustomTokens ?? 3200 };
+  const modes = [{ value: 'auto', label: 'Auto (Maximum supported)' }, { value: 'recommended', label: 'Recommended' }, { value: 'custom', label: 'Custom' }];
   const route = useWsMutation<any>((r) => ({ path: '/ai/routes', method: 'PUT', body: r }), { success: 'Route saved' });
   const [edits, setEdits] = useState<Record<string, any>>({});
   return (
@@ -28,20 +33,33 @@ export default function Models() {
         </Card>
       )}
       <div className="mt-4">
+        <Card title="Max Output Tokens" actions={<Button loading={outputDefault.isPending} onClick={() => outputDefault.mutate(outputSettings)}>Save output default</Button>}>
+          <Field label="Workspace output mode"><Select value={outputSettings.aiOutputMode} options={modes} onChange={e => setOutput({ ...outputSettings, aiOutputMode: e.target.value })} /></Field>
+          {outputSettings.aiOutputMode === 'custom' && <Field label="Workspace custom output tokens"><Input type="number" min={100} value={outputSettings.aiOutputCustomTokens} onChange={e => setOutput({ ...outputSettings, aiOutputCustomTokens: Number(e.target.value) })} /></Field>}
+          <p className="mt-2 text-sm">Auto uses the model’s verified maximum. When the maximum is unknown, Auto uses the recommended task limit. Subscription tools manage their own output limits.</p>
+        </Card>
+      </div>
+      <div className="mt-4">
         <Card title="Model per task (with fallback, token limits and per-task budget)">
           <QueryView q={routes} isEmpty={(d) => !d.length} empty={<Notice>Add an AI model provider in AI settings first.</Notice>}>
             {(d) => <Table head={['Task', 'Provider / model', 'Fallback', 'Max input tokens', 'Max output tokens', 'Monthly budget $', '']}>{d.map((r: any) => {
               const e = edits[r.task] ?? r;
               const set = (k: string, v: any) => setEdits({ ...edits, [r.task]: { ...e, [k]: v } });
+              const mode = e.outputLimitMode ?? e.outputLimit?.override ?? 'inherit';
+              const maximum = modelOutputMaximum(e.provider, e.model);
               return (
                 <tr key={r.task}>
                   <td className="text-xs font-medium">{r.task}</td>
-                  <td><Input className="w-28" value={e.provider} onChange={(x) => set('provider', x.target.value)} /><Input className="mt-1 w-44" value={e.model} onChange={(x) => set('model', x.target.value)} /></td>
+                  <td><Checkbox label="Use workspace provider" checked={!!e.useWorkspaceDefault} onChange={v => set('useWorkspaceDefault', v)} /><Input disabled={!!e.useWorkspaceDefault} className="w-28" value={e.provider} onChange={(x) => set('provider', x.target.value)} /><Input disabled={!!e.useWorkspaceDefault} className="mt-1 w-44" value={e.model} onChange={(x) => set('model', x.target.value)} /></td>
                   <td><Checkbox label="Allow paid fallback" checked={!!e.fallbackEnabled} onChange={(v) => set('fallbackEnabled', v)} /><Input className="w-28" value={e.fallbackProvider ?? ''} placeholder="none" onChange={(x) => set('fallbackProvider', x.target.value || null)} /><Input className="mt-1 w-44" value={e.fallbackModel ?? ''} onChange={(x) => set('fallbackModel', x.target.value || null)} /></td>
                   <td><Input className="w-24" type="number" value={e.maxInputTokens ?? ''} placeholder="none" onChange={(x) => set('maxInputTokens', x.target.value === '' ? null : Number(x.target.value))} /></td>
-                  <td><Input className="w-24" type="number" value={e.maxOutputTokens} onChange={(x) => set('maxOutputTokens', Number(x.target.value))} /></td>
+                  <td><Select aria-label={`${r.task} output mode`} value={mode} options={[{ value: 'inherit', label: 'Inherit workspace default' }, ...modes]} onChange={x => set('outputLimitMode', x.target.value)} />
+                    {mode === 'custom' && <Input aria-label={`${r.task} custom tokens`} className="w-24" type="number" min={100} value={e.maxOutputTokens} onChange={x => set('maxOutputTokens', Number(x.target.value))} />}
+                    <p className="mt-1 text-xs">Model maximum {maximum?.toLocaleString() ?? 'unverified'} · Recommended {recommendedOutputTokens(r.task).toLocaleString()}</p>
+                    <p className="text-xs">Saved effective limit {r.outputLimit?.tokens.toLocaleString() ?? '—'}</p>
+                  </td>
                   <td><Input className="w-24" type="number" value={e.monthlyBudgetUsd ?? ''} placeholder="none" onChange={(x) => set('monthlyBudgetUsd', x.target.value === '' ? null : Number(x.target.value))} /></td>
-                  <td>{edits[r.task] && <Button variant="secondary" onClick={() => route.mutate({ task: r.task, provider: e.provider, model: e.model, useWorkspaceDefault: !!e.useWorkspaceDefault, fallbackEnabled: !!e.fallbackEnabled, fallbackProvider: e.fallbackProvider || null, fallbackModel: e.fallbackModel || null, temperature: e.temperature ?? null, maxOutputTokens: Number(e.maxOutputTokens), maxInputTokens: e.maxInputTokens ?? null, monthlyBudgetUsd: e.monthlyBudgetUsd === null || e.monthlyBudgetUsd === undefined ? null : Number(e.monthlyBudgetUsd) })}>Save</Button>}</td>
+                  <td>{edits[r.task] && <Button variant="secondary" onClick={() => route.mutate({ task: r.task, provider: e.provider, model: e.model, useWorkspaceDefault: !!e.useWorkspaceDefault, fallbackEnabled: !!e.fallbackEnabled, fallbackProvider: e.fallbackProvider || null, fallbackModel: e.fallbackModel || null, temperature: e.temperature ?? null, outputLimitMode: mode, maxOutputTokens: Number(e.maxOutputTokens), maxInputTokens: e.maxInputTokens ?? null, monthlyBudgetUsd: e.monthlyBudgetUsd === null || e.monthlyBudgetUsd === undefined ? null : Number(e.monthlyBudgetUsd) })}>Save</Button>}</td>
                 </tr>
               );
             })}</Table>}

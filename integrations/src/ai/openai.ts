@@ -1,14 +1,16 @@
 import { httpJson, ProviderError, type FetchLike } from '../http.js';
-import type { AiProviderAdapter, StructuredRequest, StructuredResponse } from './types.js';
+import type { AiProviderAdapter, AiUsage, StructuredRequest, StructuredResponse } from './types.js';
 import { withPromptCompatibility } from './prompt-compat.js';
 
 // OpenAI Responses API with strict JSON-schema structured output.
 // Requires live verification with a real API key.
 
 interface OpenAiResponse {
+  id?: string;
+  model?: string;
   output_text?: string;
   output?: Array<{ type: string; content?: Array<{ type: string; text?: string }> }>;
-  usage?: { input_tokens?: number; output_tokens?: number; input_tokens_details?: { cached_tokens?: number } };
+  usage?: { input_tokens?: number; output_tokens?: number; input_tokens_details?: { cached_tokens?: number }; output_tokens_details?: { reasoning_tokens?: number } };
   status?: string;
   incomplete_details?: { reason?: string } | null;
 }
@@ -29,6 +31,16 @@ export function toStrictSchema(schema: unknown): unknown {
   for (const key of ['items', 'anyOf', 'oneOf', 'allOf']) if (key in s) s[key] = toStrictSchema(s[key]);
   delete s.default;
   return s;
+}
+
+export class OpenAiIncompleteError extends ProviderError {
+  constructor(
+    message: string, code: string,
+    public readonly diagnostics: { responseId?: string; responseModel?: string; finishReason?: string;
+      maxOutputTokens: number; reasoningTokens?: number; partialOutput?: string; usage?: AiUsage; latencyMs: number },
+  ) {
+    super('openai', message, undefined, false, undefined, code);
+  }
 }
 
 export class OpenAiAdapter implements AiProviderAdapter {
@@ -68,24 +80,34 @@ export class OpenAiAdapter implements AiProviderAdapter {
         );
       },
     });
-    if (res.status === 'incomplete') {
-      const reason = res.incomplete_details?.reason;
-      if (reason === 'max_output_tokens') {
-        throw new ProviderError('openai', `response exceeded the configured output limit (${req.maxOutputTokens} tokens)`, undefined, false, undefined, 'OPENAI_OUTPUT_LIMIT');
-      }
-      if (reason === 'content_filter') {
-        throw new ProviderError('openai', 'response stopped by the content filter', undefined, false, undefined, 'OPENAI_CONTENT_FILTER');
-      }
-      throw new ProviderError('openai', 'response was incomplete', undefined, false, undefined, 'OPENAI_INCOMPLETE');
-    }
     const content = res.output?.flatMap((item) => item.content ?? []) ?? [];
-    if (content.some((part) => part.type === 'refusal')) {
-      throw new ProviderError('openai', 'model refused to generate a structured response', undefined, false, undefined, 'OPENAI_REFUSAL');
-    }
     const text = res.output_text?.trim() || content
       .filter((part) => part.type === 'output_text')
       .map((part) => part.text ?? '')
       .join('').trim();
+    const usage = res.usage ? {
+      inputTokens: res.usage.input_tokens ?? 0,
+      outputTokens: res.usage.output_tokens ?? 0,
+      cachedTokens: res.usage.input_tokens_details?.cached_tokens ?? 0,
+    } : undefined;
+    if (res.status === 'incomplete') {
+      const reason = res.incomplete_details?.reason;
+      const diagnostics = {
+        responseId: res.id, responseModel: res.model, finishReason: reason,
+        maxOutputTokens: req.maxOutputTokens, reasoningTokens: res.usage?.output_tokens_details?.reasoning_tokens,
+        partialOutput: reason === 'content_filter' ? undefined : text || undefined, usage, latencyMs: Date.now() - started,
+      };
+      if (reason === 'max_output_tokens') {
+        throw new OpenAiIncompleteError(`response exceeded the configured output limit (${req.maxOutputTokens} tokens)`, 'OPENAI_OUTPUT_LIMIT', diagnostics);
+      }
+      if (reason === 'content_filter') {
+        throw new OpenAiIncompleteError('response stopped by the content filter', 'OPENAI_CONTENT_FILTER', diagnostics);
+      }
+      throw new OpenAiIncompleteError('response was incomplete', 'OPENAI_INCOMPLETE', diagnostics);
+    }
+    if (content.some((part) => part.type === 'refusal')) {
+      throw new ProviderError('openai', 'model refused to generate a structured response', undefined, false, undefined, 'OPENAI_REFUSAL');
+    }
     if (!text) throw new ProviderError('openai', 'empty output', undefined, false, undefined, 'OPENAI_EMPTY_OUTPUT');
     let data: unknown;
     try {
@@ -95,11 +117,7 @@ export class OpenAiAdapter implements AiProviderAdapter {
     }
     return {
       data,
-      usage: {
-        inputTokens: res.usage?.input_tokens ?? 0,
-        outputTokens: res.usage?.output_tokens ?? 0,
-        cachedTokens: res.usage?.input_tokens_details?.cached_tokens ?? 0,
-      },
+      usage: usage ?? { inputTokens: 0, outputTokens: 0, cachedTokens: 0 },
       latencyMs: Date.now() - started,
       generationMode,
     };

@@ -3,7 +3,7 @@ import type { AiProviderAdapter, StructuredRequest, StructuredResponse } from '.
 import { withPromptCompatibility } from './prompt-compat.js';
 
 interface GeminiResponse {
-  candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+  candidates?: Array<{ finishReason?: string; content?: { parts?: Array<{ text?: string }> } }>;
   usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; cachedContentTokenCount?: number };
 }
 interface GeminiModelsResponse { models?: Array<{ name?: string; supportedGenerationMethods?: string[] }> }
@@ -64,6 +64,7 @@ export class GoogleAiAdapter implements AiProviderAdapter {
         }, { provider: 'google', fetchImpl: this.fetchImpl, timeoutMs: 90_000, retries: 2 });
       },
     });
+    if (res.candidates?.[0]?.finishReason === 'MAX_TOKENS') throw new ProviderError('google', 'Gemini stopped at its output token limit (MAX_TOKENS).', undefined, false, undefined, 'AI_OUTPUT_LIMIT');
     const text = res.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('');
     if (!text) throw new ProviderError('google', 'empty output');
     let data: unknown;

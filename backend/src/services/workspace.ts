@@ -1,3 +1,4 @@
+import { OutputLimitModeSchema } from '../../../shared/src/ai-output-limits.js';
 import { z } from 'zod';
 import { db, Prisma } from '../core/db.js';
 import { randomToken, sha256, keyring, signPayload } from '../core/crypto.js';
@@ -9,6 +10,8 @@ import { AI_TASKS } from '../../../shared/src/ai-schemas.js';
 import { hasRole, type Role } from '../../../shared/src/permissions.js';
 
 export const WorkspaceSettingsSchema = z.object({
+  aiOutputMode: OutputLimitModeSchema.default('auto'),
+  aiOutputCustomTokens: z.number().int().min(100).max(1_000_000).default(3200),
   bookingLink: z.string().url().nullable().default(null),
   offerFacts: z.string().max(4000).default(''), // trusted facts about OUR offer, used by the AI writer
   retentionDays: z.object({
@@ -54,7 +57,7 @@ export const WorkspaceSettingsSchema = z.object({
 });
 
 // Server-managed keys kept in the same JSON column but never exposed or overwritten by settings edits.
-const INTERNAL_SETTINGS_KEYS = ['workflowTokens', 'aiDefaultProvider'] as const;
+const INTERNAL_SETTINGS_KEYS = ['workflowTokens', 'aiDefaultProvider', 'paidAiFallbacks', 'aiTaskOutputModes'] as const;
 export type WorkspaceSettings = z.infer<typeof WorkspaceSettingsSchema>;
 
 export function slugify(s: string) {

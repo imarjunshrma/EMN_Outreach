@@ -333,8 +333,8 @@ describe('AI adapters (mocked HTTP — requires live verification)', () => {
     const strictSchema = JSON.parse(String(calls[0].init?.body)).response_format.json_schema.schema;
     expect(strictSchema.required).toEqual(['sentences']);
     expect(strictSchema.additionalProperties).toBe(false);
-    expect(strictSchema.properties.sentences.items.required).toEqual(['text', 'verdict', 'claimId', 'reason']);
-    expect(strictSchema.properties.sentences.items.properties.claimId.type).toEqual(['string', 'null']);
+    expect(strictSchema.properties.sentences.items.required).toEqual(['text', 'verdict', 'claimIds', 'reason']);
+    expect(strictSchema.properties.sentences.items.properties.claimIds.type).toBe('array');
     expect(JSON.parse(String(calls[1].init?.body)).response_format).toEqual({ type: 'json_object' });
     expect(AI_OUTPUT_SCHEMAS.FACT_CHECK.safeParse(result.data).success).toBe(true);
   });

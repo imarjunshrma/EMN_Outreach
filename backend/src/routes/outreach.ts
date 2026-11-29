@@ -21,7 +21,7 @@ import { requireSecret } from '../services/integrations.js';
 // ---------------------------------------------------------------- campaigns
 route({ method: 'get', path: '/w/:workspaceId/campaigns', tag: 'Campaigns', summary: 'Campaigns with headline stats', auth: 'workspace', role: 'VIEWER', handler: (c) => engine.listCampaigns(c.workspaceId) });
 route({ method: 'post', path: '/w/:workspaceId/campaigns', tag: 'Campaigns', summary: 'Create a campaign (DRAFT)', auth: 'workspace', role: 'MEMBER', body: engine.CampaignSettingsSchema, handler: (c) => engine.createCampaign(c.workspaceId, c.body, c.actor) });
-route({ method: 'get', path: '/w/:workspaceId/campaigns/:id', tag: 'Campaigns', summary: 'Campaign with sequence, lists and mailboxes', auth: 'workspace', role: 'VIEWER', handler: (c) => engine.getCampaign(c.workspaceId, c.params.id) });
+route({ method: 'get', path: '/w/:workspaceId/campaigns/:id', tag: 'Campaigns', summary: 'Campaign with sequence, lists and mailboxes', auth: 'workspace', role: 'VIEWER', handler: async (c) => ({ ...await engine.getCampaign(c.workspaceId, c.params.id), workspaceDeliveryEnabled: await engine.workspaceCampaignDeliveryEnabled(c.workspaceId) }) });
 route({ method: 'get', path: '/w/:workspaceId/campaigns/:id/activity', tag: 'Campaigns', summary: 'Campaign activity for sent messages, engagement, replies, and opt-outs', auth: 'workspace', role: 'VIEWER', query: Paging,
   handler: async (c) => {
     if (!(await db().campaign.findFirst({ where: { id: c.params.id, workspaceId: c.workspaceId }, select: { id: true } }))) throw NotFound('Campaign');
@@ -45,9 +45,9 @@ route({ method: 'put', path: '/w/:workspaceId/campaigns/:id/accounts', tag: 'Cam
 route({ method: 'post', path: '/w/:workspaceId/campaigns/:id/validate', tag: 'Campaigns', summary: 'Validate and preview eligible recipients', auth: 'workspace', role: 'MEMBER', status: 200, handler: (c) => engine.validateCampaign(c.workspaceId, c.params.id) });
 route({ method: 'post', path: '/w/:workspaceId/campaigns/:id/submit', tag: 'Campaigns', summary: 'Submit for approval', auth: 'workspace', role: 'MEMBER', status: 200, handler: (c) => engine.submitCampaign(c.workspaceId, c.params.id, c.actor) });
 route({ method: 'post', path: '/w/:workspaceId/campaigns/:id/approve', tag: 'Campaigns', summary: 'Approve (freezes a content hash; nothing unapproved is ever sent)', auth: 'workspace', role: 'MANAGER', status: 200, handler: (c) => engine.approveCampaign(c.workspaceId, c.params.id, c.actor) });
-route({ method: 'post', path: '/w/:workspaceId/campaigns/:id/prepare', tag: 'Campaigns', summary: 'Activate AI preparation with email delivery disabled', auth: 'workspace', role: 'MANAGER', status: 202, handler: (c) => engine.activatePreparation(c.workspaceId, c.params.id, c.actor) });
+route({ method: 'post', path: '/w/:workspaceId/campaigns/:id/prepare', tag: 'Campaigns', summary: 'Activate AI preparation with email delivery disabled', auth: 'workspace', role: 'MANAGER', status: 202, body: z.object({ autonomous: z.boolean().default(false), afterLeadId: z.string().uuid().optional() }).default({ autonomous: false }), handler: (c) => engine.activatePreparation(c.workspaceId, c.params.id, c.actor, c.body.autonomous, c.body.afterLeadId) });
 route({ method: 'post', path: '/w/:workspaceId/campaigns/:id/start', tag: 'Campaigns', summary: 'Start or resume an approved campaign', auth: 'workspace', role: 'MANAGER', status: 200, handler: (c) => engine.startCampaign(c.workspaceId, c.params.id, c.actor) });
-route({ method: 'post', path: '/w/:workspaceId/campaigns/:id/pause', tag: 'Campaigns', summary: 'Pause a running campaign', auth: 'workspace', role: 'MEMBER', status: 200, body: z.object({ reason: z.string().max(300).default('Paused by user') }), handler: (c) => engine.pauseCampaign(c.workspaceId, c.params.id, c.body.reason, c.actor) });
+route({ method: 'post', path: '/w/:workspaceId/campaigns/:id/pause', tag: 'Campaigns', summary: 'Pause AI preparation or campaign delivery', auth: 'workspace', role: 'MEMBER', status: 200, body: z.object({ reason: z.string().max(300).default('Paused by user') }), handler: (c) => engine.pauseCampaign(c.workspaceId, c.params.id, c.body.reason, c.actor) });
 route({ method: 'post', path: '/w/:workspaceId/campaigns/:id/archive', tag: 'Campaigns', summary: 'Archive (stops all sequences)', auth: 'workspace', role: 'MANAGER', status: 200, handler: async (c) => { await engine.archiveCampaign(c.workspaceId, c.params.id, c.actor); return { ok: true }; } });
 route({ method: 'get', path: '/w/:workspaceId/campaigns/:id/recipients', tag: 'Campaigns', summary: 'Enrollments', auth: 'workspace', role: 'VIEWER', query: Paging.extend({ status: z.string().optional() }),
   handler: async (c) => { const r = await engine.listRecipients(c.workspaceId, c.params.id, c.query); return paged(r.items, r.total, c.query.page, c.query.pageSize); } });
@@ -58,6 +58,7 @@ route({ method: 'post', path: '/w/:workspaceId/campaigns/:id/export-smartlead', 
   handler: async (c) => {
     blockBrowserE2eDelivery('campaign.external-export');
     const camp = await engine.getCampaign(c.workspaceId, c.params.id);
+    await engine.assertManualCampaignDelivery(c.workspaceId, camp);
     const { secret } = await requireSecret(c.workspaceId, 'smartlead');
     const members = await db().leadListMember.findMany({ where: { workspaceId: c.workspaceId, listId: { in: camp.lists.map((l) => l.listId) } }, include: { lead: { include: { company: true } } }, distinct: ['leadId'] });
     const eligible = [];

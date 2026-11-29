@@ -13,7 +13,7 @@ export const AI_PROVIDER_BASE_URLS: Partial<Record<AiProviderName, string>> = {
 };
 
 interface ChatResponse {
-  choices?: Array<{ message?: { content?: string | Array<{ type?: string; text?: string }> } }>;
+  choices?: Array<{ finish_reason?: string; message?: { content?: string | Array<{ type?: string; text?: string }> } }>;
   usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } };
 }
 interface ModelsResponse { data?: Array<{ id?: string }> }
@@ -73,6 +73,7 @@ export class OpenAiCompatibleAdapter implements AiProviderAdapter {
         }, { provider: this.name.toLowerCase(), fetchImpl: this.fetchImpl, timeoutMs: 90_000, retries: 2 });
       },
     });
+    if (res.choices?.[0]?.finish_reason === 'length') throw new ProviderError(this.name.toLowerCase(), 'The provider stopped at its output token limit (length).', undefined, false, undefined, 'AI_OUTPUT_LIMIT');
     const content = res.choices?.[0]?.message?.content;
     const text = typeof content === 'string' ? content : content?.map((part) => part.text ?? '').join('');
     if (!text) throw new ProviderError(this.name.toLowerCase(), 'empty output');
