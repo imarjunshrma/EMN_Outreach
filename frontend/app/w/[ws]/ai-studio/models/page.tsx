@@ -64,7 +64,7 @@ export default function Models() {
               );
             })}</Table>}
           </QueryView>
-          <p className="mt-2 text-xs text-slate-500">Research uses FACT_EXTRACTION, writing uses PERSONALIZATION / EMAIL_WRITING / FOLLOWUP_WRITING, classification uses REPLY_CLASSIFICATION, fact-checking uses FACT_CHECK. Model responses are logged with emails, phone numbers and keys redacted from the stored prompt preview.</p>
+          <p className="mt-2 text-xs text-slate-500">Research uses FACT_EXTRACTION (reading collected pages) and WEB_RESEARCH (searching the web; Claude or OpenAI only), writing uses PERSONALIZATION / EMAIL_WRITING / FOLLOWUP_WRITING, classification uses REPLY_CLASSIFICATION, fact-checking uses FACT_CHECK. Model responses are logged with emails, phone numbers and keys redacted from the stored prompt preview.</p>
         </Card>
       </div>
       <div className="mt-4">

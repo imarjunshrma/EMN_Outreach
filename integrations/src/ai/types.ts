@@ -15,13 +15,20 @@ export interface StructuredRequest {
   schemaName: string;
   maxOutputTokens: number;
   temperature?: number;
+  /** Let the model search the web (provider-hosted search) before it returns the structured result. */
+  webSearch?: { maxSearches: number };
 }
+
+/** A web source the provider reported for a web-search request. `text` is provider-returned excerpt text, if any. */
+export interface WebSource { url: string; title?: string | null; text?: string | null }
 
 export interface StructuredResponse {
   data: unknown;
   usage: AiUsage;
   latencyMs: number;
   generationMode?: 'structured' | 'json_object' | 'instruction_fallback' | 'schema_fallback' | 'prompt_fallback';
+  /** Present only for web-search requests. */
+  web?: { searches: number; sources: WebSource[] };
 }
 
 export interface AiProviderAdapter {

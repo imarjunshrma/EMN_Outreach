@@ -24,6 +24,7 @@ import { readSettings } from './workspace.js';
 import { getImportExclusions, prospectExclusionSubject, prospectQualificationScore } from './knowledge-import-apply.js';
 import * as outreachBrain from './outreach-brain.js';
 import { indexMemoryItems, searchMemory, type MemoryItem } from './intelligence-memory.js';
+import { webResearchLead, webVerifiedEvidenceIds, WEB_AGENT_DEPTH } from './web-research.js';
 
 // =====================================================================================
 // Individual prospect personalization engine
@@ -81,7 +82,7 @@ function stripFooter(body: string | null) { return (body ?? '').split('\n\n--\n'
 
 /** Source-access failures from the prospect's latest research run (codes only, no page content). */
 async function latestSourceAccess(workspaceId: string, leadId: string) {
-  const report = await db().researchReport.findFirst({ where: { workspaceId, leadId }, orderBy: { createdAt: 'desc' }, select: { coverage: true } });
+  const report = await db().researchReport.findFirst({ where: { workspaceId, leadId, researchDepth: { not: WEB_AGENT_DEPTH } }, orderBy: { createdAt: 'desc' }, select: { coverage: true } });
   const coverage = (report?.coverage ?? {}) as { sourceFailures?: Array<{ url?: unknown; code?: unknown }> };
   const failures = (Array.isArray(coverage.sourceFailures) ? coverage.sourceFailures : [])
     .filter((f): f is { url: string; code: 'SOURCE_RESTRICTED' | 'SOURCE_UNAVAILABLE' | 'INVALID_ROBOTS_RESPONSE' } =>
@@ -132,6 +133,7 @@ export async function evidenceForLead(workspaceId: string, lead: { id: string; c
     where: { workspaceId, id: { in: candidateSourceIds } }, select: { id: true, content: true },
   }) : [];
   const contentById = new Map(sources.map(source => [source.id, source.content]));
+  const webVerified = autonomous ? await webVerifiedEvidenceIds(workspaceId, reportIds) : new Set<string>();
   const assessments: Record<string, ReturnType<typeof assessPreparationEvidence>> = {};
   const seen = new Set<string>();
   const kept = claims.filter((c) => {
@@ -142,7 +144,7 @@ export async function evidenceForLead(workspaceId: string, lead: { id: string; c
     if (autonomous) {
       const assessment = assessPreparationEvidence({
         ...c, evidence: { ...c.evidence, content: contentById.get(c.evidence.id) ?? '' },
-      }, autonomous.companyWebsite);
+      }, autonomous.companyWebsite, webVerified.has(c.evidence.id));
       assessments[c.id] = assessment;
       if (assessment === 'UNCERTAIN' || assessment === 'UNSUPPORTED') return false;
     }
@@ -150,7 +152,7 @@ export async function evidenceForLead(workspaceId: string, lead: { id: string; c
     return true;
   }).slice(0, 25);
   const excluded = claims.length - kept.length;
-  return { claims: kept, excluded, assessments, reportIds: [...new Set(kept.map((c) => c.reportId))] };
+  return { claims: kept.map(c => Object.assign(c, { webVerified: webVerified.has(c.evidence.id) })), excluded, assessments, reportIds: [...new Set(kept.map((c) => c.reportId))] };
 }
 
 function researchReadiness(latest: string | undefined, approved: number, pending: number, minimum: number) {
@@ -278,7 +280,8 @@ export async function buildContext(workspaceId: string, campaign: Awaited<Return
   const draftScope = !autonomous ? undefined : personVerified ? 'READY_PERSON'
     : lead.company?.name && lead.company.website ? 'READY_COMPANY' : undefined;
   if (draftScope === 'READY_COMPANY') {
-    ev.claims = ev.claims.filter(claim => claim.evidence.sourceType === 'WEBSITE' && isCompanySource(claim.evidence.url, lead.company?.website) &&
+    // Company-level drafts use the company's own site, plus open-web findings verified to be about this company.
+    ev.claims = ev.claims.filter(claim => ((claim.evidence.sourceType === 'WEBSITE' && isCompanySource(claim.evidence.url, lead.company?.website)) || claim.webVerified) &&
       !['professional_identity', 'professional_background'].includes(claim.category));
   }
   const { identity, qualification, importedExclusions } = await assessProspectQualification(workspaceId, lead, snapshot.icp?.id, ev.claims);
@@ -463,6 +466,31 @@ function variantContextHash(ctx: BuiltContext) {
 export interface GenerateOptions { autonomous?: boolean; autonomousQualification?: Awaited<ReturnType<typeof scoreLead>>; force?: boolean; batchId?: string | null; actor?: Actor; note?: string; preview?: boolean; approach?: (typeof DRAFT_APPROACHES)[number] }
 
 export async function generateForLead(workspaceId: string, campaignId: string, leadId: string, stepId: string, opts: GenerateOptions = {}) {
+  const result = await generateForLeadOnce(workspaceId, campaignId, leadId, stepId, opts);
+  // Automatic sending never waits for a person: a prospect the checks hold is skipped, with the reason.
+  if (!opts.preview && result.id && ['BLOCKED', 'NEEDS_RESEARCH', 'SKIPPED'].includes(result.status)) {
+    const campaign = await db().campaign.findFirst({ where: { id: campaignId, workspaceId }, select: { status: true, aiOverrides: true } });
+    if (campaign && isAutoSendCampaign(campaign)) {
+      const row = await db().leadPersonalization.findUnique({ where: { id: result.id }, select: { error: true } });
+      await holdForAutoSend(workspaceId, campaignId, leadId, stepId, row?.error ?? ('reason' in result && typeof result.reason === 'string' ? result.reason : `draft ${result.status.toLowerCase()}`));
+    }
+  }
+  return result;
+}
+
+/** Cancel the waiting email and stop this prospect's sequence: nothing unapproved is ever sent. */
+export async function holdForAutoSend(workspaceId: string, campaignId: string, leadId: string, stepId: string, reason: string) {
+  const text = `Held by automatic checks, not sent: ${reason}`.slice(0, 1000);
+  const waiting = await db().outboundEmail.findMany({ where: { workspaceId, campaignId, stepId, status: { in: ['AWAITING_APPROVAL', 'PENDING'] }, enrollment: { leadId } }, select: { id: true, enrollmentId: true } });
+  for (const o of waiting) {
+    const r = await db().outboundEmail.updateMany({ where: { id: o.id, status: { in: ['AWAITING_APPROVAL', 'PENDING'] } }, data: { status: 'CANCELLED', approvalStatus: 'REJECTED', lastError: text } });
+    if (r.count) await db().sequenceEnrollment.updateMany({ where: { id: o.enrollmentId, status: 'ACTIVE' }, data: { status: 'STOPPED_INELIGIBLE', stopReason: text.slice(0, 500), completedAt: new Date() } });
+  }
+  if (waiting.length) await audit(workspaceId, WORKER_ACTOR, 'personalization.auto_held', { type: 'campaign', id: campaignId }, { leadId, stepId, reason: reason.slice(0, 300) });
+  return waiting.length;
+}
+
+async function generateForLeadOnce(workspaceId: string, campaignId: string, leadId: string, stepId: string, opts: GenerateOptions = {}) {
   const campaign = await loadCampaign(workspaceId, campaignId);
   const lead = await db().lead.findFirst({ where: { id: leadId, workspaceId }, include: { company: true } });
   if (!lead) throw NotFound('Lead');
@@ -490,13 +518,17 @@ export async function generateForLead(workspaceId: string, campaignId: string, l
       });
     };
 
-    const autonomous = opts.autonomous === true && campaign.status === 'PREPARING';
-    const stop = await stopReason(workspaceId, campaign, lead, autonomous);
+    // Unattended evidence policy and gates: campaign preparation, or a running campaign with automatic sending.
+    const preparing = opts.autonomous === true && campaign.status === 'PREPARING';
+    const autoSend = !opts.preview && isAutoSendCampaign(campaign);
+    const autonomous = preparing || autoSend;
+    const stop = await stopReason(workspaceId, campaign, lead, preparing);
     if (stop) {
       const row = await save({ status: 'SKIPPED', error: `Not generated: ${stop}. Automated follow-ups never continue after a reply, opt-out or other stop condition.`, batchId: opts.batchId ?? undefined });
       return { status: 'SKIPPED' as const, id: row?.id ?? null, reason: stop, gateStatus: { contactability: 'BLOCKED' as const } };
     }
 
+    if (autoSend) await ensureUnattendedResearch(workspaceId, campaign, lead.id);
     const ctx = await buildContext(workspaceId, campaign, lead, stepId, autonomous);
     if (ctx.profilePrompt.missing.length && ctx.snapshot.profile) {
       // Missing variables in the PROMPT are allowed (they render empty) but are reported in quality.
@@ -585,7 +617,7 @@ export async function generateForLead(workspaceId: string, campaignId: string, l
       out = r.data;
     } catch (e) {
       const err = e as AppError;
-      if (autonomous && err.code === 'AI_PREPARATION_BUSY') throw e;
+      if (autonomous && isRetryableAiPause(err)) throw e;
       const status = err.code === 'AI_COST_LIMIT' || err.code === 'AI_BUDGET_EXCEEDED' ? 'SKIPPED' : 'FAILED';
       const row = await save({ status, error: `${err.code ?? 'ERROR'}: ${err.message}`.slice(0, 1000) });
       if (opts.preview) throw e;
@@ -658,7 +690,7 @@ export async function generateForLead(workspaceId: string, campaignId: string, l
           }
         }
       } catch (e) {
-        if (autonomous && (e as AppError).code === 'AI_PREPARATION_BUSY') throw e;
+        if (autonomous && isRetryableAiPause(e)) throw e;
         logger.warn({ err: (e as Error).message }, 'fact-check failed during personalization');
       }
 
@@ -666,7 +698,7 @@ export async function generateForLead(workspaceId: string, campaignId: string, l
         subject, openingLine, body, stepOrder: ctx.step.order, newThread: ctx.step.threadMode === 'NEW_THREAD' || ctx.step.order === 1,
         writing: ctx.resolved.writing, usedClaims, invalidClaimIds, availableClaimCount: ctx.claims.length,
         previousEmails: ctx.previous, otherLeadOpenings: others.map((o) => o.openingLine!),
-        factCheck: fcSentences, factCheckRequired, draftOnly: autonomous, postalAddressConfigured: !!ws.postalAddress?.trim(), insufficientContext: out.insufficientContext,
+        factCheck: fcSentences, factCheckRequired, draftOnly: preparing, postalAddressConfigured: !!ws.postalAddress?.trim(), insufficientContext: out.insufficientContext,
       });
       applyCommercialRelevanceGate(quality, opportunityAnalysis, ctx.allowedServices);
       const opportunityDecision = opportunityOf(opp);
@@ -717,7 +749,7 @@ export async function generateForLead(workspaceId: string, campaignId: string, l
         executionIds.push(rewrite.executionId);
         evaluated = await evaluate(rewrite.data);
       } catch (e) {
-        if (autonomous && (e as AppError).code === 'AI_PREPARATION_BUSY') throw e;
+        if (autonomous && isRetryableAiPause(e)) throw e;
         logger.warn({ err: (e as Error).message }, 'controlled personalization rewrite failed');
       }
     }
@@ -750,9 +782,9 @@ export async function generateForLead(workspaceId: string, campaignId: string, l
       : { subject, openingLine, body, cta: out.cta?.trim() || null };
     const row = await db().$transaction(async (tx) => {
       if (autonomous) {
-        const preparing = await tx.campaign.count({ where: { id: campaignId, workspaceId, status: 'PREPARING' } });
+        const active = await tx.campaign.count({ where: { id: campaignId, workspaceId, status: preparing ? 'PREPARING' : { in: ['APPROVED', 'RUNNING', 'PAUSED'] } } });
         const rejected = citedIds.size ? await tx.researchClaim.count({ where: { workspaceId, id: { in: [...citedIds] }, status: 'REJECTED' } }) : 0;
-        if (!preparing || rejected) throw new AppError('CONFLICT', 'Preparation stopped or a cited claim was rejected during generation.', 409);
+        if (!active || rejected) throw new AppError('CONFLICT', 'Preparation stopped or a cited claim was rejected during generation.', 409);
       }
       const r = await tx.leadPersonalization.update({
         where: { id: prev.id, revision: prev.revision, ...(autonomous ? { status: 'GENERATING' as const } : {}), ...(opts.force ? {} : { manuallyEdited: false }) },
@@ -768,6 +800,14 @@ export async function generateForLead(workspaceId: string, campaignId: string, l
       await tx.personalizationRevision.create({ data: { workspaceId, personalizationId: r.id, revision, source: 'AI', ...content, usedClaimIds: r.usedClaimIds, retrievedKnowledgeIds: ctx.retrievedKnowledgeIds, retrievedExampleIds: ctx.retrievedExampleIds, selectedServiceVersionIds, quality: quality as unknown as Prisma.InputJsonValue, score: quality.score, costUsd: cost, executionIds, createdById: actor.userId ?? null } });
       return r;
     });
+    if (autoSend && row.status === 'GENERATED' && quality.passed && row.body) {
+      // Automatic sending: the checks are the reviewer. Approval is recorded as the system, with its basis.
+      const approvedRow = await db().leadPersonalization.update({ where: { id: row.id, revision }, data: { status: 'APPROVED', approvedById: null, approvedAt: new Date(), approvedContentHash: contentHashOf(row) } });
+      await audit(workspaceId, WORKER_ACTOR, 'personalization.auto_approved', { type: 'lead_personalization', id: row.id }, { campaignId, leadId, stepId, revision, score: quality.score });
+      await releaseWaitingOutbound(workspaceId, campaignId, leadId, stepId);
+      await publish(workspaceId, 'personalization.updated', { campaignId, leadId, stepId, status: approvedRow.status });
+      return { status: approvedRow.status, id: row.id, revision, quality, costUsd: cost, autoApproved: true };
+    }
     await publish(workspaceId, 'personalization.updated', { campaignId, leadId, stepId, status: row.status });
     return { status: row.status, id: row.id, revision, quality, costUsd: cost };
   } finally {
@@ -1211,6 +1251,9 @@ export async function processBatchLead(workspaceId: string, data: { campaignId: 
         const { snapshot } = await effectiveSnapshot(workspaceId, campaign);
         const policy = resolveFromSnapshot(snapshot, null, null).research;
         const evidencePolicy = { companyWebsite: lead.company?.website };
+        // Research the open web the way a person would (site, news, events, public social profiles).
+        await runWebResearchStage(workspaceId, campaign, lead.id);
+        if (!await db().personalizationBatch.count({ where: { id: batch.id, status: 'RUNNING' } })) return { skipped: 'campaign preparation paused' };
         let evidence = await evidenceForLead(workspaceId, lead, policy, undefined, evidencePolicy);
         if (research && !evidence.claims.length && await db().personalizationBatch.count({ where: { id: batch.id, status: 'RUNNING' } })) {
           await runResearch(workspaceId, { leadId: data.leadId, campaignId: data.campaignId,
@@ -1250,6 +1293,43 @@ export async function processBatchLead(workspaceId: string, data: { campaignId: 
     await bump(batch.id, kind, cost);
   }
   return { ok: true };
+}
+
+/** Automatic sending is on and the campaign is approved (running or paused). */
+export function isAutoSendCampaign(campaign: { status: string; aiOverrides: unknown }) {
+  return ['APPROVED', 'RUNNING', 'PAUSED'].includes(campaign.status) && (campaign.aiOverrides as { autoSend?: unknown } | null)?.autoSend === true;
+}
+
+/** Research for an automatic-sending prospect: the site (reused when recent) and the open web. */
+async function ensureUnattendedResearch(workspaceId: string, campaign: { id: string; maxAiCostPerLeadUsd: Prisma.Decimal | null }, leadId: string) {
+  const recentSite = await db().researchReport.count({ where: { workspaceId, leadId, researchDepth: { not: WEB_AGENT_DEPTH }, status: 'COMPLETED', completedAt: { gte: new Date(Date.now() - 7 * 86_400_000) } } });
+  if (!recentSite) {
+    try { await runResearch(workspaceId, { leadId, campaignId: campaign.id, autonomous: true }); }
+    catch (error) {
+      if (isRetryableAiPause(error)) throw error;
+      logger.warn({ workspaceId, leadId, code: (error as AppError).code }, 'site research unavailable; continuing');
+    }
+  }
+  await runWebResearchStage(workspaceId, campaign, leadId);
+}
+
+/** A fresh open-web research report is reused for a week; a provider without web search is skipped, not failed. */
+async function runWebResearchStage(workspaceId: string, campaign: { id: string; maxAiCostPerLeadUsd: Prisma.Decimal | null }, leadId: string) {
+  const fresh = await db().researchReport.count({ where: { workspaceId, leadId, researchDepth: WEB_AGENT_DEPTH, status: 'COMPLETED', completedAt: { gte: new Date(Date.now() - 7 * 86_400_000) } } });
+  if (fresh) return;
+  try {
+    await webResearchLead(workspaceId, leadId, { campaignId: campaign.id, autonomous: true,
+      maxLeadCostUsd: campaign.maxAiCostPerLeadUsd !== null ? Number(campaign.maxAiCostPerLeadUsd) : null });
+  } catch (error) {
+    if (isRetryableAiPause(error)) throw error;
+    logger.warn({ workspaceId, leadId, code: (error as AppError).code, err: (error as Error).message.slice(0, 200) }, 'web research unavailable; continuing with collected sources');
+  }
+}
+
+/** Work that must wait and retry rather than fail: a shared budget lease, or a subscription usage limit. */
+export function isRetryableAiPause(error: unknown) {
+  const e = error as AppError;
+  return e?.code === 'AI_PREPARATION_BUSY' || (e?.code === 'AI_SUBSCRIPTION_UNAVAILABLE' && (e.details as { kind?: string } | undefined)?.kind === 'USAGE_LIMIT');
 }
 
 async function queuePreparationContinuation(batchId: string, workspaceId: string) {

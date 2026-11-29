@@ -46,6 +46,8 @@ export class FakeAi implements AiProviderAdapter {
   calls: StructuredRequest[] = [];
   responders: Record<string, AiResponder> = {};
   failWith: Error | null = null;
+  /** Web sources the fake hosted web search "returned" for web-research requests. */
+  webSources: Array<{ url: string; title?: string | null; text?: string | null }> = [];
   constructor(readonly name: 'OPENAI' | 'ANTHROPIC') {}
   on(task: string, fn: AiResponder) { this.responders[task.toLowerCase()] = fn; return this; }
   async generateStructured(_key: string, req: StructuredRequest) {
@@ -53,7 +55,8 @@ export class FakeAi implements AiProviderAdapter {
     if (this.failWith) throw this.failWith;
     const fn = this.responders[req.schemaName];
     if (!fn) throw new ProviderError(this.name, `no fake response for ${req.schemaName}`, 400);
-    return { data: fn(req), usage: { inputTokens: 1000, outputTokens: 200, cachedTokens: 0 }, latencyMs: 5 };
+    return { data: fn(req), usage: { inputTokens: 1000, outputTokens: 200, cachedTokens: 0 }, latencyMs: 5,
+      ...(req.webSearch ? { web: { searches: Math.min(2, req.webSearch.maxSearches), sources: this.webSources } } : {}) };
   }
   async testConnection() { return { ok: true as const }; }
 }

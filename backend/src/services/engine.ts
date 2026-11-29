@@ -244,6 +244,10 @@ export async function validateCampaign(workspaceId: string, id: string) {
     if (!avail.ok) blocking.push(avail.problem ?? 'AI personalization is used but no AI source is ready');
   }
   if (c.trackOpens || c.trackClicks) warnings.push('Open/click tracking is enabled: tracking pixels and rewritten links can reduce deliverability and require a privacy notice. Open data is an estimate (image blocking, privacy proxies).');
+  if ((c.aiOverrides as { autoSend?: unknown } | null)?.autoSend === true && steps.some((s) => s.personalizationMode !== 'TEMPLATE_ONLY')) {
+    if (!c.usePregeneratedAi) blocking.push('Automatic sending needs pre-generated AI personalization: turn it on in the campaign AI settings.');
+    warnings.push('Automatic sending is on: prospects are researched on the web and emails that pass every evidence, opportunity, fact-check and sender check are sent without review. Held prospects are skipped. Expect web research cost per prospect.');
+  }
   if (c.reviewMode === 'NONE' && steps.some((s) => s.personalizationMode !== 'TEMPLATE_ONLY')) blocking.push('AI-written emails require explicit human approval after evidence, fact-check and quality review; review mode NONE is not allowed for AI-personalized campaigns.');
 
   // Recipient eligibility preview (sampled)

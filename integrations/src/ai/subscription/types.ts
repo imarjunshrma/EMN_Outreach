@@ -24,6 +24,8 @@ export interface SubscriptionRunResult {
   usage: { inputTokens: number; outputTokens: number } | null;
   durationMs: number;
   rateLimit: RateLimitInfo | null;
+  /** Web research only: tool calls made and the raw tool-result text the runner observed (provider-returned). */
+  web?: { searches: number; sources: Array<{ url: string; title?: string | null; text?: string | null }> };
 }
 
 export class SubscriptionError extends Error {

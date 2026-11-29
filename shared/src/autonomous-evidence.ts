@@ -15,11 +15,14 @@ export function assessPreparationEvidence(claim: {
   confidence: number;
   quote: string;
   evidence: { sourceType: string; url: string; content: string };
-}, companyWebsite?: string | null) {
+}, companyWebsite?: string | null, webVerified = false) {
   if (claim.status === 'REJECTED') return 'UNSUPPORTED';
   if (claim.status === 'SUPPORTED') return 'VERIFIED_FACT';
-  if (claim.status !== 'NEEDS_REVIEW' || claim.confidence < 0.8 || claim.evidence.sourceType !== 'WEBSITE') return 'UNCERTAIN';
   const quote = normalize(claim.quote);
+  // Web research findings whose quote the server found on the page or in provider-returned text.
+  if (webVerified && claim.status === 'NEEDS_REVIEW' && claim.confidence >= 0.8 && quote.length >= 16 &&
+    normalize(claim.evidence.content).includes(quote)) return 'STRONGLY_SUPPORTED_OBSERVATION';
+  if (claim.status !== 'NEEDS_REVIEW' || claim.confidence < 0.8 || claim.evidence.sourceType !== 'WEBSITE') return 'UNCERTAIN';
   if (isCompanySource(claim.evidence.url, companyWebsite) && quote.length >= 16 &&
     normalize(claim.evidence.content).includes(quote)) return 'STRONGLY_SUPPORTED_OBSERVATION';
   return 'UNCERTAIN';

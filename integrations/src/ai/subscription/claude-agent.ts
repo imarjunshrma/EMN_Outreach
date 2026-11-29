@@ -48,6 +48,7 @@ export class ClaudeSubscriptionRunner implements SubscriptionRunner {
     let classified: SubscriptionError | null = null;
     let result: Record<string, unknown> | null = null;
     let model: string | null = req.model ?? null;
+    const web: { searches: number; sources: Array<{ url: string; title?: string | null; text?: string | null }>; fetchUrls?: Record<string, string> } = { searches: 0, sources: [] };
     try {
       const stream = queryFn({
         prompt: req.prompt,
@@ -82,6 +83,7 @@ export class ClaudeSubscriptionRunner implements SubscriptionRunner {
           else if (err === 'model_not_found' || err === 'invalid_request') classified = new SubscriptionError('FAILED', `Claude rejected the request (${err})`);
           else classified = new SubscriptionError('FAILED', `Claude returned an error (${err})`);
         }
+        if (req.allowWeb) collectToolTraffic(m, web);
         if (m.type === 'result') { result = m; break; }
       }
     } catch (e) {
@@ -109,7 +111,7 @@ export class ClaudeSubscriptionRunner implements SubscriptionRunner {
     const data = result.structured_output !== undefined && result.structured_output !== null ? result.structured_output : parseJsonReply(String(result.result ?? ''));
     const u = result.usage as { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number } | undefined;
     return {
-      data, model, durationMs: Date.now() - started, rateLimit,
+      data, model, durationMs: Date.now() - started, rateLimit, ...(req.allowWeb ? { web: { searches: web.searches, sources: web.sources } } : {}),
       usage: u ? { inputTokens: (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0), outputTokens: u.output_tokens ?? 0 } : null,
     };
   }
@@ -118,4 +120,32 @@ export class ClaudeSubscriptionRunner implements SubscriptionRunner {
 /** Shape check only: tokens from `claude setup-token` start with sk-ant-oat. The real check is a test call. */
 export function looksLikeClaudeOAuthToken(token: string): boolean {
   return /^sk-ant-oat\d{2}-[A-Za-z0-9_-]{20,}$/.test(token.trim());
+}
+
+/**
+ * Record web tool calls and the tool-result text returned to the model. WebSearch results carry titles and
+ * URLs; WebFetch results are the tool's reading of the page. Each URL mentioned becomes a source whose text
+ * is the surrounding tool output, so findings can later be checked against what the tools actually returned.
+ */
+export function collectToolTraffic(m: Record<string, unknown>, web: { searches: number; sources: Array<{ url: string; title?: string | null; text?: string | null }>; fetchUrls?: Record<string, string> }) {
+  const message = m.message as { content?: Array<Record<string, unknown>> } | undefined;
+  if (!Array.isArray(message?.content)) return;
+  web.fetchUrls ??= {};
+  for (const block of message.content) {
+    if (m.type === 'assistant' && block.type === 'tool_use' && (block.name === 'WebSearch' || block.name === 'WebFetch')) {
+      web.searches++;
+      const url = (block.input as { url?: unknown } | undefined)?.url;
+      if (typeof url === 'string' && typeof block.id === 'string') web.fetchUrls[block.id] = url;
+    }
+    if (m.type === 'user' && block.type === 'tool_result') {
+      const raw = block.content;
+      const text = typeof raw === 'string' ? raw : Array.isArray(raw)
+        ? raw.map((part) => (part as { text?: unknown }).text).filter((t): t is string => typeof t === 'string').join('\n') : '';
+      if (!text) continue;
+      const excerpt = text.slice(0, 20_000);
+      const fetched = typeof block.tool_use_id === 'string' ? web.fetchUrls[block.tool_use_id] : undefined;
+      const urls = fetched ? [fetched] : [...new Set(text.match(/https?:\/\/[^\s"'<>)\]]+/g) ?? [])].slice(0, 30);
+      for (const url of urls) web.sources.push({ url, title: null, text: excerpt });
+    }
+  }
 }

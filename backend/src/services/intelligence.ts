@@ -809,11 +809,13 @@ export async function currentProspectReportIds(workspaceId: string, leadId: stri
     orderBy: [{ completedAt: { sort: 'desc', nulls: 'last' } }, { createdAt: 'desc' }, { id: 'desc' }],
     select: { id: true },
   });
-  const [personal, company] = await Promise.all([
-    latest({ leadId }),
+  // Site collection and open-web research are separate reports; the latest of each counts.
+  const [personal, web, company] = await Promise.all([
+    latest({ leadId, researchDepth: { not: 'WEB_AGENT' } }),
+    latest({ leadId, researchDepth: 'WEB_AGENT' }),
     companyId ? latest({ leadId: null, companyId }) : null,
   ]);
-  return [personal?.id, company?.id].filter((id): id is string => !!id);
+  return [personal?.id, web?.id, company?.id].filter((id): id is string => !!id);
 }
 
 export async function supportedClaims(workspaceId: string, leadId: string) {

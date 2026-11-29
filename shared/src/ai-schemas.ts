@@ -134,12 +134,32 @@ export const CopilotOutput = z.object({
 });
 export type CopilotReply = z.infer<typeof CopilotOutput>;
 
+/**
+ * Open-web prospect research: the model searches and reads public pages, then reports findings. Each finding
+ * must carry a verbatim excerpt and the URL it came from; the server verifies the excerpt before it is used.
+ */
+export const WebResearchOutput = z.object({
+  summary: z.string(),
+  findings: z.array(z.object({
+    category: z.enum(['signal', 'content', 'social', 'service', 'audience', 'business_model', 'industry', 'professional_identity', 'professional_background', 'interview']),
+    text: z.string(),
+    quote: z.string(),
+    url: z.string(),
+    sourceTitle: z.string().nullable(),
+    publishedAt: z.string().nullable(),
+  })).max(20),
+  socialProfiles: z.array(z.object({ platform: z.string(), url: z.string() })).max(10),
+  unknowns: z.array(z.string()).max(10),
+});
+export type WebResearch = z.infer<typeof WebResearchOutput>;
+
 export const AI_OUTPUT_SCHEMAS = {
   PERSONALIZATION: PersonalizationOutput,
   COPILOT: CopilotOutput,
   KNOWLEDGE_IMPORT_EXTRACTION: ImportExtractionOutput,
   ICP_FROM_TEXT: IcpFromTextOutput,
   FACT_EXTRACTION: FactExtractionOutput,
+  WEB_RESEARCH: WebResearchOutput,
   LEAD_QUALIFICATION: QualificationOutput,
   EMAIL_WRITING: EmailWritingOutput,
   SUBJECT_LINES: SubjectLinesOutput,

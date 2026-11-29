@@ -192,6 +192,15 @@ export const HANDLERS: Record<QueueName, Record<string, Handler>> = {
       try {
         return await personalization.processBatchLead(s(j.data.workspaceId), d);
       } catch (e) {
+        // A subscription usage limit is a pause, not a failure: retry this lead after the reset (at most 6 h out).
+        const limit = e as { code?: string; details?: { kind?: string; resetsAt?: string | null } };
+        if (limit.code === 'AI_SUBSCRIPTION_UNAVAILABLE' && limit.details?.kind === 'USAGE_LIMIT') {
+          const resetAt = limit.details.resetsAt ? Date.parse(limit.details.resetsAt) : NaN;
+          const delay = Math.min(6 * 3_600_000, Math.max(5 * 60_000, (Number.isFinite(resetAt) ? resetAt - Date.now() : 0) + 60_000));
+          await enqueue(QUEUES.personalize, 'personalize.lead', j.data, { jobId: `pz-wait_${d.batchId}_${d.leadId}_${Date.now()}`, delay, attempts: 3, backoff: { type: 'exponential', delay: 10_000 } });
+          logger.warn({ batchId: d.batchId, leadId: d.leadId, delayMs: delay }, 'subscription usage limit reached; preparation will resume after the reset');
+          return { waiting: 'subscription usage limit', delayMs: delay };
+        }
         if (isOutputLimitFailure(e) || j.attemptsMade + 1 >= (j.opts.attempts ?? 1)) await personalization.markBatchLeadFailed(s(j.data.workspaceId), d, (e as Error).message);
         throw e;
       }

@@ -115,7 +115,7 @@ export async function aiAvailability(workspaceId: string, campaignId?: string | 
  * One structured call through a personal subscription, sharing the concurrency slots used by AI generation runs.
  * Waits for a free slot up to `maxWaitMs`.
  */
-export async function runOnSubscription(src: ResolvedSource, req: { system: string; user: string; jsonSchema: Record<string, unknown>; timeoutMs?: number }, maxWaitMs = 120_000) {
+export async function runOnSubscription(src: ResolvedSource, req: { system: string; user: string; jsonSchema: Record<string, unknown>; timeoutMs?: number; allowWeb?: boolean }, maxWaitMs = 120_000) {
   if (src.mode === 'api' || !src.ownerUserId) throw new SubscriptionError('UNAVAILABLE', 'No subscription is selected');
   const provider = PROVIDER[src.mode];
   const subs = await import('./ai-subscriptions.js');
@@ -133,7 +133,7 @@ export async function runOnSubscription(src: ResolvedSource, req: { system: stri
   }
   const { release } = slot;
   try {
-    const r = await runner.run({ system: req.system, prompt: req.user, jsonSchema: req.jsonSchema, model: conn?.model ?? null, allowWeb: false, timeoutMs: req.timeoutMs ?? 240_000 });
+    const r = await runner.run({ system: req.system, prompt: req.user, jsonSchema: req.jsonSchema, model: conn?.model ?? null, allowWeb: req.allowWeb === true, timeoutMs: req.timeoutMs ?? 240_000 });
     await subs.recordProviderOutcome(src.ownerUserId, provider, { ok: true, rateLimit: r.rateLimit });
     return { ...r, provider: (src.mode === 'claude_subscription' ? 'ANTHROPIC' : 'OPENAI') as 'ANTHROPIC' | 'OPENAI', label: AI_SOURCE_LABEL[src.mode] };
   } catch (e) {

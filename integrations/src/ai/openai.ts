@@ -1,5 +1,5 @@
 import { httpJson, ProviderError, type FetchLike } from '../http.js';
-import type { AiProviderAdapter, AiUsage, StructuredRequest, StructuredResponse } from './types.js';
+import type { AiProviderAdapter, AiUsage, StructuredRequest, StructuredResponse, WebSource } from './types.js';
 import { withPromptCompatibility } from './prompt-compat.js';
 
 // OpenAI Responses API with strict JSON-schema structured output.
@@ -9,7 +9,8 @@ interface OpenAiResponse {
   id?: string;
   model?: string;
   output_text?: string;
-  output?: Array<{ type: string; content?: Array<{ type: string; text?: string }> }>;
+  output?: Array<{ type: string; content?: Array<{ type: string; text?: string; annotations?: Array<{ type?: string; url?: string; title?: string }> }>;
+    action?: { type?: string; query?: string; sources?: Array<{ type?: string; url?: string }> } }>;
   usage?: { input_tokens?: number; output_tokens?: number; input_tokens_details?: { cached_tokens?: number }; output_tokens_details?: { reasoning_tokens?: number } };
   status?: string;
   incomplete_details?: { reason?: string } | null;
@@ -74,9 +75,10 @@ export class OpenAiAdapter implements AiProviderAdapter {
             text: { format: prompt.structuredOutput
               ? { type: 'json_schema', name: req.schemaName, strict: true, schema: toStrictSchema(req.jsonSchema) }
               : { type: 'json_object' } },
+            ...(req.webSearch ? { tools: [{ type: 'web_search' }], tool_choice: 'auto', include: ['web_search_call.action.sources'] } : {}),
           }),
         },
-        { provider: 'openai', fetchImpl: this.fetchImpl, timeoutMs: 90_000, retries: 2 },
+        { provider: 'openai', fetchImpl: this.fetchImpl, timeoutMs: req.webSearch ? 240_000 : 90_000, retries: req.webSearch ? 1 : 2 },
         );
       },
     });
@@ -120,6 +122,7 @@ export class OpenAiAdapter implements AiProviderAdapter {
       usage: usage ?? { inputTokens: 0, outputTokens: 0, cachedTokens: 0 },
       latencyMs: Date.now() - started,
       generationMode,
+      ...(req.webSearch ? { web: openAiWebSources(res.output ?? []) } : {}),
     };
   }
 
@@ -133,4 +136,20 @@ export class OpenAiAdapter implements AiProviderAdapter {
       return { ok: false as const, error: (e as Error).message };
     }
   }
+}
+
+/** Searches made and sources reported by the hosted web search tool (URLs and titles; OpenAI returns no excerpts). */
+export function openAiWebSources(output: NonNullable<OpenAiResponse['output']>): { searches: number; sources: WebSource[] } {
+  const byUrl = new Map<string, WebSource>();
+  let searches = 0;
+  for (const item of output) {
+    if (item.type === 'web_search_call') {
+      if (!item.action?.type || item.action.type === 'search') searches++;
+      for (const source of item.action?.sources ?? []) if (source.url && !byUrl.has(source.url)) byUrl.set(source.url, { url: source.url, title: null, text: null });
+    }
+    for (const part of item.content ?? []) for (const a of part.annotations ?? []) {
+      if (a.type === 'url_citation' && a.url) byUrl.set(a.url, { url: a.url, title: a.title ?? byUrl.get(a.url)?.title ?? null, text: null });
+    }
+  }
+  return { searches, sources: [...byUrl.values()] };
 }

@@ -1,5 +1,5 @@
 import { OpenAiIncompleteError } from '../../../integrations/src/ai/openai.js';
-import { OutputLimitModeSchema, resolveOutputLimit } from '../../../shared/src/ai-output-limits.js';
+import { OutputLimitModeSchema, recommendedOutputTokens, resolveOutputLimit } from '../../../shared/src/ai-output-limits.js';
 import { z } from 'zod';
 import { createHash } from 'node:crypto';
 import { db, Prisma } from '../core/db.js';
@@ -76,6 +76,10 @@ export function computeCost(p: { inputPerMTokUsd: Prisma.Decimal; outputPerMTokU
   const cost = (uncached * Number(p.inputPerMTokUsd) + u.cachedTokens * cachedRate + u.outputTokens * Number(p.outputPerMTokUsd)) / 1_000_000;
   return { cost, priced: true };
 }
+
+/** Pre-call estimate allowances for web research: search result tokens and per-search fees at the cap. */
+function webInputAllowance(opts: { webResearch?: { maxSearches: number } }) { return opts.webResearch ? opts.webResearch.maxSearches * 4_000 : 0; }
+function webFeeAllowance(opts: { webResearch?: { maxSearches: number } }, provider: string) { return opts.webResearch ? opts.webResearch.maxSearches * webSearchFeeUsd(provider).fee : 0; }
 
 function monthStart() { const start = new Date(); start.setUTCDate(1); start.setUTCHours(0, 0, 0, 0); return start; }
 
@@ -184,6 +188,8 @@ export interface FrozenTaskExecution {
   systemPrompt: string; userPromptTemplate: string; schemaHash: string;
   candidates: Array<{ provider: ProviderName; model: string; fallback: boolean; outputTokens?: number; baseUrl: string | null }>;
   maxOutputTokens: number; maxInputTokens: number | null; temperature: number | null; monthlyBudgetUsd: number | null;
+  /** Set when the campaign was approved on a personal subscription: generation stays on that subscription. */
+  source?: { mode: 'claude_subscription' | 'codex_subscription'; ownerUserId: string | null; fallbackToApi: boolean };
 }
 
 /** Capture the prompt, route, and limits used for a versioned task. Credentials stay in provider storage. */
@@ -211,7 +217,21 @@ export async function captureAiTaskExecution(workspaceId: string, task: AiTaskNa
 export async function captureCampaignTaskExecution(workspaceId: string, tasks: AiTaskName[], campaignId?: string): Promise<Record<string, FrozenTaskExecution>> {
   if (campaignId) {
     const source = await (await import('./ai-source.js')).resolveAiSource(workspaceId, campaignId);
-    if (source.mode !== 'api') throw new AppError('CAMPAIGN_INVALID', 'Campaign approval cannot freeze subscription-based AI execution yet. Select API-key routing before approval; no provider route was changed.', 409, { reasonCode: 'UNSUPPORTED_SNAPSHOT_SOURCE', mode: source.mode });
+    if (source.mode !== 'api') {
+      // Freeze the prompt, schema and subscription owner; the subscription itself has no route or price.
+      const captured: Record<string, FrozenTaskExecution> = {};
+      for (const task of new Set(tasks)) {
+        const prompt = await ensurePrompt(workspaceId, task);
+        if (!prompt) throw new AppError('PROVIDER_NOT_CONFIGURED', `No active prompt for ${task}`, 400);
+        captured[task] = {
+          task, promptTemplateId: prompt.id, promptVersion: prompt.version, systemPrompt: prompt.systemPrompt, userPromptTemplate: prompt.userPromptTemplate,
+          schemaHash: createHash('sha256').update(JSON.stringify(jsonSchemaFor(task))).digest('hex'), candidates: [],
+          maxOutputTokens: recommendedOutputTokens(task), maxInputTokens: (await routeLimits(workspaceId, task)).maxInputTokens, temperature: null, monthlyBudgetUsd: null,
+          source: { mode: source.mode, ownerUserId: source.ownerUserId, fallbackToApi: false },
+        };
+      }
+      return captured;
+    }
   }
   const captured: Record<string, FrozenTaskExecution> = {};
   for (const task of new Set(tasks)) captured[task] = await captureAiTaskExecution(workspaceId, task);
@@ -258,7 +278,17 @@ async function resolveCandidates(workspaceId: string, task: AiTaskName): Promise
   return { candidates, maxOutputTokens: candidates[0].outputTokens!,  temperature: route?.temperature ?? undefined, budget: route?.monthlyBudgetUsd ? Number(route.monthlyBudgetUsd) : null };
 }
 
-export interface AiRunResult<T> { data: T; executionId: string; provider: ProviderName; model: string }
+export interface AiRunResult<T> { data: T; executionId: string; provider: ProviderName; model: string;
+  /** Web research requests only: searches made and the sources the provider reported. */
+  web?: { searches: number; sources: Array<{ url: string; title?: string | null; text?: string | null }> } }
+
+/** Providers whose API adapters implement hosted web search. */
+export const WEB_SEARCH_PROVIDERS: ProviderName[] = ['ANTHROPIC', 'OPENAI'];
+/** Per-search fee added to token cost. Claude API: $10 per 1,000 searches. Override with WEB_SEARCH_COST_PER_SEARCH_USD. */
+export function webSearchFeeUsd(provider: string) {
+  const configured = Number(process.env.WEB_SEARCH_COST_PER_SEARCH_USD);
+  return { fee: Number.isFinite(configured) && configured >= 0 ? configured : 0.01, documented: provider === 'ANTHROPIC' && !process.env.WEB_SEARCH_COST_PER_SEARCH_USD };
+}
 
 /**
  * Run one AI task end-to-end: route → prompt → provider call → schema validation (one repair
@@ -291,6 +321,8 @@ type AiRunOptions = {
   attribution?: { campaignId?: string | null; leadId?: string | null; profileVersionId?: string | null };
   /** Refuse if the estimated call would exceed the campaign-lead or standalone research budget. */
   maxLeadCostUsd?: number | null;
+  /** Let the model research the open web before answering (hosted web search / subscription web tools). */
+  webResearch?: { maxSearches: number };
 };
 
 async function executeAi<T>(
@@ -301,7 +333,7 @@ async function executeAi<T>(
     ? frozenCampaign.aiConfigSnapshot as Record<string, unknown> : null;
   const rawFrozenTask = frozenSnapshot?.taskExecution && typeof frozenSnapshot.taskExecution === 'object' ? (frozenSnapshot.taskExecution as Record<string, unknown>)[task] : null;
   // Campaign approval freezes writing and evaluation. Evidence collection can recur while the campaign is active.
-  const isProspectResearch = task === 'FACT_EXTRACTION' && opts.entity?.type === 'research_report';
+  const isProspectResearch = (task === 'FACT_EXTRACTION' || task === 'WEB_RESEARCH') && opts.entity?.type === 'research_report';
   if (!isProspectResearch && frozenCampaign && ['APPROVED', 'RUNNING', 'PAUSED'].includes(frozenCampaign.status) && !rawFrozenTask) throw new AppError('CAMPAIGN_INVALID', `Approved campaign has no frozen ${task} execution configuration; reapprove it before generation`, 409, { reasonCode: 'FROZEN_TASK_CONFIG_MISSING', task });
   const importTask = task === 'KNOWLEDGE_IMPORT_EXTRACTION';
   const capturedRoute = importTask ? opts.importExtractionRoute : undefined;
@@ -318,16 +350,17 @@ async function executeAi<T>(
   // AI source (Settings → AI providers → "AI source", or the campaign's own choice): a personal subscription runs the
   // call instead of the API keys. No silent fallback to paid API calls unless an admin allowed it.
   const { resolveAiSource, AI_SOURCE_LABEL } = await import('./ai-source.js');
-  const source = frozenTask && !importTask ? { mode: 'api' as const, ownerUserId: null, fallbackToApi: false, from: 'campaign' as const } : await resolveAiSource(workspaceId, opts.attribution?.campaignId ?? null);
+  const source = frozenTask && !importTask
+    ? (frozenTask.source ? { ...frozenTask.source, from: 'campaign' as const } : { mode: 'api' as const, ownerUserId: null, fallbackToApi: false, from: 'campaign' as const })
+    : await resolveAiSource(workspaceId, opts.attribution?.campaignId ?? null);
   const frozenSource = importTask ? opts.importExtractionSource : undefined;
   if (frozenSource && (source.mode !== frozenSource.mode || source.ownerUserId !== frozenSource.ownerUserId || source.fallbackToApi !== frozenSource.fallbackToApi)) {
     throw new AppError('PROVIDER_NOT_CONFIGURED', 'The workspace AI source changed during extraction. Start a new import to use it.', 409);
   }
-  if (opts.autonomous && source.mode !== 'api') {
-    throw new AppError('PROVIDER_NOT_CONFIGURED', 'Autonomous preparation requires a workspace API provider for usage accounting and retry recovery.', 409);
-  }
+  // Autonomous preparation may run on a personal subscription: no API cost is recorded, and a usage limit
+  // surfaces as AI_SUBSCRIPTION_UNAVAILABLE (kind USAGE_LIMIT) so preparation waits and retries instead of failing.
   if (source.mode !== 'api') {
-    try { return await runAiOnSubscription<T>(workspaceId, task, vars, opts, source); }
+    try { return await runAiOnSubscription<T>(workspaceId, task, vars, { ...opts, ...(frozenTask && !importTask ? { frozenPrompt: frozenTask } : {}) }, source); }
     catch (e) {
       if (!source.fallbackToApi) throw e instanceof AppError ? e : new AppError('AI_SUBSCRIPTION_UNAVAILABLE', `${AI_SOURCE_LABEL[source.mode]}: ${(e as Error).message}`, 503);
       logger.warn({ task, err: importTask ? undefined : (e as Error).message }, 'AI subscription failed; falling back to API keys as allowed in AI settings');
@@ -363,7 +396,7 @@ async function executeAi<T>(
     userPrompt = `${userPrompt.slice(0, limits.maxInputTokens * 4)}\n[input truncated to the ${limits.maxInputTokens}-token limit for ${task}]`;
   }
   const att = { campaignId: opts.attribution?.campaignId ?? null, leadId: opts.attribution?.leadId ?? null, profileVersionId: opts.attribution?.profileVersionId ?? null };
-  if (opts.autonomous && opts.entity && task !== 'FACT_EXTRACTION') {
+  if (opts.autonomous && opts.entity && task !== 'FACT_EXTRACTION' && !opts.webResearch) {
     const fingerprint = createHash('sha256').update(JSON.stringify([task, jsonSchema, prompt.id, prompt.systemPrompt, userPrompt, candidates, temperature, att])).digest('hex');
     const entity = { ...opts.entity, id: `${opts.entity.id}:${fingerprint}` };
     opts = { ...opts, entity };
@@ -380,9 +413,10 @@ async function executeAi<T>(
     const primary = candidates[0];
     if (primary) {
       const estimate = computeCost(await priceFor(primary.provider, primary.model), {
-        inputTokens: Math.ceil((prompt.systemPrompt.length + userPrompt.length) / 4) + 600,
+        inputTokens: Math.ceil((prompt.systemPrompt.length + userPrompt.length) / 4) + 600 + webInputAllowance(opts),
         outputTokens: primary.outputTokens ?? configuredOutputTokens, cachedTokens: 0,
       });
+      estimate.cost += webFeeAllowance(opts, primary.provider);
       if (!estimate.priced || (budget !== null && await monthSpend(workspaceId, task) + Number(estimate.cost) > budget) ||
         (wsBudget !== null && await monthSpend(workspaceId) + Number(estimate.cost) > wsBudget)) {
         throw new AppError('AI_BUDGET_EXCEEDED', 'The autonomous stage cannot reserve its estimated cost within the AI budget.', 402);
@@ -391,10 +425,10 @@ async function executeAi<T>(
   }
   if (opts.maxLeadCostUsd != null && att.leadId) {
     const spent = att.campaignId ? await leadSpend(workspaceId, att.campaignId, att.leadId) : Number((await db().aiExecution.aggregate({
-      where: { workspaceId, leadId: att.leadId, campaignId: null, task: { in: ['FACT_EXTRACTION', 'LEAD_QUALIFICATION'] } },
+      where: { workspaceId, leadId: att.leadId, campaignId: null, task: { in: ['FACT_EXTRACTION', 'WEB_RESEARCH', 'LEAD_QUALIFICATION'] } },
       _sum: { costUsd: true },
     }))._sum.costUsd ?? 0);
-    const estimates = await Promise.all(candidates.map(async candidate => computeCost(await priceFor(candidate.provider, candidate.model), { inputTokens: Math.ceil((prompt.systemPrompt.length + userPrompt.length) / 4) + 600, outputTokens: candidate.outputTokens ?? configuredOutputTokens, cachedTokens: 0 })));
+    const estimates = await Promise.all(candidates.map(async candidate => { const e = computeCost(await priceFor(candidate.provider, candidate.model), { inputTokens: Math.ceil((prompt.systemPrompt.length + userPrompt.length) / 4) + 600 + webInputAllowance(opts), outputTokens: candidate.outputTokens ?? configuredOutputTokens, cachedTokens: 0 }); return { ...e, cost: e.cost + webFeeAllowance(opts, candidate.provider) }; }));
     if (opts.autonomous && !estimates[0]?.priced) {
       throw new AppError('AI_BUDGET_EXCEEDED', 'Configure a model price before running autonomous preparation with a lead budget.', 402);
     }
@@ -409,6 +443,7 @@ async function executeAi<T>(
   const failures: Array<{ provider: string; model: string; fallback: boolean; error: string }> = [];
 
   for (const cand of candidates) {
+    if (opts.webResearch && !WEB_SEARCH_PROVIDERS.includes(cand.provider)) { lastError = `${cand.provider} does not support web research; use Claude or OpenAI`; continue; }
     if (cand.fallback && opts.autonomous) continue;
     if (cand.fallback && fallbackConsent(ws?.settings, task) !== fallbackKey(cand.provider, cand.model)) continue;
     const prov = await db().aiProvider.findUnique({ where: { workspaceId_provider: { workspaceId, provider: cand.provider } } });
@@ -420,9 +455,12 @@ async function executeAi<T>(
     for (let attempt = 1; attempt <= (opts.autonomous ? 1 : 2); attempt++) {
       try {
         const frozenBaseUrl = frozenTask?.candidates.find((c) => c.provider === cand.provider && c.model === cand.model)?.baseUrl;
-        const res = await adapter.generateStructured(apiKey, { model: cand.model, system: prompt.systemPrompt, user, jsonSchema, schemaName: task.toLowerCase(), maxOutputTokens: cand.outputTokens ?? resolveOutputLimit(task, cand.provider, cand.model, 'custom', configuredOutputTokens).tokens, temperature: temperature ?? undefined }, { baseUrl: frozenTask ? frozenBaseUrl ?? undefined : prov.baseUrl });
+        const res = await adapter.generateStructured(apiKey, { model: cand.model, system: prompt.systemPrompt, user, jsonSchema, schemaName: task.toLowerCase(), ...(opts.webResearch ? { webSearch: opts.webResearch } : {}), maxOutputTokens: cand.outputTokens ?? resolveOutputLimit(task, cand.provider, cand.model, 'custom', configuredOutputTokens).tokens, temperature: temperature ?? undefined }, { baseUrl: frozenTask ? frozenBaseUrl ?? undefined : prov.baseUrl });
         const price = await priceFor(cand.provider, cand.model);
-        const { cost, priced } = computeCost(price, res.usage);
+        const tokenCost = computeCost(price, res.usage);
+        const searchFee = webSearchFeeUsd(cand.provider);
+        const cost = tokenCost.cost + (res.web?.searches ?? 0) * searchFee.fee;
+        const priced = tokenCost.priced && (!res.web?.searches || searchFee.documented);
         const parsed = schema.safeParse(res.data);
         const exec = await db().aiExecution.create({
           data: {
@@ -451,7 +489,7 @@ async function executeAi<T>(
           const output = useLegacy && task === 'FACT_CHECK'
             ? { sentences: legacyFactCheck.parse(parsed.data).sentences.map(({ claimId, ...sentence }) => ({ ...sentence, claimIds: claimId ? [claimId] : [] })) }
             : parsed.data;
-          return { data: output as T, executionId: exec.id, provider: cand.provider, model: cand.model };
+          return { data: output as T, executionId: exec.id, provider: cand.provider, model: cand.model, ...(res.web ? { web: res.web } : {}) };
         }
         lastError = `schema invalid: ${exec.errorMessage}`;
         failures.push({ provider: cand.provider, model: cand.model, fallback: cand.fallback, error: lastError });
@@ -483,7 +521,7 @@ async function executeAi<T>(
           meter({ workspaceId, metric: 'ai_cost_micro_usd', quantity: Math.round(Number(cost?.cost ?? 0) * 1_000_000), key: `ai-cost:${execution.id}` });
         }
         logger.warn({ task, provider: cand.provider, model: cand.model, maxOutputTokens: cand.outputTokens ?? configuredOutputTokens, err: importTask ? undefined : lastError }, 'AI call failed');
-        if (failure.code === 'AI_OUTPUT_LIMIT' && ['FACT_EXTRACTION', 'LEAD_QUALIFICATION'].includes(task)) {
+        if (failure.code === 'AI_OUTPUT_LIMIT' && ['FACT_EXTRACTION', 'WEB_RESEARCH', 'LEAD_QUALIFICATION'].includes(task)) {
           throw new AppError(failure.code, failure.message, failure.status, { attempts: failures });
         }
         if (e instanceof ProviderError && !e.retryable && e.status && e.status < 500 && e.status !== 429) break; // bad key/model → try fallback
@@ -499,12 +537,15 @@ async function executeAi<T>(
 /** runAi() on a personal subscription: same prompt, schema validation (one repair attempt) and execution log; no API cost. */
 async function runAiOnSubscription<T>(
   workspaceId: string, task: AiTaskName, vars: Record<string, string>,
-  opts: { entity?: { type: string; id: string }; importExtractionPrompt?: ImportExtractionPromptSnapshot; attribution?: { campaignId?: string | null; leadId?: string | null; profileVersionId?: string | null } },
+  opts: { entity?: { type: string; id: string }; importExtractionPrompt?: ImportExtractionPromptSnapshot; attribution?: { campaignId?: string | null; leadId?: string | null; profileVersionId?: string | null }; webResearch?: { maxSearches: number };
+    frozenPrompt?: Pick<FrozenTaskExecution, 'promptTemplateId' | 'promptVersion' | 'systemPrompt' | 'userPromptTemplate'> },
   source: import('./ai-source.js').ResolvedSource,
 ): Promise<AiRunResult<T>> {
   const { runOnSubscription, AI_SOURCE_LABEL } = await import('./ai-source.js');
   const importTask = task === 'KNOWLEDGE_IMPORT_EXTRACTION';
-  const prompt = importTask ? await importExtractionPrompt(workspaceId, opts.importExtractionPrompt) : await ensurePrompt(workspaceId, task);
+  const prompt = importTask ? await importExtractionPrompt(workspaceId, opts.importExtractionPrompt)
+    : opts.frozenPrompt ? { id: opts.frozenPrompt.promptTemplateId, version: opts.frozenPrompt.promptVersion, systemPrompt: opts.frozenPrompt.systemPrompt, userPromptTemplate: opts.frozenPrompt.userPromptTemplate }
+    : await ensurePrompt(workspaceId, task);
   if (!prompt) throw new AppError('PROVIDER_NOT_CONFIGURED', `No active prompt for ${task}`, 400);
   const schema = AI_OUTPUT_SCHEMAS[task];
   const userPrompt = renderPrompt(prompt.userPromptTemplate, vars);
@@ -515,7 +556,7 @@ async function runAiOnSubscription<T>(
   for (let attempt = 1; attempt <= 2; attempt++) {
     const started = Date.now();
     try {
-      const r = await runOnSubscription(source, { system: prompt.systemPrompt, user, jsonSchema: jsonSchemaFor(task) });
+      const r = await runOnSubscription(source, { system: prompt.systemPrompt, user, jsonSchema: jsonSchemaFor(task), allowWeb: !!opts.webResearch, ...(opts.webResearch ? { timeoutMs: 600_000 } : {}) });
       const parsed = schema.safeParse(r.data);
       const exec = await db().aiExecution.create({
         data: {
@@ -528,13 +569,15 @@ async function runAiOnSubscription<T>(
         },
       });
       (await import('./usage.js')).meter({ workspaceId, metric: 'ai_requests', quantity: 1, key: `ai:${exec.id}` });
-      if (parsed.success) return { data: parsed.data as T, executionId: exec.id, provider: r.provider, model: exec.model };
+      if (parsed.success) return { data: parsed.data as T, executionId: exec.id, provider: r.provider, model: exec.model, ...(r.web ? { web: r.web } : {}) };
       lastError = `schema invalid: ${exec.errorMessage}`;
       user = `${userPrompt}\n\nYour previous answer failed validation (${exec.errorMessage}). Return output that matches the schema exactly.`;
     } catch (e) {
       lastError = (e as Error).message;
       await db().aiExecution.create({ data: { workspaceId, task, provider: source.mode === 'claude_subscription' ? 'ANTHROPIC' : 'OPENAI', model: label, promptTemplateId: prompt.id, status: 'FAILED', usedFallback: false, errorMessage: importTask ? 'Import extraction subscription request failed' : redactForLog(lastError).slice(0, 1000), entityType: opts.entity?.type, entityId: opts.entity?.id, ...att, inputPreview: importTask ? null : redactForLog(userPrompt).slice(0, 1500) } });
-      throw new AppError('AI_SUBSCRIPTION_UNAVAILABLE', importTask ? 'Import extraction subscription request failed' : `${label}: ${lastError}`, 503);
+      const kind = (e as { kind?: string }).kind ?? 'FAILED';
+      throw new AppError('AI_SUBSCRIPTION_UNAVAILABLE', importTask ? 'Import extraction subscription request failed' : `${label}: ${lastError}`, 503,
+        { kind, resetsAt: (e as { resetsAt?: Date | null }).resetsAt?.toISOString() ?? null });
     }
   }
   throw new AppError('AI_OUTPUT_INVALID', `AI task ${task} failed on ${label}: ${lastError}`, 502);

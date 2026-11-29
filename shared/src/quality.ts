@@ -28,7 +28,7 @@ export interface QualityInput {
   stepOrder: number;
   newThread: boolean;
   writing: Writing;
-  usedClaims: Array<{ id: string; text: string }>;
+  usedClaims: Array<{ id: string; text: string; quote?: string }>;
   invalidClaimIds: string[];
   availableClaimCount: number;
   previousEmails: Array<{ stepOrder: number; subject: string | null; openingLine: string | null; body: string }>;
@@ -107,7 +107,8 @@ export function runQualityChecks(q: QualityInput): QualityReport {
 
   // 5. Generic opening
   const generic = GENERIC_OPENERS.find((r) => r.test(opening));
-  const openingOverlap = q.usedClaims.some((c) => { const cw = new Set(contentWords(c.text)); return contentWords(opening).filter((w) => cw.has(w)).length >= 2; });
+  // The opening may use the claim's paraphrase or its verbatim source excerpt.
+  const openingOverlap = q.usedClaims.some((c) => { const cw = new Set(contentWords(`${c.text} ${c.quote ?? ''}`)); return contentWords(opening).filter((w) => cw.has(w)).length >= 2; });
   if (generic) add('generic_opening', 'Generic-opening detection', 'fail', `Opening "${opening.slice(0, 80)}" is a generic opener`);
   else if (!openingOverlap && q.stepOrder === 1) add('generic_opening', 'Generic-opening detection', 'fail', 'The opening line does not reference the evidence-backed observation');
   else add('generic_opening', 'Generic-opening detection', 'pass', 'Opening is specific');

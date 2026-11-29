@@ -151,6 +151,12 @@ export const CampaignAiOverridesSchema = z.object({
   customInstructions: str(20000).default(''),
   /** Where this campaign's AI runs: the workspace AI source, API keys, or a personal Claude / Codex subscription. */
   aiSource: z.enum(['workspace', 'api', 'claude_subscription', 'codex_subscription']).default('workspace'),
+  /**
+   * Automatic sending: each prospect is researched on the open web, written and checked when its email is due;
+   * a draft that passes every evidence, opportunity, fact-check and sender check is approved by the system and
+   * sent. A draft that fails is held and never sent. Optional (absent = off) so existing snapshots keep their hash.
+   */
+  autoSend: z.boolean().optional(),
 });
 export type CampaignAiOverrides = z.infer<typeof CampaignAiOverridesSchema>;
 

@@ -23,6 +23,7 @@ export function modelOutputMaximum(provider: string, model: string): number | nu
 export function recommendedOutputTokens(task: string) {
   if (task === 'KNOWLEDGE_IMPORT_EXTRACTION') return 4000;
   if (task === 'FACT_EXTRACTION') return 3200;
+  if (task === 'WEB_RESEARCH') return 4000;
   if (task === 'PERSONALIZATION' || task === 'COPILOT' || task === 'LEAD_QUALIFICATION') return 2400;
   return 1500;
 }

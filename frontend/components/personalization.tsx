@@ -89,7 +89,7 @@ function CampaignAiSettings({ campaign }: { campaign: any }) {
       avoid: (o.writing?.avoidPhrases ?? []).join('\n'), forbidden: (o.writing?.forbiddenClaims ?? []).join('\n'),
       audienceContext: o.audienceContext ?? '', offerContext: o.offerContext ?? '', customInstructions: o.customInstructions ?? '',
       objective: o.objective ?? '', targetGeography: (o.targetGeography ?? []).join('\n'), targetIndustries: (o.targetIndustries ?? []).join('\n'), targetDecisionMaker: o.targetDecisionMaker ?? '', desiredProspectOutcome: o.desiredProspectOutcome ?? '', outreachAngle: o.outreachAngle ?? '', buyingSignals: (o.buyingSignals ?? []).join('\n'), exclusions: (o.exclusions ?? []).join('\n'), maxEvidenceAgeDays: o.research?.maxEvidenceAgeDays ?? '',
-      aiSource: o.aiSource ?? 'workspace',
+      aiSource: o.aiSource ?? 'workspace', autoSend: o.autoSend === true,
       serviceSelections: campaign.serviceSelections ?? [],
       personTopics: (o.research?.personTopics ?? []).join('\n'), companyTopics: (o.research?.companyTopics ?? []).join('\n'), onMissing: o.research?.onMissing ?? '', researchNotes: o.research?.customInstructions ?? '',
     });
@@ -107,7 +107,7 @@ function CampaignAiSettings({ campaign }: { campaign: any }) {
     if (f.onMissing) r.onMissing = f.onMissing;
     if (f.maxEvidenceAgeDays !== '' && f.maxEvidenceAgeDays !== undefined) r.maxEvidenceAgeDays = Number(f.maxEvidenceAgeDays);
     if (f.researchNotes.trim()) r.customInstructions = f.researchNotes;
-    return { path: `/campaigns/${campaign.id}/ai`, method: 'PUT', body: { aiProfileId: f.aiProfileId || null, icpId: f.icpId || null, maxAiCostPerLeadUsd: f.maxAiCostPerLeadUsd === '' ? null : Number(f.maxAiCostPerLeadUsd), aiOverrides: { writing: w, research: r, audienceContext: f.audienceContext, offerContext: f.offerContext, objective: f.objective, targetGeography: lines(f.targetGeography), targetIndustries: lines(f.targetIndustries), targetDecisionMaker: f.targetDecisionMaker, desiredProspectOutcome: f.desiredProspectOutcome, outreachAngle: f.outreachAngle, buyingSignals: lines(f.buyingSignals), exclusions: lines(f.exclusions), customInstructions: f.customInstructions, aiSource: f.aiSource } } };
+    return { path: `/campaigns/${campaign.id}/ai`, method: 'PUT', body: { aiProfileId: f.aiProfileId || null, icpId: f.icpId || null, maxAiCostPerLeadUsd: f.maxAiCostPerLeadUsd === '' ? null : Number(f.maxAiCostPerLeadUsd), aiOverrides: { writing: w, research: r, audienceContext: f.audienceContext, offerContext: f.offerContext, objective: f.objective, targetGeography: lines(f.targetGeography), targetIndustries: lines(f.targetIndustries), targetDecisionMaker: f.targetDecisionMaker, desiredProspectOutcome: f.desiredProspectOutcome, outreachAngle: f.outreachAngle, buyingSignals: lines(f.buyingSignals), exclusions: lines(f.exclusions), customInstructions: f.customInstructions, aiSource: f.aiSource, ...(f.autoSend ? { autoSend: true } : {}) } } };
   }, { success: 'AI settings saved (campaign needs re-approval)' });
   const saveServices = useWsMutation(() => ({ path: `/campaigns/${campaign.id}/services`, method: 'PUT', body: { selections: services } }), { success: 'Approved service selection saved (campaign needs re-approval)' });
   if (!f) return null;
@@ -124,6 +124,10 @@ function CampaignAiSettings({ campaign }: { campaign: any }) {
     </Card>
     <Card title="Campaign AI profile & overrides" actions={<Button loading={save.isPending} onClick={() => save.mutate()}>Save AI settings</Button>}>
       <Notice>Order of precedence: <b>platform safety rules</b> (cannot be overridden) → AI Studio workspace defaults → prompt profile → <b>these campaign settings</b> → ICP instructions → step instructions → variant angle → per-prospect instructions. Blank fields inherit. Words to avoid and forbidden claims add to the workspace lists; they never remove from them.</Notice>
+      <div className="mt-3 rounded border border-slate-200 p-3">
+        <Checkbox label="Send automatically" checked={!!f.autoSend} onChange={(checked) => set('autoSend', checked)} />
+        <p className="mt-1 text-xs text-slate-600">When the campaign runs, each prospect is researched on the web, written and checked when its email is due. Emails that pass every check are sent without review. Prospects the checks hold are skipped, never sent, and the reason is shown in the AI personalization tab. Changing this needs campaign re-approval.</p>
+      </div>
       <div className="mt-3 grid gap-3 md:grid-cols-3">
         <Field label="AI source for this campaign" hint={SOURCE_HINT[f.aiSource as keyof typeof SOURCE_HINT]}><Select aria-label="AI source for this campaign" value={f.aiSource} onChange={(e) => set('aiSource', e.target.value)} options={[{ value: 'workspace', label: `Workspace setting${ws.data ? ` (${ws.data.options.find((x) => x.mode === ws.data!.mode)?.label ?? ''})` : ''}` }, ...(ws.data?.options ?? []).map((x) => ({ value: x.mode, label: x.available || x.mode === 'api' ? x.label : `${x.label} (not connected)` }))]} /></Field>
         <Field label="Prompt profile"><Select value={f.aiProfileId} onChange={(e) => set('aiProfileId', e.target.value)} options={[{ value: '', label: '— none —' }, ...(profiles.data ?? []).map((p: any) => ({ value: p.id, label: `${p.name}${p.activeVersion ? ` (v${p.activeVersion})` : ''}${p.isApproved ? ' ✓' : ''}` }))]} /></Field>
