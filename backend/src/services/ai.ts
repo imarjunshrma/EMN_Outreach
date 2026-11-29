@@ -8,8 +8,8 @@ import { AppError, NotFound } from '../core/errors.js';
 import { audit, type Actor } from '../core/audit.js';
 import { acquireLock } from '../core/redis.js';
 import { logger } from '../core/logger.js';
-import { AI_OUTPUT_SCHEMAS, AI_TASKS, FactCheckOutput, PersonalizationOutput, type AiTaskName } from '../../../shared/src/ai-schemas.js';
-import { correctCopilotPrompt, DEFAULT_PROMPTS } from '../../../shared/src/prompts.js';
+import { AI_OUTPUT_SCHEMAS, AI_TASKS, DraftFactCheckOutput, FactCheckOutput, PersonalizationOutput, type AiTaskName } from '../../../shared/src/ai-schemas.js';
+import { correctCopilotPrompt, DEFAULT_PROMPTS, DRAFT_FACT_CHECK_SYSTEM, DRAFT_PERSONALIZATION_SYSTEM, DRAFT_PERSONALIZATION_USER } from '../../../shared/src/prompts.js';
 import { redactForLog } from '../../../integrations/src/ai/guard.js';
 import { AI_PROVIDER_NAMES, type AiProviderName } from '../../../integrations/src/ai/types.js';
 import { ProviderError } from '../../../integrations/src/http.js';
@@ -310,7 +310,16 @@ export async function runAi<T = unknown>(
   finally { await release(); }
 }
 
+function draftPrompt<T extends { systemPrompt: string; userPromptTemplate: string }>(prompt: T, task: AiTaskName, drafting?: boolean): T {
+  if (drafting && (task === 'PERSONALIZATION' || task === 'FACT_CHECK')) {
+    return { ...prompt, systemPrompt: task === 'PERSONALIZATION' ? DRAFT_PERSONALIZATION_SYSTEM : DRAFT_FACT_CHECK_SYSTEM,
+      userPromptTemplate: task === 'PERSONALIZATION' ? DRAFT_PERSONALIZATION_USER : DEFAULT_PROMPTS[task].user };
+  }
+  return prompt;
+}
+
 type AiRunOptions = {
+  drafting?: boolean;
   autonomous?: boolean;
   entity?: { type: string; id: string };
   critical?: boolean;
@@ -342,8 +351,8 @@ async function executeAi<T>(
   const legacySchema = task === 'FACT_CHECK' ? legacyFactCheck : task === 'PERSONALIZATION' ? legacyPersonalization : null;
   const schemaHash = (candidate: z.ZodType) => createHash('sha256').update(JSON.stringify(jsonSchemaFor(task, candidate))).digest('hex');
   const useLegacy = !!(frozenTask && legacySchema && frozenTask.schemaHash === schemaHash(legacySchema));
-  const schema = useLegacy ? legacySchema! : AI_OUTPUT_SCHEMAS[task];
-  if (frozenTask && (frozenTask.task !== task || frozenTask.schemaHash !== schemaHash(schema))) {
+  const configuredSchema = useLegacy ? legacySchema! : AI_OUTPUT_SCHEMAS[task];
+  if (frozenTask && (frozenTask.task !== task || frozenTask.schemaHash !== schemaHash(configuredSchema))) {
     if (capturedRoute) throw new AppError('AI_OUTPUT_INVALID', 'The importer extraction schema changed. Start a new import to use the current schema.', 409);
     throw new AppError('CAMPAIGN_INVALID', `Frozen ${task} prompt configuration or output schema is invalid; reapprove the campaign`, 409, { reasonCode: 'FROZEN_TASK_CONFIG_INVALID', task });
   }
@@ -387,8 +396,10 @@ async function executeAi<T>(
     }
   }
   const activePrompt = importTask ? await importExtractionPrompt(workspaceId, opts.importExtractionPrompt) : frozenTask ? null : await ensurePrompt(workspaceId, task);
-  const prompt = frozenTask && !importTask ? { id: frozenTask.promptTemplateId, version: frozenTask.promptVersion, systemPrompt: frozenTask.systemPrompt, userPromptTemplate: frozenTask.userPromptTemplate } : activePrompt;
-  if (!prompt) throw new AppError('PROVIDER_NOT_CONFIGURED', `No active prompt for ${task}`, 400);
+  const configuredPrompt = frozenTask && !importTask ? { id: frozenTask.promptTemplateId, version: frozenTask.promptVersion, systemPrompt: frozenTask.systemPrompt, userPromptTemplate: frozenTask.userPromptTemplate } : activePrompt;
+  if (!configuredPrompt) throw new AppError('PROVIDER_NOT_CONFIGURED', `No active prompt for ${task}`, 400);
+  const prompt = draftPrompt(configuredPrompt, task, opts.drafting);
+  const schema = opts.drafting && task === 'FACT_CHECK' ? DraftFactCheckOutput : configuredSchema;
   const jsonSchema = jsonSchemaFor(task, schema);
   let userPrompt = renderPrompt(prompt.userPromptTemplate, vars);
   const limits = { maxInputTokens: frozenTask ? frozenTask.maxInputTokens : (await routeLimits(workspaceId, task)).maxInputTokens };
@@ -537,17 +548,18 @@ async function executeAi<T>(
 /** runAi() on a personal subscription: same prompt, schema validation (one repair attempt) and execution log; no API cost. */
 async function runAiOnSubscription<T>(
   workspaceId: string, task: AiTaskName, vars: Record<string, string>,
-  opts: { entity?: { type: string; id: string }; importExtractionPrompt?: ImportExtractionPromptSnapshot; attribution?: { campaignId?: string | null; leadId?: string | null; profileVersionId?: string | null }; webResearch?: { maxSearches: number };
+  opts: { drafting?: boolean; entity?: { type: string; id: string }; importExtractionPrompt?: ImportExtractionPromptSnapshot; attribution?: { campaignId?: string | null; leadId?: string | null; profileVersionId?: string | null }; webResearch?: { maxSearches: number };
     frozenPrompt?: Pick<FrozenTaskExecution, 'promptTemplateId' | 'promptVersion' | 'systemPrompt' | 'userPromptTemplate'> },
   source: import('./ai-source.js').ResolvedSource,
 ): Promise<AiRunResult<T>> {
   const { runOnSubscription, AI_SOURCE_LABEL } = await import('./ai-source.js');
   const importTask = task === 'KNOWLEDGE_IMPORT_EXTRACTION';
-  const prompt = importTask ? await importExtractionPrompt(workspaceId, opts.importExtractionPrompt)
+  const configuredPrompt = importTask ? await importExtractionPrompt(workspaceId, opts.importExtractionPrompt)
     : opts.frozenPrompt ? { id: opts.frozenPrompt.promptTemplateId, version: opts.frozenPrompt.promptVersion, systemPrompt: opts.frozenPrompt.systemPrompt, userPromptTemplate: opts.frozenPrompt.userPromptTemplate }
     : await ensurePrompt(workspaceId, task);
-  if (!prompt) throw new AppError('PROVIDER_NOT_CONFIGURED', `No active prompt for ${task}`, 400);
-  const schema = AI_OUTPUT_SCHEMAS[task];
+  if (!configuredPrompt) throw new AppError('PROVIDER_NOT_CONFIGURED', `No active prompt for ${task}`, 400);
+  const prompt = draftPrompt(configuredPrompt, task, opts.drafting);
+  const schema = opts.drafting && task === 'FACT_CHECK' ? DraftFactCheckOutput : AI_OUTPUT_SCHEMAS[task];
   const userPrompt = renderPrompt(prompt.userPromptTemplate, vars);
   const att = { campaignId: opts.attribution?.campaignId ?? null, leadId: opts.attribution?.leadId ?? null, profileVersionId: opts.attribution?.profileVersionId ?? null };
   const label = AI_SOURCE_LABEL[source.mode];

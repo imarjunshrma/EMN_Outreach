@@ -44,16 +44,15 @@ export default function CampaignDetail() {
         <>
           <PageHeader title={c.name} subtitle={<>
             <Badge>{c.status}</Badge>
-            {c.status === 'PREPARING' && <span className="ml-2 text-xs">{latestPreparation?.options?.autonomous ? 'Autonomous AI preparation' : 'AI preparation'} {latestPreparation?.status === 'RUNNING' ? 'active' : latestPreparation?.status === 'COMPLETED' ? 'completed' : latestPreparation?.status === 'CANCELLED' ? 'stopped' : 'enabled'}</span>}
+            {c.status === 'PREPARING' && <span className="ml-2 text-xs">Draft preparation {latestPreparation?.status === 'RUNNING' ? 'active' : latestPreparation?.status === 'COMPLETED' ? 'completed' : latestPreparation?.status === 'CANCELLED' ? 'stopped' : 'enabled'}</span>}
             <span className="ml-2 text-xs">Campaign email sending {c.status === 'RUNNING' && c.workspaceDeliveryEnabled ? 'enabled' : 'off'}</span>
             {c.approvedAt && <span className="ml-2 text-xs">approved {fmtDate(c.approvedAt)}</span>}
             {c.pauseReason && <span className="ml-2 text-xs text-amber-700">{c.pauseReason}</span>}
           </>}
             actions={<>
-              <Button variant="secondary" loading={validate.isPending} onClick={() => validate.mutate()}>Validate</Button>
-              {['DRAFT', 'PREPARING'].includes(c.status) && <Button loading={action.isPending} onClick={() => { setTab('ai'); action.mutate({ a: 'prepare' }); }}>{c.status === 'PREPARING' ? 'Run preparation again' : c.pauseReason === 'AI preparation paused' ? 'Resume AI preparation' : 'Activate AI preparation'}</Button>}
-              {['DRAFT', 'PREPARING'].includes(c.status) && <Button variant="secondary" loading={action.isPending} onClick={() => { setTab('ai'); action.mutate({ a: 'prepare', body: { autonomous: true, afterLeadId: latestPreparation?.options?.nextLeadId ?? undefined } }); }}>{latestPreparation?.options?.nextLeadId ? 'Continue autonomous preparation' : 'Run autonomous preparation'}</Button>}
-              {c.status === 'PREPARING' && <Button variant="secondary" onClick={() => action.mutate({ a: 'pause' })}>Pause AI preparation</Button>}
+              <Button variant="secondary" loading={validate.isPending} onClick={() => { if (c.status === 'PREPARING') setTab('settings'); validate.mutate(); }}>Validate sending setup</Button>
+              {['DRAFT', 'PREPARING'].includes(c.status) && <Button variant="secondary" loading={action.isPending} onClick={() => { setTab('ai'); action.mutate({ a: 'prepare', body: { autonomous: true, afterLeadId: latestPreparation?.options?.nextLeadId ?? undefined } }); }}>{latestPreparation?.options?.nextLeadId ? 'Continue draft preparation' : c.status === 'PREPARING' ? 'Run draft preparation again' : 'Prepare drafts'}</Button>}
+              {c.status === 'PREPARING' && <Button variant="secondary" onClick={() => action.mutate({ a: 'pause' })}>{latestPreparation?.status === 'COMPLETED' && !latestPreparation?.options?.nextLeadId ? 'Return to campaign setup' : 'Pause draft preparation'}</Button>}
               {['DRAFT', 'PENDING_APPROVAL'].includes(c.status) && c.status === 'DRAFT' && <Button onClick={() => action.mutate({ a: 'submit' })} loading={action.isPending}>Submit for approval</Button>}
               {c.status === 'PENDING_APPROVAL' && <Button onClick={() => action.mutate({ a: 'approve' })} loading={action.isPending}>Approve</Button>}
               {['APPROVED', 'PAUSED'].includes(c.status) && <Button onClick={() => action.mutate({ a: 'start' })} loading={action.isPending}>{c.status === 'PAUSED' ? 'Resume' : 'Start sending'}</Button>}
@@ -62,8 +61,8 @@ export default function CampaignDetail() {
               <Button variant="ghost" loading={dup.isPending} onClick={() => dup.mutate()}>Duplicate</Button>
               {c.status === 'DRAFT' && <ConfirmButton variant="ghost" confirm="Delete this draft?" onConfirm={() => del.mutate()}>Delete</ConfirmButton>}
             </>} />
-          {c.status === 'PREPARING' && <div className="mb-4"><Notice>Review draft status and content in AI personalization. {latestPreparation?.options?.autonomous ? 'Autonomous preparation evaluates research sources and checks drafts automatically.' : 'For new research, mark supported claims, then run preparation again.'} Campaign sending requires separate approval and activation.</Notice></div>}
-          {validation && (
+          {c.status === 'PREPARING' && <div className="mb-4"><Notice>Drafts are saved automatically in AI personalization. Sending requires separate campaign approval and activation.</Notice></div>}
+          {validation && (c.status !== 'PREPARING' || tab !== 'ai') && (
             <div className="mb-4 space-y-2">
               {validation.blocking.length > 0 && <Notice kind="danger"><b>Must fix before approval:</b><ul className="list-disc pl-5">{validation.blocking.map((b) => <li key={b}>{b}</li>)}</ul></Notice>}
               {validation.warnings.length > 0 && <Notice kind="warning"><ul className="list-disc pl-5">{validation.warnings.map((b) => <li key={b}>{b}</li>)}</ul></Notice>}

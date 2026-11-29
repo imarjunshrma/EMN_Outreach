@@ -3,7 +3,7 @@ import { AnthropicAdapter, anthropicWebSources } from '../../integrations/src/ai
 import { OpenAiAdapter, openAiWebSources } from '../../integrations/src/ai/openai.js';
 import { collectToolTraffic } from '../../integrations/src/ai/subscription/claude-agent.js';
 import { assessPreparationEvidence } from '../../shared/src/autonomous-evidence.js';
-import { groundFinding, mentionsProspect, prospectIdentifiers, sameSource } from '../../backend/src/services/web-research.js';
+import { firstPartyContentTitle, groundFinding, mentionsProspect, prospectIdentifiers, sameSource } from '../../backend/src/services/web-research.js';
 
 const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
 const schema = { type: 'object', properties: { summary: { type: 'string' } }, required: ['summary'] };
@@ -96,6 +96,15 @@ describe('grounding web research findings', () => {
     expect(mentionsProspect(ids, 'https://instagram.com/basecamphq')).toBe(true);
     expect(mentionsProspect(ids, 'A different company launched something.')).toBe(false);
     expect(sameSource('https://www.basecamp.example/news/', 'https://basecamp.example/news?ref=x')).toBe(true);
+  });
+
+  it('uses only independently returned first-party titles when the page body cannot be checked', () => {
+    const content = { ...finding, category: 'content' as const, sourceTitle: 'Invented title from the model' };
+    const candidate = { url: finding.url, title: 'A conversation about running small teams' };
+    expect(firstPartyContentTitle(content, [], 'https://basecamp.example')).toBeNull();
+    expect(firstPartyContentTitle(content, [candidate], 'https://basecamp.example')).toEqual(candidate);
+    expect(firstPartyContentTitle(content, [candidate], 'https://other.example')).toBeNull();
+    expect(firstPartyContentTitle(finding, [candidate], 'https://basecamp.example')).toBeNull();
   });
 
   it('keeps a quote found on the page the platform fetched', async () => {

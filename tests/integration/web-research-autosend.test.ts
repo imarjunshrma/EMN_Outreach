@@ -155,7 +155,7 @@ describe('automatic sending', () => {
     const v = await engine.validateCampaign(s.workspaceId, campaignId);
     expect(v.warnings.join(' ')).toMatch(/Automatic sending is on/);
     const o = await startAndQueue(s, campaignId);
-    const result = await pz.generateForLead(s.workspaceId, campaignId, lead.id, stepId);
+    const result = await pz.generateForLead(s.workspaceId, campaignId, lead.id, stepId, { delivery: true });
     const row = await db().leadPersonalization.findUniqueOrThrow({ where: { id: result.id! } });
     const failed = ((row.quality as { checks?: Array<{ id: string; status: string; detail: string }> } | null)?.checks ?? []).filter(c => c.status === 'fail');
     expect(result, JSON.stringify({ error: row.error, failed })).toMatchObject({ status: 'APPROVED', autoApproved: true });
@@ -180,7 +180,7 @@ describe('automatic sending', () => {
       return out;
     }).on('FACT_CHECK', verbatimQa);
     const o = await startAndQueue(s, campaignId);
-    const result = await pz.generateForLead(s.workspaceId, campaignId, lead.id, stepId);
+    const result = await pz.generateForLead(s.workspaceId, campaignId, lead.id, stepId, { delivery: true });
     expect(result.status).toBe('BLOCKED');
     const outbound = await db().outboundEmail.findUniqueOrThrow({ where: { id: o.id }, include: { enrollment: true } });
     expect(outbound).toMatchObject({ status: 'CANCELLED', lastError: expect.stringMatching(/^Held by automatic checks, not sent: NO_RELEVANT_OPPORTUNITY/) });
@@ -195,7 +195,7 @@ describe('automatic sending', () => {
     preparePages();
     ai.on('WEB_RESEARCH', webResearcher()).on('PERSONALIZATION', writer(serviceVersionId)).on('FACT_CHECK', verbatimQa);
     const o = await startAndQueue(s, campaignId);
-    const result = await pz.generateForLead(s.workspaceId, campaignId, lead.id, stepId);
+    const result = await pz.generateForLead(s.workspaceId, campaignId, lead.id, stepId, { delivery: true });
     expect(result.status).not.toBe('APPROVED');
     expect(ai.calls.some(c => c.schemaName === 'web_research')).toBe(false);
     expect((await db().outboundEmail.findUniqueOrThrow({ where: { id: o.id } })).status).toBe('AWAITING_APPROVAL');

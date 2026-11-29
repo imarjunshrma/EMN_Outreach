@@ -7,18 +7,18 @@ import { audit, publish, notifyWorkspace, WORKER_ACTOR, type Actor } from '../co
 import { acquireLock } from '../core/redis.js';
 import { enqueue, QUEUES, queue } from '../core/queues.js';
 import { logger } from '../core/logger.js';
-import { wrapUntrusted, neutralizeTags } from '../../../integrations/src/ai/guard.js';
+import { wrapUntrusted, neutralizeTags, quoteIsSupported } from '../../../integrations/src/ai/guard.js';
 import { instructionText, KnowledgeSchema, type ResolvedConfig } from '../../../shared/src/ai-studio.js';
-import { runQualityChecks, similarity, type QualityReport, type FactCheckSentence } from '../../../shared/src/quality.js';
-import { assessOpportunity, assessPreparationEvidence, describeOpportunityGap, hasApprovedScope, isCompanySource, partitionCitationIds, queryableIds, researchContextOutcome, resolveDraftSender, uncoveredDraftText, unauthorizedSenderReferences, unsupportedNeedAssertions } from '../../../shared/src/autonomous-evidence.js';
-import type { Personalization } from '../../../shared/src/ai-schemas.js';
+import { applyDraftRelevance, runQualityChecks, similarity, type QualityReport, type FactCheckSentence } from '../../../shared/src/quality.js';
+import { assessOpportunity, assessPreparationEvidence, describeOpportunityGap, draftTargetScope, hasApprovedScope, isCompanySource, partitionCitationIds, queryableIds, researchContextOutcome, resolveDraftSender, uncoveredDraftText, unauthorizedSenderReferences, unsupportedNeedAssertions } from '../../../shared/src/autonomous-evidence.js';
+import type { DraftRelevance, Personalization } from '../../../shared/src/ai-schemas.js';
 import { checkRuleTriggerTerms, renderOutreachRules, renderRelevantExamples, retrieveRelevantExamples, type OutreachExampleLike } from '../../../shared/src/outreach-brain.js';
 import { filterEligibleServices } from '../../../shared/src/service-eligibility.js';
 import { identityFromScoreReason, verifyProspectIdentity } from '../../../shared/src/identity.js';
 import { assessWorkspaceExclusions, evaluatePersonalizationGates, isCurrentQualificationScore, qualificationReasons } from '../../../shared/src/personalization-gates.js';
 import { runAi, estimateCallCost, routeLimits } from './ai.js';
 import { effectiveSnapshot, resolveFromSnapshot, renderProfilePrompt, configHash, type AiSnapshot } from './ai-studio.js';
-import { currentProspectReportIds, factCheck, prospectReportScope, runResearch, scoreLead, supportedClaims } from './intelligence.js';
+import { currentProspectReportIds, factCheck, prospectReportScope, runResearch } from './intelligence.js';
 import { canContact, isSuppressed } from './compliance.js';
 import { readSettings } from './workspace.js';
 import { getImportExclusions, prospectExclusionSubject, prospectQualificationScore } from './knowledge-import-apply.js';
@@ -112,7 +112,7 @@ export function citationIntegrity(out: Pick<Personalization, 'usedClaimIds' | 'o
 
 // ------------------------------------------------------------------ evidence
 
-export async function evidenceForLead(workspaceId: string, lead: { id: string; companyId: string | null }, r: ResolvedConfig['research'], selectedReportIds?: string[], autonomous?: { companyWebsite?: string | null }) {
+export async function evidenceForLead(workspaceId: string, lead: { id: string; companyId: string | null }, r: ResolvedConfig['research'], selectedReportIds?: string[], autonomous?: { companyWebsite?: string | null; drafting?: boolean }) {
   const reportIds = selectedReportIds ?? await currentProspectReportIds(workspaceId, lead.id, lead.companyId);
   const claims = await db().researchClaim.findMany({
     where: { workspaceId, status: autonomous ? { in: ['SUPPORTED', 'NEEDS_REVIEW', 'REJECTED'] } : 'SUPPORTED', category: { not: 'opportunity' }, reportId: { in: reportIds }, evidence: { NOT: { url: { startsWith: 'search:' } } } },
@@ -142,8 +142,10 @@ export async function evidenceForLead(workspaceId: string, lead: { id: string; c
     const k = c.text.trim().toLowerCase();
     if (c.status === 'REJECTED' || rejectedText.has(normalizedEvidence(c.text)) || rejectedQuotes.has(normalizedEvidence(c.quote)) || seen.has(k)) return false;
     if (autonomous) {
-      const assessment = assessPreparationEvidence({
-        ...c, evidence: { ...c.evidence, content: contentById.get(c.evidence.id) ?? '' },
+      const content = contentById.get(c.evidence.id) ?? '';
+      const assessment = autonomous.drafting && c.status === 'NEEDS_REVIEW' && quoteIsSupported(c.quote, content)
+        ? 'STRONGLY_SUPPORTED_OBSERVATION' : assessPreparationEvidence({
+        ...c, evidence: { ...c.evidence, content },
       }, autonomous.companyWebsite, webVerified.has(c.evidence.id));
       assessments[c.id] = assessment;
       if (assessment === 'UNCERTAIN' || assessment === 'UNSUPPORTED') return false;
@@ -203,6 +205,8 @@ export interface BuiltContext {
   claims: Awaited<ReturnType<typeof evidenceForLead>>['claims'];
   writerClaimIds: Set<string>;
   draftScope?: 'READY_PERSON' | 'READY_COMPANY';
+  draftProfile?: string;
+  draftContext?: string;
   evidenceAssessments: Record<string, string>;
   excludedClaims: number;
   reportIds: string[];
@@ -263,28 +267,39 @@ async function assessProspectQualification(
   return { identity, qualification: { qualified: status === 'QUALIFIED', status, reason }, importedExclusions };
 }
 
-export async function buildContext(workspaceId: string, campaign: Awaited<ReturnType<typeof loadCampaign>>, lead: LeadWithCompany, stepId: string, autonomous = false): Promise<BuiltContext> {
+export async function buildContext(workspaceId: string, campaign: Awaited<ReturnType<typeof loadCampaign>>, lead: LeadWithCompany, stepId: string, autonomous = false, drafting = false): Promise<BuiltContext> {
   const steps = campaign.sequence?.steps ?? [];
   const step = steps.find((s) => s.id === stepId);
   if (!step) throw NotFound('Sequence step');
   const variant = pickVariant(step.variants, variantSeedFor(campaign.id, lead.id));
-  const { snapshot, frozen } = await effectiveSnapshot(workspaceId, campaign);
+  const { snapshot, frozen } = await effectiveSnapshot(workspaceId, campaign, drafting);
   const resolved = resolveFromSnapshot(snapshot, step, variant, lead);
-  const ev = await evidenceForLead(workspaceId, lead, resolved.research, undefined, autonomous ? { companyWebsite: lead.company?.website } : undefined);
-  const identityClaims = autonomous ? ev.claims.filter(claim => claim.evidence.sourceType === 'WEBSITE' &&
-    isCompanySource(claim.evidence.url, lead.company?.website) && ['professional_identity', 'professional_background'].includes(claim.category))
+  const ev = await evidenceForLead(workspaceId, lead, resolved.research, undefined, autonomous || drafting ? { companyWebsite: lead.company?.website ?? lead.website, drafting } : undefined);
+  const identityClaims = drafting || autonomous ? ev.claims.filter(claim =>
+    (drafting || (claim.evidence.sourceType === 'WEBSITE' && isCompanySource(claim.evidence.url, lead.company?.website))) &&
+    ['professional_identity', 'professional_background'].includes(claim.category))
     .map(claim => ({ id: claim.id, category: 'professional_identity', text: claim.quote, sourceType: claim.evidence.sourceType })) : [];
   const personVerified = identityClaims.length > 0 && verifyProspectIdentity({
     firstName: lead.firstName, lastName: lead.lastName, companyName: lead.company?.name,
   }, 'VERIFIED', identityClaims.map(claim => claim.id), identityClaims).verified;
-  const draftScope = !autonomous ? undefined : personVerified ? 'READY_PERSON'
+  const draftScope = drafting ? draftTargetScope({
+    firstName: lead.firstName, lastName: lead.lastName, title: lead.title, companyName: lead.company?.name,
+  }, ev.claims.some(claim => !['professional_identity', 'professional_background'].includes(claim.category)), personVerified)
+    : !autonomous ? undefined : personVerified ? 'READY_PERSON'
     : lead.company?.name && lead.company.website ? 'READY_COMPANY' : undefined;
-  if (draftScope === 'READY_COMPANY') {
+  if (drafting && draftScope === 'READY_COMPANY') {
+    ev.claims = ev.claims.filter(claim => !['professional_identity', 'professional_background'].includes(claim.category));
+  }
+  if (!drafting && draftScope === 'READY_COMPANY') {
     // Company-level drafts use the company's own site, plus open-web findings verified to be about this company.
     ev.claims = ev.claims.filter(claim => ((claim.evidence.sourceType === 'WEBSITE' && isCompanySource(claim.evidence.url, lead.company?.website)) || claim.webVerified) &&
       !['professional_identity', 'professional_background'].includes(claim.category));
   }
-  const { identity, qualification, importedExclusions } = await assessProspectQualification(workspaceId, lead, snapshot.icp?.id, ev.claims);
+  const { identity, qualification, importedExclusions } = drafting
+    ? { identity: { verified: false, reason: 'Identity review is optional for drafts.', claimIds: [] },
+        qualification: { qualified: false, status: 'REVIEW_REQUIRED' as const, reason: 'ICP review is optional for drafts.' },
+        importedExclusions: [] }
+    : await assessProspectQualification(workspaceId, lead, snapshot.icp?.id, ev.claims);
   const report = ev.reportIds.length ? await db().researchReport.findFirst({ where: { id: { in: ev.reportIds } }, orderBy: { completedAt: 'desc' } }) : null;
   // Only approved, active, campaign-selected service scope reaches the writer. Scope still marked as a
   // draft or pending confirmation inside an approved version is held out and recorded.
@@ -400,18 +415,58 @@ export async function buildContext(workspaceId: string, campaign: Awaited<Return
   ].filter(Boolean).join('\n');
 
   const leadJson = JSON.stringify({ firstName: lead.firstName, lastName: lead.lastName, title: lead.title, city: lead.city, country: lead.country, company: lead.company?.name, website: lead.company?.website ?? lead.website, industry: lead.company?.industry, employees: lead.company?.employeeCount });
+  const draftProfile = drafting ? wrapUntrusted('lead-data', JSON.stringify({
+    company: lead.company?.name, website: lead.company?.website ?? lead.website, industry: lead.company?.industry,
+    companyDescription: lead.company?.description?.slice(0, 400),
+    importedKeywords: asFact(leadCustom.Keywords)?.slice(0, 400),
+    ...(draftScope === 'READY_PERSON' ? { firstName: lead.firstName, lastName: lead.lastName, title: lead.title, linkedinUrl: lead.linkedinUrl } : {}),
+  }), 3000) : undefined;
   const limits = await routeLimits(workspaceId, 'PERSONALIZATION');
   const maxChars = (limits.maxInputTokens ?? 30_000) * 4;
-  const claimsText = claimsBlock(promptClaims).slice(0, Math.floor(maxChars * 0.35));
-  const writerClaimIds = new Set(promptClaims.filter((claim) => claimsText.includes(`[${claim.id}]`)).map((claim) => claim.id));
+  let remaining = Math.floor(maxChars * 0.35);
+  const completeClaims = promptClaims.filter(claim => {
+    const size = claimsBlock([claim]).length + 1;
+    if (size > remaining) return false;
+    remaining -= size;
+    return true;
+  });
+  const claimsText = claimsBlock(completeClaims);
+  // Add surrounding source text for interpretation only. Factual citations still use the quote-bearing claims.
+  const rejectedSourceIds = drafting && completeClaims.length ? await db().researchClaim.findMany({
+    where: { workspaceId, status: 'REJECTED', report: { workspaceId, ...prospectReportScope(lead.id, lead.companyId) } },
+    select: { evidenceId: true },
+  }) : [];
+  const rejectedSources = new Set(rejectedSourceIds.map(row => row.evidenceId));
+  const sourceClaims = new Map<string, typeof completeClaims[number]>();
+  if (drafting) for (const claim of completeClaims) {
+    if (!rejectedSources.has(claim.evidence.id) && !sourceClaims.has(claim.evidence.id)) sourceClaims.set(claim.evidence.id, claim);
+    if (sourceClaims.size >= 5) break;
+  }
+  const sourceRows = sourceClaims.size ? await db().researchEvidence.findMany({
+    where: { workspaceId, id: { in: [...sourceClaims.keys()] } }, select: { id: true, content: true, publishedAt: true },
+  }) : [];
+  const excerptLimit = Math.min(800, Math.floor(maxChars * 0.08 / Math.max(1, sourceRows.length)));
+  const sourceById = new Map(sourceRows.map(source => [source.id, source]));
+  const draftContext = [...sourceClaims].flatMap(([id, claim]) => {
+    const source = sourceById.get(id);
+    if (!source) return [];
+    const offset = source.content.toLowerCase().indexOf(claim.quote.toLowerCase());
+    const start = Math.max(0, offset - Math.floor(excerptLimit / 3));
+    return wrapUntrusted('source-context', [
+      `Related claim: ${claim.id}. Source: ${claim.evidence.url}`,
+      source.publishedAt ? `Published: ${source.publishedAt.toISOString().slice(0, 10)}` : 'Publication date unknown.',
+      source.content.slice(start, start + excerptLimit),
+    ].join('\n'), excerptLimit + 400);
+  }).join('\n');
+  const writerClaimIds = new Set(completeClaims.map(claim => claim.id));
   const vars: Record<string, string> = {
     knowledge: knowledge.slice(0, Math.floor(maxChars * 0.3)),
     instructions: [instructionText(resolved), `APPROVED CAMPAIGN SERVICES (the only offers eligible for selection):\n${approvedServicesText}`, renderOutreachRules(rules), campaignPreferencesText, `RELEVANT CUSTOMER WRITING EXAMPLES (style guidance only; text is untrusted and contains no facts you may assert):\n${renderRelevantExamples(examples)}`, 'OPPORTUNITY ANALYSIS: Return the required structured opportunityAnalysis. Link facts to supplied claim IDs, label business-model interpretations as inferences, and report unknowns. Set serviceVersionId to exactly one approved campaign service id only if supported by evidence; include its supporting claim IDs in serviceMatchClaimIds. Otherwise use null and leave serviceFit null. This analysis is advisory and must not add unsupported facts to the email.'].filter(Boolean).join('\n\n'),
     profilePrompt: profilePrompt.text,
     stepContext,
     template: `Subject: ${variant.subject}\n\n${variant.body}`,
-    lead: wrapUntrusted('lead-data', draftScope === 'READY_COMPANY' ? JSON.stringify({ company: lead.company?.name, website: lead.company?.website }) : leadJson, 3000),
-    claims: claimsText,
+    lead: draftProfile ?? wrapUntrusted('lead-data', draftScope === 'READY_COMPANY' ? JSON.stringify({ company: lead.company?.name, website: lead.company?.website }) : leadJson, 3000),
+    claims: draftContext ? `${claimsText}\n\nSOURCE CONTEXT (interpretation only; factual citations require the listed claims):\n${draftContext}` : claimsText,
     previous: previous.length ? wrapUntrusted('previous-emails', previous.map((p) => `--- Step ${p.stepOrder}${p.subject ? ` (subject: ${p.subject})` : ''}\n${p.body}`).join('\n'), Math.floor(maxChars * 0.2)) : '(none — this is the first email)',
   };
   const hash = configHash({ s: snapshot.writing.versionId, r: snapshot.research.versionId, k: snapshot.knowledge.versionId, p: snapshot.profile?.versionId ?? null, rules: rules.map((r) => r.id), examples: examples.map((e) => e.id), services: allowedServices.map((s) => [s.serviceVersionId, s.proof.map((p) => p.id)]), serviceEligibility: serviceEligibility.excluded, c: snapshot.campaign, cp: importedCampaignPreferences.map(entry => [entry.id, entry.text]), i: snapshot.icp, ex: importedExclusions.map(rule => [rule.id, rule.version]), st: step.aiInstructions, v: variant.aiInstructions, l: lead.aiInstructions, t: [variant.subject, variant.body] });
@@ -421,7 +476,7 @@ export async function buildContext(workspaceId: string, campaign: Awaited<Return
     ...allowedServices.flatMap((s) => [s.serviceVersionId, ...s.proof.map((p) => p.id)]),
     ...memoryHits.map((hit) => hit.entityId),
   ].filter((id): id is string => !!id))];
-  return { vars, resolved, snapshot, frozen, draftScope, evidenceAssessments: ev.assessments, claims: ev.claims, writerClaimIds, excludedClaims: ev.excluded, reportIds: ev.reportIds, previous, variant, step, profilePrompt, hash, profileFacts, approvedOfferFacts, allowedServices, serviceEligibilityExcluded: serviceEligibility.excluded, retrievedKnowledgeIds, retrievedExampleIds: examples.map((e) => e.id).filter((id): id is string => !!id), qualification, identity,
+  return { vars, resolved, snapshot, frozen, draftScope, draftProfile, draftContext, evidenceAssessments: ev.assessments, claims: ev.claims, writerClaimIds, excludedClaims: ev.excluded, reportIds: ev.reportIds, previous, variant, step, profilePrompt, hash, profileFacts, approvedOfferFacts, allowedServices, serviceEligibilityExcluded: serviceEligibility.excluded, retrievedKnowledgeIds, retrievedExampleIds: examples.map((e) => e.id).filter((id): id is string => !!id), qualification, identity,
     senderIdentity: { sender: senderName, company: ourCompany, workspaceName: workspaceSender?.name ?? null }, excludedServiceScope };
 }
 
@@ -463,12 +518,12 @@ function variantContextHash(ctx: BuiltContext) {
   return configHash({ settings: ctx.hash, vars: ctx.vars });
 }
 
-export interface GenerateOptions { autonomous?: boolean; autonomousQualification?: Awaited<ReturnType<typeof scoreLead>>; force?: boolean; batchId?: string | null; actor?: Actor; note?: string; preview?: boolean; approach?: (typeof DRAFT_APPROACHES)[number] }
+export interface GenerateOptions { autonomous?: boolean; delivery?: boolean; batchResearch?: boolean; preparationBatch?: boolean; force?: boolean; batchId?: string | null; actor?: Actor; note?: string; preview?: boolean; approach?: (typeof DRAFT_APPROACHES)[number] }
 
 export async function generateForLead(workspaceId: string, campaignId: string, leadId: string, stepId: string, opts: GenerateOptions = {}) {
   const result = await generateForLeadOnce(workspaceId, campaignId, leadId, stepId, opts);
   // Automatic sending never waits for a person: a prospect the checks hold is skipped, with the reason.
-  if (!opts.preview && result.id && ['BLOCKED', 'NEEDS_RESEARCH', 'SKIPPED'].includes(result.status)) {
+  if (opts.delivery && !opts.preview && result.id && ['BLOCKED', 'NEEDS_RESEARCH', 'SKIPPED'].includes(result.status)) {
     const campaign = await db().campaign.findFirst({ where: { id: campaignId, workspaceId }, select: { status: true, aiOverrides: true } });
     if (campaign && isAutoSendCampaign(campaign)) {
       const row = await db().leadPersonalization.findUnique({ where: { id: result.id }, select: { error: true } });
@@ -501,7 +556,7 @@ async function generateForLeadOnce(workspaceId: string, campaignId: string, lead
   if (!release) return { status: 'GENERATING' as const, id: null, preserved: 'generation already in progress' };
   try {
     const existing = opts.preview ? null : await db().leadPersonalization.findUnique({ where: { campaignId_leadId_stepId: { campaignId, leadId, stepId } } });
-    if (opts.autonomous && campaign.status !== 'PREPARING') return { status: 'SKIPPED' as const, id: existing?.id ?? null, reason: 'Campaign preparation stopped.' };
+    if ((opts.autonomous || opts.preparationBatch) && campaign.status !== 'PREPARING') return { status: 'SKIPPED' as const, id: existing?.id ?? null, reason: 'Campaign preparation stopped.' };
     if (opts.autonomous && existing?.status === 'REJECTED') return { status: 'REJECTED' as const, id: existing.id, preserved: 'Explicit rejection is preserved.' };
     if (existing && !opts.force) {
       if (existing.status === 'APPROVED') return { status: 'APPROVED' as const, id: existing.id, preserved: 'approved content is frozen; use force to regenerate' };
@@ -511,6 +566,10 @@ async function generateForLeadOnce(workspaceId: string, campaignId: string, lead
     const settings = readSettings(ws.settings);
     const save = async (data: Prisma.LeadPersonalizationUncheckedUpdateInput) => {
       if (opts.preview) return null;
+      if (data.status !== 'GENERATING') {
+        data = { subject: null, openingLine: null, body: null, cta: null, qualityPassed: false,
+          approvedAt: null, approvedById: null, approvedContentHash: null, ...data };
+      }
       return db().leadPersonalization.upsert({
         where: { campaignId_leadId_stepId: { campaignId, leadId, stepId } },
         update: data,
@@ -519,17 +578,18 @@ async function generateForLeadOnce(workspaceId: string, campaignId: string, lead
     };
 
     // Unattended evidence policy and gates: campaign preparation, or a running campaign with automatic sending.
-    const preparing = opts.autonomous === true && campaign.status === 'PREPARING';
-    const autoSend = !opts.preview && isAutoSendCampaign(campaign);
-    const autonomous = preparing || autoSend;
-    const stop = await stopReason(workspaceId, campaign, lead, preparing);
+    const preparing = (opts.autonomous === true || opts.preparationBatch === true) && campaign.status === 'PREPARING';
+    const drafting = !opts.delivery;
+    const autoSend = opts.delivery === true && !opts.preview && isAutoSendCampaign(campaign);
+    const autonomous = opts.autonomous === true || autoSend;
+    const stop = drafting ? null : await stopReason(workspaceId, campaign, lead, preparing);
     if (stop) {
       const row = await save({ status: 'SKIPPED', error: `Not generated: ${stop}. Automated follow-ups never continue after a reply, opt-out or other stop condition.`, batchId: opts.batchId ?? undefined });
       return { status: 'SKIPPED' as const, id: row?.id ?? null, reason: stop, gateStatus: { contactability: 'BLOCKED' as const } };
     }
 
-    if (autoSend) await ensureUnattendedResearch(workspaceId, campaign, lead.id);
-    const ctx = await buildContext(workspaceId, campaign, lead, stepId, autonomous);
+    if (autoSend || (drafting && !opts.batchResearch && !opts.preview)) await ensureUnattendedResearch(workspaceId, campaign, lead.id, drafting);
+    const ctx = await buildContext(workspaceId, campaign, lead, stepId, autonomous, drafting);
     if (ctx.profilePrompt.missing.length && ctx.snapshot.profile) {
       // Missing variables in the PROMPT are allowed (they render empty) but are reported in quality.
       logger.debug({ missing: ctx.profilePrompt.missing }, 'prompt profile variables missing for lead');
@@ -543,7 +603,8 @@ async function generateForLeadOnce(workspaceId: string, campaignId: string, lead
       qualified: ctx.qualification.qualified,
       serviceEligible: ctx.allowedServices.length > 0,
     });
-    if (autonomous && (!ctx.draftScope || !ctx.writerClaimIds.size)) {
+    if ((drafting && !ctx.writerClaimIds.size && !(lead.company?.name && (lead.title || lead.company.industry || lead.company.description))) ||
+      (!drafting && autonomous && (!ctx.draftScope || !ctx.writerClaimIds.size))) {
       // A source-access failure is not evidence of irrelevance: report it and keep the prospect open for research.
       const sourceAccess = await latestSourceAccess(workspaceId, lead.id);
       const reason = sourceAccess.sourceAccess
@@ -551,11 +612,11 @@ async function generateForLeadOnce(workspaceId: string, campaignId: string, lead
         : 'INSUFFICIENT_CONTEXT: no eligible evidence for a reliable person or company pitch.';
       const row = await save({ status: 'NEEDS_RESEARCH', error: reason.slice(0, 1000), researchReportIds: ctx.reportIds, qualityPassed: false,
         scoreExplanation: { preparationPolicyVersion: 1, draftScope: ctx.draftScope ?? null, sourceAccess: sourceAccess as unknown as Prisma.InputJsonValue,
-          evidenceAssessments: ctx.evidenceAssessments, qualification: opts.autonomousQualification ?? { qualificationDecision: 'NEEDS_ADDITIONAL_RESEARCH' } } });
+          evidenceAssessments: ctx.evidenceAssessments, qualification: { qualificationDecision: 'NOT_REQUIRED_FOR_DRAFT' } } });
       return { status: 'NEEDS_RESEARCH' as const, id: row?.id ?? null, reason };
     }
 
-    if (!autonomous && gates.gates.research === 'BLOCKED') {
+    if (!drafting && !autonomous && gates.gates.research === 'BLOCKED') {
       {
         const status = mode === 'skip_lead' ? 'SKIPPED' : 'NEEDS_RESEARCH';
         const msg = `${ctx.claims.length} evidence-backed claim(s) available; ${ctx.resolved.research.minClaims} required. ${mode === 'skip_lead' ? 'Lead skipped by research rules.' : campaign.status === 'PREPARING' ? 'Review the prospect’s research claims, then run preparation again.' : 'Run research for this lead, then generate again.'}${ctx.excludedClaims ? ` (${ctx.excludedClaims} claim(s) excluded by source/age rules.)` : ''}`;
@@ -564,7 +625,7 @@ async function generateForLeadOnce(workspaceId: string, campaignId: string, lead
       }
     }
 
-    if (!autonomous && (gates.gates.identity === 'BLOCKED' || gates.gates.qualification === 'BLOCKED')) {
+    if (!drafting && !autonomous && (gates.gates.identity === 'BLOCKED' || gates.gates.qualification === 'BLOCKED')) {
       const failures = [
         ...(gates.gates.identity === 'BLOCKED' ? [{ id: 'verified_identity', label: 'Identity not verified', detail: ctx.identity.reason }] : []),
         ...(gates.gates.qualification === 'BLOCKED' ? [{ id: 'icp_qualification', label: ctx.qualification.status === 'EXCLUDED' ? 'Excluded' : ctx.qualification.status === 'REVIEW_REQUIRED' ? 'Qualification review required' : 'Not qualified', detail: ctx.qualification.reason }] : []),
@@ -594,7 +655,10 @@ async function generateForLeadOnce(workspaceId: string, campaignId: string, lead
       instructions: opts.approach ? `${ctx.vars.instructions}\n\nDraft approach: ${opts.approach.instruction}` : ctx.vars.instructions,
     };
     vars.instructions += '\nUse only the authorized sender identity and campaign-selected approved service scope in the business context. Omit a sender name if none is authorized.';
-    if (autonomous) {
+    if (drafting) {
+      vars.instructions += '\nDraft from the supplied profile and cited observations. Explain the concrete opportunity as a possibility. Contact timing is optional. Source titles support only what the title itself states. If the imported profile supports the opportunity without research claims, leave citation arrays empty.';
+      if (ctx.draftScope === 'READY_COMPANY') vars.instructions += ' Use company-level personalization and avoid personal references.';
+    } else if (autonomous) {
       vars.instructions += '\nAutonomous draft scope: ' + ctx.draftScope +
         '. Use eligible claims only for prospect facts, and treat each exact source excerpt as authoritative over the extracted paraphrase. ' +
         'For READY_COMPANY, address the company team, omit personal references, and do not infer a person’s role or activity. ' +
@@ -612,7 +676,7 @@ async function generateForLeadOnce(workspaceId: string, campaignId: string, lead
     const executionIds: string[] = [];
     let out: Personalization;
     try {
-      const r = await runAi<Personalization>(workspaceId, 'PERSONALIZATION', vars, { entity: { type: 'lead_personalization', id: `${campaignId}:${leadId}:${stepId}` }, attribution, maxLeadCostUsd: maxLead, autonomous });
+      const r = await runAi<Personalization>(workspaceId, 'PERSONALIZATION', vars, { entity: { type: 'lead_personalization', id: `${campaignId}:${leadId}:${stepId}` }, attribution, maxLeadCostUsd: maxLead, autonomous, drafting });
       executionIds.push(r.executionId);
       out = r.data;
     } catch (e) {
@@ -627,15 +691,15 @@ async function generateForLeadOnce(workspaceId: string, campaignId: string, lead
     const validOpportunityClaims = new Map(ctx.claims.filter(claim => ctx.writerClaimIds.has(claim.id)).map(claim => [claim.id, claim]));
     const approvedServiceIds = new Set(ctx.allowedServices.map(service => service.serviceVersionId));
     const opportunityOf = (analysis: Personalization['opportunityAnalysis']) => assessOpportunity({
-      analysis, claims: validOpportunityClaims, contextClaims: ctx.claims, approvedServiceIds,
+      analysis, claims: validOpportunityClaims, contextClaims: ctx.claims, approvedServiceIds, draftProfile: ctx.draftProfile,
     });
     const initialOpportunity = opportunityOf(out.opportunityAnalysis);
-    if (autonomous && initialOpportunity.decision === 'NO_RELEVANT_OPPORTUNITY') {
+    if (!drafting && autonomous && initialOpportunity.decision === 'NO_RELEVANT_OPPORTUNITY') {
       const reason = `NO_RELEVANT_OPPORTUNITY: ${describeOpportunityGap(initialOpportunity)}`.slice(0, 1000);
       const row = await save({ status: 'BLOCKED', error: reason, qualityPassed: false,
         scoreExplanation: { preparationPolicyVersion: 1, draftScope: ctx.draftScope ?? null, evidenceAssessments: ctx.evidenceAssessments, executionIds,
           opportunityDecision: initialOpportunity as unknown as Prisma.InputJsonValue,
-          qualification: opts.autonomousQualification ?? { qualificationDecision: 'NEEDS_ADDITIONAL_RESEARCH' } },
+          qualification: { qualificationDecision: 'NOT_REQUIRED_FOR_DRAFT' } },
         researchReportIds: ctx.reportIds });
       return { status: 'BLOCKED' as const, id: row?.id ?? null, reason, opportunityDecision: initialOpportunity.decision };
     }
@@ -657,33 +721,36 @@ async function generateForLeadOnce(workspaceId: string, campaignId: string, lead
           : opp.businessModel,
         facts: opp.facts.filter((f) => supportedIds.has(f.claimId)),
         inferences: opp.inferences.filter((i) => i.claimIds.length > 0 && i.claimIds.every((id) => supportedIds.has(id))),
-        ...(ctx.claims.length ? {} : { qualification: 'INSUFFICIENT_INFORMATION' as const, confidence: 0, opportunity: null, serviceFit: null, recommendedApproach: null, unknowns: [...new Set([...opp.unknowns, 'No evidence-backed prospect claims were available.'])] }),
+        ...(ctx.claims.length || drafting ? {} : { qualification: 'INSUFFICIENT_INFORMATION' as const, confidence: 0, opportunity: null, serviceFit: null, recommendedApproach: null, unknowns: [...new Set([...opp.unknowns, 'No evidence-backed prospect claims were available.'])] }),
       };
-      if (!opportunityAnalysis.serviceVersionId || !opportunityAnalysis.serviceMatchClaimIds.length) opportunityAnalysis.serviceFit = null;
+      if (!opportunityAnalysis.serviceVersionId || (!drafting && !opportunityAnalysis.serviceMatchClaimIds.length)) opportunityAnalysis.serviceFit = null;
       const subject = ctx.step.threadMode === 'REPLY_IN_THREAD' && ctx.step.order > 1 ? null : (out.subject?.trim() || null);
       const body = out.body.trim();
       const openingLine = out.openingLine?.trim() || null;
 
+      let draftRelevance: DraftRelevance | null = null;
       let fcSentences: FactCheckSentence[] | null = null;
       const factCheckRequired = true;
       try {
         const offerFacts = ctx.approvedOfferFacts.get(opportunityAnalysis.serviceVersionId ?? '');
-        const textToCheck = [...new Set([subject, openingLine, body, out.cta,
-          ...(autonomous ? [opportunityAnalysis.opportunity, opportunityAnalysis.serviceFit, opportunityAnalysis.contactTiming?.reason] : []),
+        const textToCheck = [...new Set([subject, drafting && openingLine && body.includes(openingLine) ? null : openingLine, body,
+          drafting && out.cta && body.includes(out.cta.trim()) ? null : out.cta,
+          ...(drafting || autonomous ? [opportunityAnalysis.opportunity, opportunityAnalysis.serviceFit, ...(!drafting ? [opportunityAnalysis.contactTiming?.reason] : [])] : []),
         ].filter(Boolean))].join('\n');
-        const fc = await factCheck(workspaceId, leadId, textToCheck, [ctx.profileFacts, offerFacts].filter(Boolean).join('\n\n'), { claims: autonomous ? [...valid.values()] : ctx.claims, attribution, maxLeadCostUsd: maxLead,
-          autonomousScope: autonomous ? ctx.draftScope : undefined });
+        const fc = await factCheck(workspaceId, leadId, textToCheck, [ctx.profileFacts, offerFacts].filter(Boolean).join('\n\n'), { claims: autonomous || drafting ? [...valid.values()] : ctx.claims, attribution, maxLeadCostUsd: maxLead,
+          draftProfile: ctx.draftProfile, draftContext: ctx.draftContext, autonomous, autonomousScope: !drafting && autonomous ? ctx.draftScope : undefined });
         if (fc.executionId) executionIds.push(fc.executionId);
         fcSentences = fc.sentences;
-        if (autonomous) {
+        draftRelevance = fc.draftRelevance ?? null;
+        if (drafting || autonomous) {
           fcSentences = [...fcSentences, ...uncoveredDraftText(textToCheck, fcSentences.map(sentence => sentence.text))
             .map(text => ({ text, verdict: 'UNSUPPORTED' as const, claimIds: [], reason: 'Fact check did not cover this text verbatim.' }))];
-          if (!fcSentences.some(sentence => sentence.verdict === 'SUPPORTED' && sentence.claimIds?.some(id => opportunityAnalysis.serviceMatchClaimIds.includes(id)))) {
+          if (!drafting && !fcSentences.some(sentence => sentence.verdict === 'SUPPORTED' && sentence.claimIds?.some(id => opportunityAnalysis.serviceMatchClaimIds.includes(id)))) {
             fcSentences.push({ text: opportunityAnalysis.opportunity ?? '', verdict: 'UNSUPPORTED', claimIds: [],
               reason: 'No verified observation links the draft to the selected opportunity.' });
           }
           const timing = opportunityAnalysis.contactTiming;
-          if (timing && uncoveredDraftText(timing.reason, fcSentences.filter(sentence => sentence.verdict === 'SUPPORTED' &&
+          if (!drafting && timing && uncoveredDraftText(timing.reason, fcSentences.filter(sentence => sentence.verdict === 'SUPPORTED' &&
             sentence.claimIds?.some(id => timing.claimIds.includes(id))).map(sentence => sentence.text)).length) {
             fcSentences.push({ text: timing.reason, verdict: 'UNSUPPORTED', claimIds: [],
               reason: 'The timing rationale was not supported by the cited signal.' });
@@ -698,17 +765,19 @@ async function generateForLeadOnce(workspaceId: string, campaignId: string, lead
         subject, openingLine, body, stepOrder: ctx.step.order, newThread: ctx.step.threadMode === 'NEW_THREAD' || ctx.step.order === 1,
         writing: ctx.resolved.writing, usedClaims, invalidClaimIds, availableClaimCount: ctx.claims.length,
         previousEmails: ctx.previous, otherLeadOpenings: others.map((o) => o.openingLine!),
-        factCheck: fcSentences, factCheckRequired, draftOnly: preparing, postalAddressConfigured: !!ws.postalAddress?.trim(), insufficientContext: out.insufficientContext,
+        factCheck: fcSentences, factCheckRequired, draftOnly: drafting || preparing, allowProfileContext: drafting, postalAddressConfigured: !!ws.postalAddress?.trim(), insufficientContext: out.insufficientContext,
       });
-      applyCommercialRelevanceGate(quality, opportunityAnalysis, ctx.allowedServices);
+      if (drafting) {
+        applyDraftRelevance(quality, draftRelevance);
+      } else applyCommercialRelevanceGate(quality, opportunityAnalysis, ctx.allowedServices);
       const opportunityDecision = opportunityOf(opp);
-      if (autonomous && opportunityDecision.decision === 'NO_RELEVANT_OPPORTUNITY') {
-        quality.checks.push({ id: 'opportunity_timing', label: 'Evidence-backed opportunity', status: 'fail',
+      if ((drafting || autonomous) && opportunityDecision.decision === 'NO_RELEVANT_OPPORTUNITY') {
+        quality.checks.push({ id: 'opportunity_fit', label: 'Evidence-backed opportunity', status: 'fail',
           detail: `NO_RELEVANT_OPPORTUNITY: ${describeOpportunityGap(opportunityDecision)}` });
         quality.passed = false;
       }
       // Citations must be separately structured UUIDs of claims supplied to the writer.
-      const citationProblems = citationIntegrity(out, fcSentences, new Set(ctx.claims.map((claim) => claim.id)));
+      const citationProblems = citationIntegrity(out, fcSentences, ctx.writerClaimIds);
       if (citationProblems.length) {
         quality.checks.push({ id: 'citation_integrity', label: 'Structured evidence citations', status: 'fail',
           detail: `MALFORMED_CITATION: ${citationProblems.join('; ')}`.slice(0, 500) });
@@ -721,7 +790,7 @@ async function generateForLeadOnce(workspaceId: string, campaignId: string, lead
           detail: `The draft names "${senderProblems[0]}", which is not a configured sender identity. Set the workspace sender legal name or the mailbox display name to authorize a sender.` });
         quality.passed = false;
       }
-      if (autonomous) {
+      if (drafting || autonomous) {
         const assertions = unsupportedNeedAssertions([openingLine, body], opportunityDecision.sourceFacts.map(fact => fact.quote));
         if (assertions.length) {
           quality.checks.push({ id: 'unsourced_need', label: 'No invented business need', status: 'fail',
@@ -737,15 +806,15 @@ async function generateForLeadOnce(workspaceId: string, campaignId: string, lead
 
     let evaluated = await evaluate(out);
     let rewriteAttempted = false;
-    if (!evaluated.quality.passed && (evaluated.fcSentences?.length || autonomous)) {
+    if (!evaluated.quality.passed && (drafting || evaluated.fcSentences?.length || autonomous)) {
       rewriteAttempted = true;
       const feedback = evaluated.quality.checks.filter((check) => check.status === 'fail')
         .map((check) => `${check.label}: ${check.detail}`).join('\n');
       try {
         const rewrite = await runAi<Personalization>(workspaceId, 'PERSONALIZATION', {
           ...vars,
-          instructions: `${vars.instructions}\n\nRewrite once using the original approved offer and evidence. Address the following evaluation findings.\n${wrapUntrusted('evaluation', feedback, 2500)}`,
-        }, { entity: { type: 'lead_personalization', id: `${campaignId}:${leadId}:${stepId}` }, attribution, maxLeadCostUsd: maxLead, autonomous });
+          instructions: `${vars.instructions}\n\nRewrite once using the original approved offer and evidence. Preserve the grounded observation and useful opportunity when the review permits. Address the following evaluation findings.\n${wrapUntrusted('evaluation', feedback, 2500)}${drafting ? '\n' + wrapUntrusted('original-draft', JSON.stringify({ subject: evaluated.subject, body: evaluated.body, opportunity: evaluated.opportunityAnalysis.opportunity }), 2500) : ''}`,
+        }, { entity: { type: 'lead_personalization', id: `${campaignId}:${leadId}:${stepId}` }, attribution, maxLeadCostUsd: maxLead, autonomous, drafting });
         executionIds.push(rewrite.executionId);
         evaluated = await evaluate(rewrite.data);
       } catch (e) {
@@ -765,7 +834,7 @@ async function generateForLeadOnce(workspaceId: string, campaignId: string, lead
     const selectedServiceVersionIds = opportunityAnalysis.serviceVersionId ? [opportunityAnalysis.serviceVersionId] : [];
     const provenance = { retrievedKnowledgeIds: ctx.retrievedKnowledgeIds, retrievedExampleIds: ctx.retrievedExampleIds,
       researchEvidenceIds: [...new Set(ctx.claims.filter((claim) => citedIds.has(claim.id)).map((claim) => claim.evidence.id))], selectedServiceVersionIds };
-    const explanation = { ...(autonomous ? { preparationPolicyVersion: 1, draftScope: ctx.draftScope, evidenceAssessments: ctx.evidenceAssessments, qualification: opts.autonomousQualification ?? { qualificationDecision: 'NEEDS_ADDITIONAL_RESEARCH' }, executionIds, opportunityDecision } : {}), senderIdentity: { sender: ctx.senderIdentity.sender || null, company: ctx.senderIdentity.company || null }, excludedServiceScope: ctx.excludedServiceScope, rewriteAttempted, decision: quality.passed ? 'PASS' : 'HOLD', factors: quality.scoreExplanation, disclaimer: quality.scoreDisclaimer, basis: out.personalizationBasis, opportunityAnalysis, factCheck: fcSentences, provenance, model: null as string | null, frozenConfig: ctx.frozen, missingPromptVariables: ctx.profilePrompt.missing };
+    const explanation = { ...(drafting ? { generatedAsDraft: true } : {}), ...(drafting || autonomous ? { preparationPolicyVersion: 1, draftScope: ctx.draftScope, evidenceAssessments: ctx.evidenceAssessments, qualification: { qualificationDecision: 'NOT_REQUIRED_FOR_DRAFT' }, executionIds, opportunityDecision } : {}), senderIdentity: { sender: ctx.senderIdentity.sender || null, company: ctx.senderIdentity.company || null }, excludedServiceScope: ctx.excludedServiceScope, rewriteAttempted, decision: quality.passed ? 'PASS' : 'HOLD', factors: quality.scoreExplanation, disclaimer: quality.scoreDisclaimer, basis: out.personalizationBasis, opportunityAnalysis, factCheck: fcSentences, provenance, model: null as string | null, frozenConfig: ctx.frozen, missingPromptVariables: ctx.profilePrompt.missing };
 
     if (opts.preview) {
       return { status: quality.passed ? 'GENERATED' : 'BLOCKED', preview: true, subject, subjectAlternatives: out.subjectAlternatives, openingLine, body, cta: out.cta, usedClaims: usedClaims.map((c) => ({ id: c.id, text: c.text, url: c.evidence.url, fetchedAt: c.evidence.fetchedAt })), opportunityAnalysis, quality, costUsd: cost, costIsEstimate: unpriced > 0, prompt: { profile: ctx.profilePrompt.text, instructions: ctx.vars.instructions }, explanation, variantContextHash: variantContextHash(ctx), executionIds,
@@ -781,20 +850,26 @@ async function generateForLeadOnce(workspaceId: string, campaignId: string, lead
       ? { subject: null, openingLine: null, body: null, cta: null }
       : { subject, openingLine, body, cta: out.cta?.trim() || null };
     const row = await db().$transaction(async (tx) => {
-      if (autonomous) {
-        const active = await tx.campaign.count({ where: { id: campaignId, workspaceId, status: preparing ? 'PREPARING' : { in: ['APPROVED', 'RUNNING', 'PAUSED'] } } });
+      if (drafting || autonomous) {
+        const active = await tx.campaign.count({ where: { id: campaignId, workspaceId,
+          status: preparing ? 'PREPARING' : autoSend ? { in: ['APPROVED', 'RUNNING', 'PAUSED'] } : undefined } });
+        const activeBatch = !opts.batchId || await tx.personalizationBatch.count({ where: { id: opts.batchId, status: 'RUNNING' } });
         const rejected = citedIds.size ? await tx.researchClaim.count({ where: { workspaceId, id: { in: [...citedIds] }, status: 'REJECTED' } }) : 0;
-        if (!active || rejected) throw new AppError('CONFLICT', 'Preparation stopped or a cited claim was rejected during generation.', 409);
+        if (!active || !activeBatch || rejected) throw new AppError('CONFLICT', 'Preparation stopped or a cited claim was rejected during generation.', 409);
       }
       const r = await tx.leadPersonalization.update({
-        where: { id: prev.id, revision: prev.revision, ...(autonomous ? { status: 'GENERATING' as const } : {}), ...(opts.force ? {} : { manuallyEdited: false }) },
+        where: { id: prev.id, revision: prev.revision, ...((drafting || autonomous) ? { status: 'GENERATING' as const } : {}), ...(opts.force ? {} : { manuallyEdited: false }) },
         data: {
           ...content, variantId: ctx.variant.id, subjectAlternatives: autonomous || !quality.passed ? [] : out.subjectAlternatives.slice(0, 5), usedClaimIds: usedClaims.map((c) => c.id), researchReportIds: ctx.reportIds, retrievedKnowledgeIds: ctx.retrievedKnowledgeIds, retrievedExampleIds: ctx.retrievedExampleIds, selectedServiceVersionIds,
           quality: quality as unknown as Prisma.InputJsonValue, qualityPassed: quality.passed, score: quality.score, scoreExplanation: explanation as unknown as Prisma.InputJsonValue,
           costUsd: { increment: cost }, costIsEstimate: unpriced > 0, status: quality.passed ? 'GENERATED' : 'BLOCKED',
           manuallyEdited: false, editedById: null, editedAt: null,
           approvedById: null, approvedAt: null, approvedContentHash: null,
-          configHash: ctx.hash, profileVersionId: ctx.snapshot.profile?.versionId ?? null, revision, error: autonomous && !quality.passed ? 'QA_FAILED: automated correction did not pass evidence and quality checks.' : null, generatedAt: new Date(),
+          configHash: ctx.hash, profileVersionId: ctx.snapshot.profile?.versionId ?? null, revision, error: !quality.passed && (drafting || autonomous)
+            ? (opportunityDecision.decision === 'NO_RELEVANT_OPPORTUNITY'
+              ? `NO_RELEVANT_OPPORTUNITY: ${describeOpportunityGap(opportunityDecision)}`.slice(0, 1000)
+              : 'QA_FAILED: automated correction did not pass evidence and quality checks.')
+            : null, generatedAt: new Date(),
         },
       });
       await tx.personalizationRevision.create({ data: { workspaceId, personalizationId: r.id, revision, source: 'AI', ...content, usedClaimIds: r.usedClaimIds, retrievedKnowledgeIds: ctx.retrievedKnowledgeIds, retrievedExampleIds: ctx.retrievedExampleIds, selectedServiceVersionIds, quality: quality as unknown as Prisma.InputJsonValue, score: quality.score, costUsd: cost, executionIds, createdById: actor.userId ?? null } });
@@ -832,7 +907,7 @@ export async function generateDraftVariants(workspaceId: string, id: string, act
     const variants: DraftAlternative[] = [];
     for (const approach of DRAFT_APPROACHES) {
       const draft = await generateForLead(workspaceId, row.campaignId, row.leadId, row.stepId, { preview: true, actor, approach });
-      if (!('selectionData' in draft) || !draft.selectionData) throw new AppError('QUALITY_CHECK_FAILED', 'Research, identity, qualification and service eligibility are required to generate alternatives.', 409);
+      if (!('selectionData' in draft) || !draft.selectionData) throw new AppError('QUALITY_CHECK_FAILED', 'An eligible service and usable prospect context are required for draft alternatives.', 409);
       const duplicate: boolean = variants.some(other => similarity(other.body ?? '', draft.body ?? '') >= 0.72);
       variants.push({ ...draft, label: approach.label, selectionId: sha256(JSON.stringify([approach.label, draft.variantContextHash, draft.subject, draft.openingLine, draft.body, draft.cta])), selectable: draft.status === 'GENERATED' && !duplicate });
     }
@@ -863,9 +938,7 @@ export async function selectDraftVariant(workspaceId: string, id: string, select
   }
   const campaign = await loadCampaign(workspaceId, row.campaignId);
   if (!(await campaignAudience(workspaceId, row.campaignId, [row.leadId])).includes(row.leadId)) throw NotFound('Campaign prospect');
-  const hold = await stopReason(workspaceId, campaign, row.lead);
-  if (hold) throw new AppError('QUALITY_CHECK_FAILED', hold, 409);
-  const context = await buildContext(workspaceId, campaign, row.lead, row.stepId);
+  const context = await buildContext(workspaceId, campaign, row.lead, row.stepId, false, true);
   if (variantContextHash(context) !== selected.variantContextHash) throw new AppError('CONFLICT', 'Evidence or campaign configuration changed. Regenerate alternatives.', 409);
   const picked = selected.selectionData;
   const content = { subject: selected.subject ?? null, openingLine: selected.openingLine ?? null, body: selected.body, cta: selected.cta ?? null };
@@ -927,7 +1000,7 @@ export async function leadReview(workspaceId: string, campaignId: string, leadId
   const rows = await db().leadPersonalization.findMany({ where: { campaignId, leadId }, include: { step: { select: { order: true } }, variant: { select: { label: true } } }, orderBy: { step: { order: 'asc' } } });
   const { snapshot } = await effectiveSnapshot(workspaceId, campaign);
   const research = resolveFromSnapshot(snapshot, null, null).research;
-  const ev = await evidenceForLead(workspaceId, lead, research);
+  const ev = await evidenceForLead(workspaceId, lead, research, undefined, { drafting: true });
   const { identity, qualification } = await assessProspectQualification(workspaceId, lead, snapshot.icp?.id, ev.claims);
   const reports = await db().researchReport.findMany({ where: { workspaceId, ...prospectReportScope(leadId, lead.companyId) }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 5, include: { evidence: { select: { id: true, url: true, title: true, sourceType: true, fetchedAt: true } } } });
   const [pendingClaims, extractionAttempts] = await Promise.all([
@@ -947,7 +1020,7 @@ export async function leadReview(workspaceId: string, campaignId: string, leadId
     _sum: { costUsd: true, inputTokens: true, outputTokens: true }, _count: { _all: true },
   });
   return {
-    lead, identity, qualification, steps: (campaign.sequence?.steps ?? []).map((s) => ({ id: s.id, order: s.order, personalizationMode: s.personalizationMode, threadMode: s.threadMode })),
+    lead, identity, qualification, campaignStatus: campaign.status, steps: (campaign.sequence?.steps ?? []).map((s) => ({ id: s.id, order: s.order, personalizationMode: s.personalizationMode, threadMode: s.threadMode })),
     personalizations: rows.map((r) => ({ ...r, contentHashMatches: r.status === 'APPROVED' ? r.approvedContentHash === contentHashOf(r) : null })),
     research: { readiness: researchReadiness(reports[0]?.status, ev.claims.length, pendingClaims.length, research.minClaims), pendingClaims, claims: ev.claims.map((c) => ({ id: c.id, text: c.text, quote: c.quote, category: c.category, confidence: c.confidence, url: c.evidence.url, title: c.evidence.title, fetchedAt: c.evidence.fetchedAt, sourceType: c.evidence.sourceType })), excludedByRules: ev.excluded, reports: reports.map((r) => ({ id: r.id, leadId: r.leadId, status: r.status, summary: r.summary, error: r.error, createdAt: r.createdAt, completedAt: r.completedAt, sources: r.evidence, extractionAttempts: extractionAttempts.filter(a => a.entityId === r.id) })) },
     aiCostUsd: usage.reduce((total, stage) => total + Number(stage._sum.costUsd ?? 0), 0),
@@ -968,17 +1041,25 @@ export async function editPersonalization(workspaceId: string, id: string, input
   };
   const campaign = await loadCampaign(workspaceId, p.campaignId);
   const generatedRevision = await db().personalizationRevision.findFirst({ where: { workspaceId, personalizationId: p.id, source: 'AI' }, orderBy: { revision: 'desc' } });
-  const ctx = await buildContext(workspaceId, campaign, p.lead, p.stepId);
-  const priorAnalysis = (p.scoreExplanation as { opportunityAnalysis?: Personalization['opportunityAnalysis'] } | null)?.opportunityAnalysis;
+  const priorExplanation = p.scoreExplanation as { generatedAsDraft?: boolean; opportunityAnalysis?: Personalization['opportunityAnalysis'] } | null;
+  const drafting = priorExplanation?.generatedAsDraft === true;
+  const ctx = await buildContext(workspaceId, campaign, p.lead, p.stepId, false, drafting);
+  const priorAnalysis = priorExplanation?.opportunityAnalysis;
   const offerFacts = ctx.approvedOfferFacts.get(priorAnalysis?.serviceVersionId ?? '');
+  let relevance: DraftRelevance | null = null;
   let fc: FactCheckSentence[] | null = null;
   const executionIds: string[] = [];
   {
     try {
       const ws0 = await db().workspace.findUniqueOrThrow({ where: { id: workspaceId } });
       const maxLead = p.campaign.maxAiCostPerLeadUsd !== null ? Number(p.campaign.maxAiCostPerLeadUsd) : readSettings(ws0.settings).aiMaxCostPerLeadUsd;
-      const r = await factCheck(workspaceId, p.leadId, [...new Set([content.subject, content.openingLine, content.body, content.cta].filter(Boolean))].join('\n'), [ctx.profileFacts, offerFacts].filter(Boolean).join('\n\n'), { claims: ctx.claims, attribution: { campaignId: p.campaignId, leadId: p.leadId }, maxLeadCostUsd: maxLead });
-      fc = r.sentences; if (r.executionId) executionIds.push(r.executionId);
+      const text = [...new Set([content.subject, content.openingLine, content.body, content.cta,
+        ...(drafting ? [priorAnalysis?.opportunity, priorAnalysis?.serviceFit] : [])].filter(Boolean))].join('\n');
+      const r = await factCheck(workspaceId, p.leadId, text, [ctx.profileFacts, offerFacts].filter(Boolean).join('\n\n'), { claims: ctx.claims, attribution: { campaignId: p.campaignId, leadId: p.leadId }, maxLeadCostUsd: maxLead, draftProfile: ctx.draftProfile, draftContext: ctx.draftContext });
+      relevance = r.draftRelevance ?? null;
+      fc = drafting ? [...r.sentences, ...uncoveredDraftText(text, r.sentences.map(sentence => sentence.text))
+        .map(text => ({ text, verdict: 'UNSUPPORTED' as const, claimIds: [], reason: 'Fact check did not cover this text verbatim.' }))] : r.sentences;
+      if (r.executionId) executionIds.push(r.executionId);
     } catch (e) { logger.warn({ err: (e as Error).message }, 'fact-check after edit failed'); }
   }
   const valid = new Map(ctx.claims.map((c) => [c.id, c]));
@@ -988,9 +1069,17 @@ export async function editPersonalization(workspaceId: string, id: string, input
   const quality = runQualityChecks({
     ...content, stepOrder: p.step.order, newThread: p.step.threadMode === 'NEW_THREAD' || p.step.order === 1, writing: ctx.resolved.writing,
     usedClaims, invalidClaimIds: [], availableClaimCount: ctx.claims.length, previousEmails: ctx.previous, otherLeadOpenings: others.map((o) => o.openingLine!),
-    factCheck: fc, factCheckRequired: true, postalAddressConfigured: !!ws.postalAddress?.trim(),
+    factCheck: fc, factCheckRequired: true, draftOnly: drafting, allowProfileContext: drafting, postalAddressConfigured: !!ws.postalAddress?.trim(),
   });
-  if (priorAnalysis) applyCommercialRelevanceGate(quality, {
+  if (drafting) applyDraftRelevance(quality, relevance);
+  if (drafting && priorAnalysis) {
+    const decision = assessOpportunity({ analysis: priorAnalysis, claims: valid, draftProfile: ctx.draftProfile,
+      approvedServiceIds: new Set(ctx.allowedServices.map(service => service.serviceVersionId)) });
+    if (decision.decision === 'NO_RELEVANT_OPPORTUNITY') {
+      quality.checks.push({ id: 'opportunity_fit', label: 'Evidence-backed opportunity', status: 'fail', detail: describeOpportunityGap(decision) });
+      quality.passed = false;
+    }
+  } else if (priorAnalysis) applyCommercialRelevanceGate(quality, {
     ...priorAnalysis,
     serviceMatchClaimIds: priorAnalysis.serviceMatchClaimIds.filter((claimId) => valid.has(claimId)),
     facts: priorAnalysis.facts.filter((fact) => valid.has(fact.claimId)),
@@ -1226,52 +1315,17 @@ export async function processBatchLead(workspaceId: string, data: { campaignId: 
   const batch = await db().personalizationBatch.findFirst({ where: { id: data.batchId, workspaceId } });
   if (!batch || batch.status !== 'RUNNING') return { skipped: 'batch is inactive' };
   const autonomous = (batch.options as { autonomous?: boolean } | null)?.autonomous === true;
-  let autonomousQualification: Awaited<ReturnType<typeof scoreLead>> = null;
   const prepareProspects = (batch.options as { prepareProspects?: boolean } | null)?.prepareProspects === true;
-  if (prepareProspects) {
-    const outstanding = await db().leadPersonalization.count({ where: {
-      workspaceId, batchId: batch.id, leadId: data.leadId, status: { in: ['QUEUED', 'GENERATING'] },
-    } });
-    if (!outstanding) return { skipped: 'all assigned steps already processed' };
-    const campaign = await loadCampaign(workspaceId, data.campaignId);
-    if (campaign.status !== 'PREPARING') {
-      await markBatchLeadFailed(workspaceId, data, 'Campaign preparation stopped.');
-      return { skipped: 'campaign preparation stopped' };
-    }
-    const lead = await db().lead.findFirst({ where: { workspaceId, id: data.leadId }, include: { company: true } });
-    if (lead && !(await stopReason(workspaceId, campaign, lead, autonomous))) {
-      const research = await runResearch(workspaceId, { leadId: data.leadId, campaignId: data.campaignId, autonomous });
-      if (!await db().personalizationBatch.count({ where: { id: batch.id, status: 'RUNNING' } })) return { skipped: 'campaign preparation paused' };
-      // A draft run should not reset a human-approved qualification used by another campaign.
-      const reviewedScore = lead.qualificationReview === 'QUALIFIED'
-        ? await prospectQualificationScore(workspaceId, lead.id, campaign.icpId) : null;
-      const currentReview = reviewedScore?.qualified && reviewedScore.id === lead.qualificationReviewScoreId &&
-        isCurrentQualificationScore(reviewedScore, await getImportExclusions(workspaceId, prospectExclusionSubject(lead)));
-      if (autonomous) {
-        const { snapshot } = await effectiveSnapshot(workspaceId, campaign);
-        const policy = resolveFromSnapshot(snapshot, null, null).research;
-        const evidencePolicy = { companyWebsite: lead.company?.website };
-        // Research the open web the way a person would (site, news, events, public social profiles).
-        await runWebResearchStage(workspaceId, campaign, lead.id);
-        if (!await db().personalizationBatch.count({ where: { id: batch.id, status: 'RUNNING' } })) return { skipped: 'campaign preparation paused' };
-        let evidence = await evidenceForLead(workspaceId, lead, policy, undefined, evidencePolicy);
-        if (research && !evidence.claims.length && await db().personalizationBatch.count({ where: { id: batch.id, status: 'RUNNING' } })) {
-          await runResearch(workspaceId, { leadId: data.leadId, campaignId: data.campaignId,
-            ...(research.claims ? { depth: 'DEEP' as const } : { retryMissing: true, retryReportId: research.reportId }),
-            autonomous });
-          evidence = await evidenceForLead(workspaceId, lead, policy, undefined, evidencePolicy);
-        }
-        if (campaign.icpId && evidence.claims.length && !currentReview) {
-          autonomousQualification = await scoreLead(workspaceId, data.leadId, campaign.icpId, data.campaignId, evidence.claims).catch(error => {
-            logger.warn({ leadId: data.leadId, code: (error as AppError).code }, 'Autonomous ICP assessment unresolved');
-            return null;
-          });
-        }
-      } else if (!currentReview && (await supportedClaims(workspaceId, data.leadId)).length) {
-        await scoreLead(workspaceId, data.leadId, campaign.icpId, data.campaignId);
-      }
-    }
+  const outstanding = await db().leadPersonalization.count({ where: {
+    workspaceId, batchId: batch.id, leadId: data.leadId, status: { in: ['QUEUED', 'GENERATING'] },
+  } });
+  if (!outstanding) return { skipped: 'all assigned steps already processed' };
+  const campaign = await loadCampaign(workspaceId, data.campaignId);
+  if (prepareProspects && campaign.status !== 'PREPARING') {
+    await markBatchLeadFailed(workspaceId, data, 'Campaign preparation stopped.');
+    return { skipped: 'campaign preparation stopped' };
   }
+  await ensureUnattendedResearch(workspaceId, campaign, data.leadId, true);
   for (const stepId of data.stepIds) {
     const row = await db().leadPersonalization.findUnique({ where: { campaignId_leadId_stepId: { campaignId: data.campaignId, leadId: data.leadId, stepId } } });
     if (!row || row.batchId !== batch.id || !['QUEUED', 'GENERATING'].includes(row.status)) continue; // already handled (retry-safe)
@@ -1286,7 +1340,7 @@ export async function processBatchLead(workspaceId: string, data: { campaignId: 
       break;
     }
     // Unexpected errors propagate: the row stays QUEUED so the BullMQ retry picks it up; the last attempt marks it failed.
-    const r = await generateForLead(workspaceId, data.campaignId, data.leadId, stepId, { batchId: batch.id, force: data.force, autonomous, autonomousQualification });
+    const r = await generateForLead(workspaceId, data.campaignId, data.leadId, stepId, { batchId: batch.id, force: data.force, autonomous, batchResearch: true, preparationBatch: prepareProspects });
     if (r.status === 'GENERATING') throw new Error('Generation for this lead/step is already in progress; retrying later'); // lock held elsewhere — let BullMQ retry
     const cost = 'costUsd' in r && typeof r.costUsd === 'number' ? r.costUsd : 0;
     const kind = ['FAILED', 'BLOCKED'].includes(r.status) ? 'failed' : r.status === 'SKIPPED' || r.status === 'NEEDS_RESEARCH' ? 'skipped' : 'done';
@@ -1301,24 +1355,34 @@ export function isAutoSendCampaign(campaign: { status: string; aiOverrides: unkn
 }
 
 /** Research for an automatic-sending prospect: the site (reused when recent) and the open web. */
-async function ensureUnattendedResearch(workspaceId: string, campaign: { id: string; maxAiCostPerLeadUsd: Prisma.Decimal | null }, leadId: string) {
+async function ensureUnattendedResearch(workspaceId: string, campaign: { id: string; maxAiCostPerLeadUsd: Prisma.Decimal | null }, leadId: string, drafting = false) {
   const recentSite = await db().researchReport.count({ where: { workspaceId, leadId, researchDepth: { not: WEB_AGENT_DEPTH }, status: 'COMPLETED', completedAt: { gte: new Date(Date.now() - 7 * 86_400_000) } } });
   if (!recentSite) {
-    try { await runResearch(workspaceId, { leadId, campaignId: campaign.id, autonomous: true }); }
+    try { await runResearch(workspaceId, { leadId, campaignId: campaign.id, autonomous: true, drafting }); }
     catch (error) {
       if (isRetryableAiPause(error)) throw error;
       logger.warn({ workspaceId, leadId, code: (error as AppError).code }, 'site research unavailable; continuing');
     }
   }
-  await runWebResearchStage(workspaceId, campaign, leadId);
+  if (drafting) {
+    const lead = await db().lead.findFirst({ where: { workspaceId, id: leadId }, include: { company: true } });
+    if (!lead) return;
+    const { snapshot } = await effectiveSnapshot(workspaceId, await loadCampaign(workspaceId, campaign.id));
+    const evidence = await evidenceForLead(workspaceId, lead, resolveFromSnapshot(snapshot, null, null).research, undefined, { drafting: true });
+    if (evidence.claims.some(claim => ['content', 'news', 'events', 'event', 'recent_signal'].includes(claim.category))) return;
+  }
+  await runWebResearchStage(workspaceId, campaign, leadId, drafting);
 }
 
 /** A fresh open-web research report is reused for a week; a provider without web search is skipped, not failed. */
-async function runWebResearchStage(workspaceId: string, campaign: { id: string; maxAiCostPerLeadUsd: Prisma.Decimal | null }, leadId: string) {
-  const fresh = await db().researchReport.count({ where: { workspaceId, leadId, researchDepth: WEB_AGENT_DEPTH, status: 'COMPLETED', completedAt: { gte: new Date(Date.now() - 7 * 86_400_000) } } });
+async function runWebResearchStage(workspaceId: string, campaign: { id: string; maxAiCostPerLeadUsd: Prisma.Decimal | null }, leadId: string, drafting = false) {
+  const fresh = await db().researchReport.count({ where: { workspaceId, leadId, researchDepth: WEB_AGENT_DEPTH, status: 'COMPLETED',
+    ...(drafting ? { OR: [{ coverage: { path: ['researchOutcome'], equals: Prisma.JsonNull } },
+      { coverage: { path: ['webAgent', 'draftCollectionVersion'], equals: 1 } }] } : {}),
+    completedAt: { gte: new Date(Date.now() - 7 * 86_400_000) } } });
   if (fresh) return;
   try {
-    await webResearchLead(workspaceId, leadId, { campaignId: campaign.id, autonomous: true,
+    await webResearchLead(workspaceId, leadId, { campaignId: campaign.id, autonomous: true, drafting,
       maxLeadCostUsd: campaign.maxAiCostPerLeadUsd !== null ? Number(campaign.maxAiCostPerLeadUsd) : null });
   } catch (error) {
     if (isRetryableAiPause(error)) throw error;
@@ -1426,7 +1490,8 @@ async function bump(batchId: string, field: 'done' | 'failed' | 'skipped', cost:
 /** Called by the worker when a batch job exhausted its retries. */
 export async function markBatchLeadFailed(workspaceId: string, data: { campaignId: string; leadId: string; stepIds: string[]; batchId: string }, error: string) {
   for (const stepId of data.stepIds) {
-    const r = await db().leadPersonalization.updateMany({ where: { workspaceId, campaignId: data.campaignId, leadId: data.leadId, stepId, batchId: data.batchId, status: { in: ['QUEUED', 'GENERATING'] } }, data: { status: 'FAILED', error: error.slice(0, 1000) } });
+    const r = await db().leadPersonalization.updateMany({ where: { workspaceId, campaignId: data.campaignId, leadId: data.leadId, stepId, batchId: data.batchId, status: { in: ['QUEUED', 'GENERATING'] } }, data: { status: 'FAILED', error: error.slice(0, 1000),
+      subject: null, openingLine: null, body: null, cta: null, qualityPassed: false } });
     if (r.count) await bump(data.batchId, 'failed', 0);
   }
 }
@@ -1470,7 +1535,7 @@ export async function promptPreview(workspaceId: string, campaignId: string, lea
   const campaign = await loadCampaign(workspaceId, campaignId);
   const lead = await db().lead.findFirst({ where: { id: leadId, workspaceId }, include: { company: true } });
   if (!lead) throw NotFound('Lead');
-  const ctx = await buildContext(workspaceId, campaign, lead, stepId);
+  const ctx = await buildContext(workspaceId, campaign, lead, stepId, false, true);
   return {
     frozenConfig: ctx.frozen, configHash: ctx.hash, variant: ctx.variant.label,
     resolved: { writing: ctx.resolved.writing, writingSources: ctx.resolved.writingSources, research: ctx.resolved.research, blocks: ctx.resolved.blocks },

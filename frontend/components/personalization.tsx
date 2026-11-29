@@ -10,13 +10,6 @@ import { fmtDate, fullName } from '@/lib/format';
 import { Badge, Button, Card, Checkbox, ConfirmButton, Empty, Field, Input, Modal, Notice, Pagination, QueryView, Select, Table, Textarea } from '@/components/ui';
 
 const STATUS_COLOR: Record<string, any> = { APPROVED: 'green', GENERATED: 'blue', BLOCKED: 'red', FAILED: 'red', NEEDS_RESEARCH: 'yellow', SKIPPED: 'gray', QUEUED: 'gray', GENERATING: 'blue', REJECTED: 'gray' };
-const RESEARCH_LABELS: Record<string, string> = {
-  FAILED: 'Research Failed',
-  AWAITING_REVIEW: 'Claims Awaiting Review',
-  INSUFFICIENT: 'Insufficient Approved Evidence',
-  READY: 'Ready for Draft Generation',
-};
-
 const lines = (s: string) => s.split('\n').map((x) => x.trim()).filter(Boolean);
 const usd = (n: number | string | null | undefined) => `$${Number(n ?? 0).toFixed(4)}`;
 const INHERIT = { value: '', label: '— inherit —' };
@@ -60,9 +53,9 @@ export function ScoreBox({ score, explanation }: { score: number | null; explana
 export function CampaignAiPanel({ campaign }: { campaign: any }) {
   return (
     <div className="space-y-4">
-      <CampaignAiSettings campaign={campaign} />
-      <Generation campaign={campaign} />
       <PersonalizationTable campaign={campaign} />
+      <Generation campaign={campaign} />
+      <CampaignAiSettings campaign={campaign} />
     </div>
   );
 }
@@ -116,7 +109,7 @@ function CampaignAiSettings({ campaign }: { campaign: any }) {
   return (
     <div className="space-y-4">
     <Card title="Approved EMN services" actions={<Button loading={saveServices.isPending} onClick={() => saveServices.mutate()}>Save services</Button>}>
-      <Notice>Select the approved services this campaign is allowed to offer. The AI is held if it cannot support an exact selected service with prospect evidence. A preferred service is used as the primary match.</Notice>
+      <Notice>Choose which approved services this campaign can offer. Draft preparation can use the approved workspace catalog when no services are selected.</Notice>
       <div className="mt-3 space-y-2">{(serviceCatalog.data ?? []).flatMap((svc: any) => (svc.versions ?? []).filter((v: any) => v.status === 'APPROVED').map((v: any) => {
         const selected = services.some((x) => x.serviceVersionId === v.id);
         return <div key={v.id} className="flex flex-wrap items-center justify-between gap-3 rounded border border-slate-200 p-2"><Checkbox label={`${svc.name} · v${v.version}`} checked={selected} onChange={(checked) => setServices((cur) => checked ? [...cur, { serviceVersionId: v.id, isPreferred: cur.length === 0 }] : cur.filter((x) => x.serviceVersionId !== v.id))} /><span className="text-xs text-slate-500">{v.description}</span>{selected && <Select aria-label={`Preferred service ${svc.name}`} value={services.find((x) => x.serviceVersionId === v.id)?.isPreferred ? v.id : ''} onChange={(e) => setServices((cur) => cur.map((x) => ({ ...x, isPreferred: x.serviceVersionId === e.target.value })))} options={[{ value: '', label: 'Alternative' }, { value: v.id, label: 'Preferred' }]} />}</div>;
@@ -142,7 +135,7 @@ function CampaignAiSettings({ campaign }: { campaign: any }) {
         <Field label="Maximum evidence age (days)" hint="Evidence older than this is excluded"><Input type="number" min={1} max={3650} value={f.maxEvidenceAgeDays} onChange={(e) => set('maxEvidenceAgeDays', e.target.value)} /></Field>
         <Field label="Extra words to avoid (one per line)"><Textarea rows={3} value={f.avoid} onChange={(e) => set('avoid', e.target.value)} /></Field>
         <Field label="Extra claims AI must never make (one per line)"><Textarea rows={3} value={f.forbidden} onChange={(e) => set('forbidden', e.target.value)} /></Field>
-        <Field label="If research is missing"><Select value={f.onMissing} onChange={(e) => set('onMissing', e.target.value)} options={[INHERIT, { value: 'hold_for_research', label: 'Hold until researched' }, { value: 'use_role_and_company_only', label: 'Simple honest email (role + company only)' }, { value: 'skip_lead', label: 'Skip the lead' }]} /></Field>
+        <Field label="Delivery policy for missing research"><Select value={f.onMissing} onChange={(e) => set('onMissing', e.target.value)} options={[INHERIT, { value: 'hold_for_research', label: 'Hold until researched' }, { value: 'use_role_and_company_only', label: 'Simple honest email (role + company only)' }, { value: 'skip_lead', label: 'Skip the lead' }]} /></Field>
       </div>
       <div className="mt-3 grid gap-3 md:grid-cols-2">
         <Field label="Campaign objective"><Input value={f.objective} onChange={(e) => set('objective', e.target.value)} placeholder="Start conversations about an approved service" /></Field>
@@ -172,13 +165,12 @@ function Generation({ campaign }: { campaign: any }) {
   const body = () => ({ stepIds: opts.stepIds.length ? opts.stepIds : undefined, force: opts.force, onlyMissing: opts.onlyMissing, maxCostUsd: opts.maxCostUsd === '' ? null : Number(opts.maxCostUsd) });
   const estimate = useWsMutation(() => ({ path: `/campaigns/${campaign.id}/personalizations/estimate`, body: body() }), { invalidate: false, onSuccess: (r: any) => setEst(r) });
   const start = useWsMutation(() => ({ path: `/campaigns/${campaign.id}/personalizations/batches`, body: body() }), { success: (r: any) => `Queued ${r.generations} generation(s)`, onSuccess: () => setEst(null) });
-  const research = useWsMutation(() => ({ path: `/campaigns/${campaign.id}/personalizations/research-missing`, body: { maxAgeDays: 90 } }), { success: (r: any) => `Research queued for ${r.queued} lead(s)` });
   const retry = useWsMutation(() => ({ path: `/campaigns/${campaign.id}/personalizations/retry-failed`, body: {} }), { success: 'Failed generations re-queued' });
   const batches = useWsQuery<any[]>(`/campaigns/${campaign.id}/personalizations/batches`, { refetchInterval: 5000 });
   const cancel = useWsMutation<string>((id) => ({ path: `/personalization-batches/${id}/cancel`, body: {} }), { success: 'Batch cancelled' });
   if (!aiSteps.length) return <Notice>No step uses AI personalization. Set a step to “AI writes full email” or “AI first line” in the sequence builder.</Notice>;
   return (
-    <Card title="Bulk generation" actions={<><Button variant="secondary" loading={research.isPending} onClick={() => research.mutate()}>Research leads without evidence</Button><Button variant="secondary" loading={retry.isPending} onClick={() => retry.mutate()}>Retry failed</Button></>}>
+    <Card title="Bulk draft generation" actions={<Button variant="secondary" loading={retry.isPending} onClick={() => retry.mutate()}>Retry failed drafts</Button>}>
       <div className="grid gap-3 md:grid-cols-4">
         <Field label="Steps"><div className="space-y-1">{aiSteps.map((s: any) => <Checkbox key={s.id} label={`Step ${s.order}`} checked={opts.stepIds.includes(s.id)} onChange={(v) => setOpts({ ...opts, stepIds: v ? [...opts.stepIds, s.id] : opts.stepIds.filter((x) => x !== s.id) })} />)}<span className="text-xs text-slate-500">none selected = all AI steps</span></div></Field>
         <div className="space-y-2 pt-6"><Checkbox label="Only leads without a draft" checked={opts.onlyMissing} onChange={(v) => setOpts({ ...opts, onlyMissing: v })} /><Checkbox label="Force (also regenerate approved / manually edited)" checked={opts.force} onChange={(v) => setOpts({ ...opts, force: v })} /></div>
@@ -198,12 +190,13 @@ function Generation({ campaign }: { campaign: any }) {
 
 function PersonalizationTable({ campaign }: { campaign: any }) {
   const [filter, setFilter] = useState({ status: '', stepId: '', q: '', page: 1 });
+  const showSendApproval = ['APPROVED', 'RUNNING', 'PAUSED'].includes(campaign.status);
   const [selected, setSelected] = useState<string[]>([]);
   const [open, setOpen] = useState<string | null>(null);
   const q = useWsQuery<Paged<any> & { summary: any }>(`/campaigns/${campaign.id}/personalizations${qs({ ...filter, pageSize: 50 })}`, { refetchInterval: 8000 });
   const approve = useWsMutation(() => ({ path: '/personalizations/approve', body: { ids: selected } }), { success: (r: any) => `Approved ${r.approved}${r.refused?.length ? `, ${r.refused.length} refused (failing checks)` : ''}`, onSuccess: () => setSelected([]) });
   return (
-    <Card title="Every recipient's generated sequence" actions={<Button disabled={!selected.length} loading={approve.isPending} onClick={() => approve.mutate()}>Approve selected ({selected.length})</Button>}>
+    <Card title="Every recipient's generated sequence" actions={showSendApproval && <Button disabled={!selected.length} loading={approve.isPending} onClick={() => approve.mutate()}>Approve for sending ({selected.length})</Button>}>
       <div className="mb-3 flex flex-wrap gap-2">
         <Input placeholder="Search lead" value={filter.q} onChange={(e) => setFilter({ ...filter, q: e.target.value, page: 1 })} className="w-56" />
         <Select value={filter.status} onChange={(e) => setFilter({ ...filter, status: e.target.value, page: 1 })} options={[{ value: '', label: 'All statuses' }, ...o(['GENERATED', 'BLOCKED', 'APPROVED', 'NEEDS_RESEARCH', 'FAILED', 'SKIPPED', 'QUEUED', 'REJECTED'])]} className="w-48" />
@@ -213,13 +206,13 @@ function PersonalizationTable({ campaign }: { campaign: any }) {
         {(d) => (
           <>
             <p className="mb-2 text-xs text-slate-500">{Object.entries(d.summary.byStatus).map(([k, v]) => `${k}: ${v}`).join(' · ')} · AI cost so far {usd(d.summary.aiCostUsd)}</p>
-            <Table head={['', 'Lead', 'Step', 'Status', 'Score', 'Opening', 'Warnings', 'Cost', '']}>
+            <Table head={[...(showSendApproval ? [''] : []), 'Lead', 'Step', 'Status', 'Score', 'Opening', 'Warnings', 'Cost', '']}>
               {d.data.map((r: any) => (
                 <tr key={r.id}>
-                  <td><input type="checkbox" disabled={!r.qualityPassed || r.status === 'APPROVED'} checked={selected.includes(r.id)} onChange={(e) => setSelected(e.target.checked ? [...selected, r.id] : selected.filter((x) => x !== r.id))} /></td>
+                  {showSendApproval && <td><input aria-label="Select draft for sending approval" type="checkbox" disabled={!r.qualityPassed || r.status === 'APPROVED'} checked={selected.includes(r.id)} onChange={(e) => setSelected(e.target.checked ? [...selected, r.id] : selected.filter((x) => x !== r.id))} /></td>}
                   <td>{fullName(r.lead) || r.lead.email}<div className="text-xs text-slate-500">{r.lead.title}{r.lead.company?.name ? ` · ${r.lead.company.name}` : ''}</div></td>
                   <td>{r.step.order}{r.variant ? r.variant.label : ''}</td>
-                  <td><Badge color={STATUS_COLOR[r.status]}>{r.status}</Badge>{r.status === 'GENERATED' && <div className="text-xs">Draft Generated</div>}{r.draftScope ? <div className="text-xs">{r.draftScope === 'READY_COMPANY' ? 'Company-level evidence' : 'Person-level evidence'}</div> : r.research && <div className="text-xs">{RESEARCH_LABELS[r.research.status]}</div>}{r.manuallyEdited && <div className="text-xs">edited</div>}</td>
+                  <td><Badge color={STATUS_COLOR[r.status]}>{r.status}</Badge>{r.status === 'GENERATED' && <div className="text-xs">Draft Generated</div>}{r.draftScope ? <div className="text-xs">{r.draftScope === 'READY_COMPANY' ? 'Company-level draft' : 'Person-level draft'}</div> : r.status === 'NEEDS_RESEARCH' && <div className="text-xs">More context needed</div>}{r.manuallyEdited && <div className="text-xs">edited</div>}</td>
                   <td>{r.score ?? '—'}</td>
                   <td className="max-w-xs truncate text-xs">{r.openingLine ?? r.error ?? ''}</td>
                   <td className="text-xs">{r.warnings.length ? <span title={r.warnings.join('\n')}>{r.warnings.length}</span> : '—'}</td>
@@ -248,7 +241,7 @@ export function LeadReviewModal({ campaignId, leadId, onClose }: { campaignId: s
   const [instr, setInstr] = useState<string | null>(null);
   const saveInstr = useWsMutation(() => ({ path: `/leads/${leadId}/ai-instructions`, method: 'PUT', body: { aiInstructions: instr } }), { success: 'Prospect instructions saved' });
   return (
-    <Modal open wide title="Recipient review" onClose={onClose}>
+    <Modal open wide title="Prospect draft" onClose={onClose}>
       <QueryView q={q}>
         {(d) => {
           const latest = d.research.reports[0];
@@ -274,10 +267,6 @@ export function LeadReviewModal({ campaignId, leadId, onClose }: { campaignId: s
               {autonomousDraft?.scoreExplanation?.draftScope && <Badge>{autonomousDraft.scoreExplanation.draftScope === 'READY_COMPANY' ? 'Company-level draft' : 'Person-level draft'}</Badge>}
               <span>ICP score {autonomousDecision?.score ?? d.lead.currentScore ?? 'unavailable'}</span>
             </div>
-            {(d.qualification && !d.qualification.qualified || d.identity && !d.identity.verified) && <Notice kind="warning">
-              {d.identity && !d.identity.verified && autonomousDraft?.scoreExplanation?.draftScope !== 'READY_PERSON' && <div>{d.identity.reason}</div>}
-              {!autonomousDecision && d.qualification && !d.qualification.qualified && <div>{d.qualification.reason}</div>}
-            </Notice>}
             <div className="flex flex-wrap items-center gap-3">
               <Button variant="secondary" loading={research.isPending} onClick={() => research.mutate(failed && latest.leadId === leadId ? latest.id : undefined)}>{failed ? 'Retry research' : 'Research this prospect'}</Button>
               {d.lead.qualificationReview !== 'DISQUALIFIED' && <Button variant="secondary" loading={exclude.isPending} onClick={() => {
@@ -290,14 +279,6 @@ export function LeadReviewModal({ campaignId, leadId, onClose }: { campaignId: s
               <strong>Automated evidence assessment</strong>
               <div>{machineEvidence} source-verified observations · {readiness?.approved ?? 0} human-supported claims</div>
               <div>Draft QA and sending authorization are separate.</div>
-            </Notice>}
-            {readiness && !autonomousDraft && <Notice kind={failed ? 'danger' : 'info'}>
-              <strong>{RESEARCH_LABELS[readiness.status]}</strong>
-              <div>{readiness.approved} eligible approved claims · {readiness.minimum} required · {readiness.pending} pending review</div>
-              {readiness.status === 'READY' && d.personalizations.some((row: any) => row.status === 'NEEDS_RESEARCH')
-                && <div>Close Review and select Run preparation again to generate drafts.</div>}
-              {readiness.pending > 0 && readiness.status !== 'READY' && !autonomousDraft
-                && <div>Review the claims in the research report. Once enough claims are supported, run preparation again.</div>}
             </Notice>}
             {latest && (failed || latest.extractionAttempts.length > 0) && (
               <Card title={failed ? 'Research failed' : 'Extraction diagnostics'}>
@@ -312,19 +293,19 @@ export function LeadReviewModal({ campaignId, leadId, onClose }: { campaignId: s
                 <Link className="text-sm underline" href={`/w/${ws}/research/${latest.id}`}>Open research report</Link>
               </Card>
             )}
-            {d.research.pendingClaims.length > 0 && <Card title={`Claims awaiting review (${d.research.pendingClaims.length})`}>
+            {d.research.pendingClaims.length > 0 && <Card title={`Unreviewed observations (${d.research.pendingClaims.length})`}>
               <ul className="space-y-2 text-sm">{d.research.pendingClaims.map((claim: any) => (
-                <li key={claim.id}><p>{claim.text}</p><Link className="underline" href={`/w/${ws}/research/${claim.reportId}`}>Review claim in research report</Link></li>
+                <li key={claim.id}><p>{claim.text}</p><Link className="underline" href={`/w/${ws}/research/${claim.reportId}`}>Open source in research report</Link></li>
               ))}</ul>
             </Card>}
             <Card title={`Research used (${d.research.claims.length} evidence-backed claims${d.research.excludedByRules ? `, ${d.research.excludedByRules} excluded by research rules` : ''})`}>
-              {d.research.claims.length === 0 ? <Notice kind="warning">No approved evidence is available for personalization.</Notice> : (
+              {d.research.claims.length === 0 ? <Notice kind="warning">No collected evidence is available. Drafting can still use the supplied profile when it supports a specific opportunity.</Notice> : (
                 <ul className="space-y-2 text-sm">{d.research.claims.map((c: any) => <li key={c.id}><b>{c.text}</b><div className="text-xs text-slate-500">“{c.quote}” — <a className="underline" href={c.url} target="_blank" rel="noreferrer noopener">{c.title ?? c.url}</a> · {c.sourceType} · retrieved {fmtDate(c.fetchedAt)} · confidence {Math.round(c.confidence * 100)}%</div></li>)}</ul>
               )}
             </Card>
             <Field label="Instructions for this prospect only (applied last)"><Textarea rows={2} value={instr ?? d.lead.aiInstructions ?? ''} onChange={(e) => setInstr(e.target.value)} placeholder="e.g. We met at the Jaipur founders meetup — mention it." /></Field>
             {instr !== null && <Button variant="secondary" loading={saveInstr.isPending} onClick={() => saveInstr.mutate()}>Save prospect instructions</Button>}
-            {d.steps.filter((s: any) => s.personalizationMode !== 'TEMPLATE_ONLY').map((s: any) => <StepReview key={s.id} campaignId={campaignId} leadId={leadId} step={s} row={d.personalizations.find((p: any) => p.stepId === s.id)} />)}
+            {d.steps.filter((s: any) => s.personalizationMode !== 'TEMPLATE_ONLY').map((s: any) => <StepReview key={s.id} campaignId={campaignId} leadId={leadId} step={s} showSendApproval={['APPROVED', 'RUNNING', 'PAUSED'].includes(d.campaignStatus)} row={d.personalizations.find((p: any) => p.stepId === s.id)} />)}
           </div>
           );
         }}
@@ -333,7 +314,7 @@ export function LeadReviewModal({ campaignId, leadId, onClose }: { campaignId: s
   );
 }
 
-function StepReview({ campaignId, leadId, step, row }: { campaignId: string; leadId: string; step: any; row: any }) {
+function StepReview({ campaignId, leadId, step, row, showSendApproval }: { campaignId: string; leadId: string; step: any; row: any; showSendApproval: boolean }) {
   const [edit, setEdit] = useState<any>(null);
   const [note, setNote] = useState('');
   const [compare, setCompare] = useState(false);
@@ -344,7 +325,7 @@ function StepReview({ campaignId, leadId, step, row }: { campaignId: string; lea
   const variants = useWsMutation(() => ({ path: `/personalizations/${row.id}/variants`, body: {} }), { success: 'Alternatives generated for review' });
   const selectVariant = useWsMutation<string>((selectionId) => ({
     path: `/personalizations/${row.id}/variants/select`, body: { selectionId, revision: row.revision },
-  }), { success: 'Alternative selected. Approval is still required.' });
+  }), { success: 'Draft alternative saved.' });
   const save = useWsMutation(() => ({ path: `/personalizations/${row.id}`, method: 'PATCH', body: { ...edit, rerunFactCheck: true } }), { success: (r: any) => `Saved (revision ${r.revision}, ${r.status})`, onSuccess: () => setEdit(null) });
   const approve = useWsMutation(() => ({ path: '/personalizations/approve', body: { ids: [row.id] } }), { success: 'Approved' });
   const reject = useWsMutation(() => ({ path: `/personalizations/${row.id}/reject`, body: { reason: rejectReason || rejectReasonCode.replaceAll('_', ' ').toLowerCase(), reasonCode: rejectReasonCode } }), { success: 'Rejected' });
@@ -369,7 +350,7 @@ function StepReview({ campaignId, leadId, step, row }: { campaignId: string; lea
           </div>
           <div className="space-y-2">
             {row.scoreExplanation?.draftScope && <p className="text-xs text-slate-600">
-              {row.scoreExplanation.draftScope === 'READY_COMPANY' ? 'Company-level evidence' : 'Person-level evidence'} · {row.qualityPassed ? 'Automated QA passed' : 'Automated QA pending or blocked'}
+              {row.scoreExplanation.draftScope === 'READY_COMPANY' ? 'Company-level draft' : 'Person-level draft'} · {row.qualityPassed ? 'Automated QA passed' : 'Automated QA pending or blocked'}
             </p>}
             {row.scoreExplanation?.rewriteAttempted && <p className="text-xs text-slate-600">One rewrite attempted · {row.scoreExplanation.decision === 'PASS' ? 'passed evaluation' : 'held for review'}</p>}
             <CheckList quality={row.quality} /><ScoreBox score={row.score} explanation={row.scoreExplanation} />
@@ -388,7 +369,7 @@ function StepReview({ campaignId, leadId, step, row }: { campaignId: string; lea
       )}
       <div className="mt-3 flex flex-wrap items-end gap-2">
         {row?.body && !edit && <Button variant="secondary" onClick={() => setEdit({ subject: row.subject, openingLine: row.openingLine, body: row.body, feedbackScope: 'CAMPAIGN', feedbackNote: '' })}>Edit</Button>}
-        {row && ['GENERATED', 'BLOCKED'].includes(row.status) && <Button disabled={!row.qualityPassed} loading={approve.isPending} onClick={() => approve.mutate()} title={row.qualityPassed ? '' : 'Fix failing checks first'}>Approve</Button>}
+        {showSendApproval && row && ['GENERATED', 'BLOCKED'].includes(row.status) && <Button disabled={!row.qualityPassed} loading={approve.isPending} onClick={() => approve.mutate()} title={row.qualityPassed ? '' : 'Fix failing checks first'}>Approve for sending</Button>}
         {row?.status === 'APPROVED' && <Button variant="secondary" loading={promote.isPending} onClick={() => promote.mutate()}>Add as approved example</Button>}
         {row && ['GENERATED', 'BLOCKED', 'APPROVED'].includes(row.status) && <><Select aria-label="Rejection reason" value={rejectReasonCode} onChange={(e) => setRejectReasonCode(e.target.value)} options={REJECTION_REASONS.map((x) => ({ value: x, label: x.replaceAll('_', ' ').toLowerCase() }))} /><Input className="w-56" placeholder="Optional rejection details" value={rejectReason} onChange={(e) => setRejectReason(e.target.value)} maxLength={500} /></>}
         {row && ['GENERATED', 'BLOCKED', 'APPROVED'].includes(row.status) && <Button variant="ghost" onClick={() => reject.mutate()}>Reject</Button>}

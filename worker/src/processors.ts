@@ -201,11 +201,17 @@ export const HANDLERS: Record<QueueName, Record<string, Handler>> = {
           logger.warn({ batchId: d.batchId, leadId: d.leadId, delayMs: delay }, 'subscription usage limit reached; preparation will resume after the reset');
           return { waiting: 'subscription usage limit', delayMs: delay };
         }
-        if (isOutputLimitFailure(e) || j.attemptsMade + 1 >= (j.opts.attempts ?? 1)) await personalization.markBatchLeadFailed(s(j.data.workspaceId), d, (e as Error).message);
+        if (isOutputLimitFailure(e) || j.attemptsMade + 1 >= (j.opts.attempts ?? 1)) {
+          const code = (e as { code?: string }).code;
+          const reason = code === 'P2002' || code === 'P2025'
+            ? 'The draft could not be saved after retries. Retry failed drafts to try again.'
+            : (e as Error).message;
+          await personalization.markBatchLeadFailed(s(j.data.workspaceId), d, reason);
+        }
         throw e;
       }
     },
-    'personalize.single': async (j) => personalization.generateForLead(s(j.data.workspaceId), s(j.data.campaignId), s(j.data.leadId), s(j.data.stepId), {}),
+    'personalize.single': async (j) => personalization.generateForLead(s(j.data.workspaceId), s(j.data.campaignId), s(j.data.leadId), s(j.data.stepId), { delivery: j.data.delivery === true }),
   },
   [QUEUES.privacy]: {
     'privacy.export': async (j) => ops.processPrivacyRequest(s(j.data.workspaceId), s(j.data.requestId)),

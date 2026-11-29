@@ -279,7 +279,7 @@ export async function activeDocuments(workspaceId: string) {
 }
 
 /** Live configuration for a campaign (what a new approval would freeze). */
-export async function buildSnapshot(workspaceId: string, campaignId: string): Promise<AiSnapshot> {
+export async function buildSnapshot(workspaceId: string, campaignId: string, draftCatalog = false): Promise<AiSnapshot> {
   const c = await db().campaign.findFirst({ where: { id: campaignId, workspaceId }, include: { aiProfile: true, icp: true } });
   if (!c) throw NotFound('Campaign');
   const [knowledge, writing, research, documents, outreachRules, outreachExamples] = await Promise.all([
@@ -292,11 +292,24 @@ export async function buildSnapshot(workspaceId: string, campaignId: string): Pr
     const v = await db().promptProfileVersion.findUnique({ where: { id: c.aiProfile.activeVersionId } });
     if (v) profile = { id: c.aiProfile.id, name: c.aiProfile.name, versionId: v.id, version: v.version, instructions: v.instructions, settings: WritingOverridesSchema.parse(v.settings ?? {}) };
   }
-  const selectedServices = await db().campaignServiceSelection.findMany({
-    where: { workspaceId, campaignId, serviceVersion: { status: 'APPROVED', OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }], service: { isArchived: false } } },
+  const now = new Date();
+  const activeService = { status: 'APPROVED', OR: [{ expiresAt: null }, { expiresAt: { gt: now } }], service: { isArchived: false } } satisfies Prisma.BusinessServiceVersionWhereInput;
+  const serviceDetails = {
+    service: { select: { id: true, name: true } },
+    proof: { where: { status: 'APPROVED_FOR_USE', permittedUse: true, OR: [{ reviewDueAt: null }, { reviewDueAt: { gt: now } }] },
+      select: { id: true, claim: true, description: true, sourceUrl: true, sourceType: true, verificationMethod: true } },
+  } satisfies Prisma.BusinessServiceVersionInclude;
+  const selections = await db().campaignServiceSelection.findMany({
+    where: { workspaceId, campaignId },
     orderBy: [{ isPreferred: 'desc' }, { createdAt: 'asc' }],
-    include: { serviceVersion: { include: { service: { select: { id: true, name: true } }, proof: { where: { status: 'APPROVED_FOR_USE', permittedUse: true, OR: [{ reviewDueAt: null }, { reviewDueAt: { gt: new Date() } }] }, select: { id: true, claim: true, description: true, sourceUrl: true, sourceType: true, verificationMethod: true } } } } },
+    include: { serviceVersion: { include: { ...serviceDetails, service: { select: { id: true, name: true, isArchived: true } } } } },
   });
+  const selectedServices = selections.length || !draftCatalog
+    ? selections.filter(({ serviceVersion: version }) => version.status === 'APPROVED' && !version.service.isArchived && (!version.expiresAt || version.expiresAt > now))
+    : (await db().businessServiceVersion.findMany({
+        where: { workspaceId, ...activeService }, include: serviceDetails,
+        orderBy: [{ serviceId: 'asc' }, { version: 'desc' }], distinct: ['serviceId'],
+      })).map(serviceVersion => ({ serviceVersionId: serviceVersion.id, isPreferred: false, serviceVersion }));
   return {
     takenAt: new Date().toISOString(),
     qualityPolicyVersion: QUALITY_POLICY_VERSION,
@@ -312,7 +325,7 @@ export async function buildSnapshot(workspaceId: string, campaignId: string): Pr
  * campaign is approved/running/paused (so later prompt or setting edits never silently rewrite it),
  * otherwise the live configuration.
  */
-export async function effectiveSnapshot(workspaceId: string, campaign: { id: string; status: string; aiConfigSnapshot: unknown }): Promise<{ snapshot: AiSnapshot; frozen: boolean }> {
+export async function effectiveSnapshot(workspaceId: string, campaign: { id: string; status: string; aiConfigSnapshot: unknown }, draftCatalog = false): Promise<{ snapshot: AiSnapshot; frozen: boolean }> {
   if (['APPROVED', 'RUNNING', 'PAUSED'].includes(campaign.status) && campaign.aiConfigSnapshot && typeof campaign.aiConfigSnapshot === 'object') {
     const snapshot = campaign.aiConfigSnapshot as AiSnapshot;
     if (snapshot.qualityPolicyVersion !== QUALITY_POLICY_VERSION) throw new AppError('CAMPAIGN_INVALID', 'The approved campaign uses an outdated or missing quality policy version; reapprove it before generating content', 409, { reasonCode: 'QUALITY_POLICY_SNAPSHOT_STALE', expected: QUALITY_POLICY_VERSION, actual: snapshot.qualityPolicyVersion ?? null });
@@ -328,7 +341,7 @@ export async function effectiveSnapshot(workspaceId: string, campaign: { id: str
     }
     return { snapshot: { ...snapshot, selectedServices }, frozen: true };
   }
-  return { snapshot: await buildSnapshot(workspaceId, campaign.id), frozen: false };
+  return { snapshot: await buildSnapshot(workspaceId, campaign.id, draftCatalog), frozen: false };
 }
 
 export function resolveFromSnapshot(s: AiSnapshot, step: { order: number; aiInstructions: string | null } | null, variant: { label: string; aiInstructions: string | null } | null, prospect?: { aiInstructions: string | null } | null): ResolvedConfig {

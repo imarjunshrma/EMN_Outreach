@@ -19,7 +19,7 @@ import { getAuth, markNeedsReauth } from './accounts.js';
 import { readSettings, unsubscribeToken } from './workspace.js';
 import { factCheck, generateEmail, leadVars } from './intelligence.js';
 import { emitEvent } from './automation.js';
-import { variantSeedFor, contentHashOf, createBatch, cancelPreparationBatches, WAITING_MARKER } from './personalization.js';
+import { variantSeedFor, contentHashOf, createBatch, cancelPreparationBatches, isAutoSendCampaign, WAITING_MARKER } from './personalization.js';
 import { buildSnapshot } from './ai-studio.js';
 import { CampaignAiOverridesSchema } from '../../../shared/src/ai-studio.js';
 import { captureCampaignTaskExecution } from './ai.js';
@@ -310,7 +310,7 @@ async function assertHash(workspaceId: string, id: string) {
 }
 
 /** Preparation uses the personalization queue and never enrolls a prospect or schedules delivery. */
-export async function activatePreparation(workspaceId: string, id: string, actor: Actor, autonomous = false, afterLeadId?: string, previousBatchId?: string) {
+export async function activatePreparation(workspaceId: string, id: string, actor: Actor, autonomous = true, afterLeadId?: string, previousBatchId?: string) {
   const release = await acquireLock(`campaign:prepare:${id}`, 300_000);
   if (!release) throw new AppError('CONFLICT', 'Campaign preparation is already being queued', 409);
   try {
@@ -724,10 +724,20 @@ export async function prepareOutbound(workspaceId: string, outboundId: string) {
       return { status: 'AWAITING_REVALIDATION' };
     }
     if (!p || p.status !== 'APPROVED' || !p.body || p.approvedContentHash !== contentHashOf(p)) {
-      if (!p || ['FAILED', 'QUEUED', 'REJECTED'].includes(p.status) && !p.manuallyEdited) {
-        await enqueue(QUEUES.personalize, 'personalize.single', { workspaceId, campaignId: o.campaignId, leadId: lead.id, stepId: o.stepId }, { jobId: `pz-single-${o.id}-${p?.revision ?? 0}-${p?.status ?? 'new'}-${Math.floor(Date.now() / 3_600_000)}`, attempts: 3, backoff: { type: 'exponential', delay: 30_000 } });
+      const waiting = await db().outboundEmail.updateMany({ where: { id: o.id, status: 'PENDING' },
+        data: { status: 'AWAITING_APPROVAL', approvalStatus: 'PENDING', lastError: WAITING_MARKER } });
+      if (!waiting.count) return { skipped: true };
+      const autoSend = isAutoSendCampaign(o.campaign);
+      const frozenDraft = p?.status === 'BLOCKED' && p.error?.startsWith('Campaign configuration was frozen');
+      if (!p || (!p.manuallyEdited && (['FAILED', 'QUEUED'].includes(p.status) || (autoSend && frozenDraft)))) {
+        try {
+          await enqueue(QUEUES.personalize, 'personalize.single', { workspaceId, campaignId: o.campaignId, leadId: lead.id, stepId: o.stepId, delivery: true }, { jobId: `pz-single-${o.id}-${p?.revision ?? 0}-${p?.status ?? 'new'}-${Math.floor(Date.now() / 3_600_000)}`, attempts: 3, backoff: { type: 'exponential', delay: 30_000 } });
+        } catch (error) {
+          await db().outboundEmail.updateMany({ where: { id: o.id, status: 'AWAITING_APPROVAL', lastError: WAITING_MARKER },
+            data: { status: 'PENDING', approvalStatus: 'NOT_REQUIRED', lastError: null } });
+          throw error;
+        }
       }
-      await db().outboundEmail.update({ where: { id: o.id }, data: { status: 'AWAITING_APPROVAL', approvalStatus: 'PENDING', lastError: WAITING_MARKER } });
       await publish(workspaceId, 'review.pending', { outboundId: o.id, campaignId: o.campaignId, personalization: true });
       return { status: 'AWAITING_PERSONALIZATION' };
     }

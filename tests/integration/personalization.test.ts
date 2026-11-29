@@ -50,14 +50,15 @@ function honestWriter(extra: (req: StructuredRequest) => Partial<Record<string, 
 
 /** Fact-checker: a sentence is SUPPORTED if it contains a claim text, UNSUPPORTED if it contains a marker of invention. */
 function factChecker(req: StructuredRequest) {
-  const email = req.user.split('</untrusted_content>')[0];
+  const email = /<untrusted_content source="draft">([\s\S]*?)<\/untrusted_content>/.exec(req.user)?.[1] ?? '';
   const claims = [...req.user.matchAll(/- \[([0-9a-f-]{36})\] <untrusted_content source="claim">\n([^\n]+)/g)].map((m) => ({ id: m[1], text: m[2].trim() }));
-  const sentences = email.split(/(?<=[.?!])\s+/).filter((s) => s.trim().length > 3).map((text) => {
+  const sentences = email.split(/\n+|(?<=[.?!])\s+/).map(text => text.trim()).filter(Boolean).map((text) => {
     if (/Series B|award|raised \$/.test(text)) return { text, verdict: 'UNSUPPORTED', claimIds: [], reason: 'not in evidence' };
     const c = claims.find((x) => text.toLowerCase().includes(x.text.toLowerCase().replace(/\.$/, '').slice(0, 30)));
     return c ? { text, verdict: 'SUPPORTED', claimIds: [c.id], reason: 'matches claim' } : { text, verdict: 'GENERIC', claimIds: [], reason: 'generic' };
   });
-  return { sentences };
+  return { sentences, draftRelevance: { targeting: 3, observation: 3, businessAndAudience: 3,
+    opportunity: 3, serviceFit: 3, specificValue: 3, naturalLanguage: 3, reason: 'Synthetic commercial review.' } };
 }
 
 async function addResearch(workspaceId: string, leadId: string, facts: string[]) {
@@ -190,7 +191,7 @@ describe('AI personalization engine', () => {
     ai.on('PERSONALIZATION', honestWriter()).on('FACT_CHECK', factChecker);
     const { campaignId, steps, leads } = await setup(s);
     await db().lead.update({ where: { id: leads[0].id }, data: { status: 'REPLIED' } });
-    const r = await pz.generateForLead(s.workspaceId, campaignId, leads[0].id, steps[1].id);
+    const r = await pz.generateForLead(s.workspaceId, campaignId, leads[0].id, steps[1].id, { delivery: true });
     expect(r.status).toBe('SKIPPED');
     expect(personalizationCalls()).toHaveLength(0);
   });
@@ -245,11 +246,11 @@ describe('AI personalization engine', () => {
     ai.on('PERSONALIZATION', honestWriter()).on('FACT_CHECK', factChecker);
     const { campaignId, steps, leads } = await setup(s, { leads: [{ email: 'noresearch@x-co.com', facts: [] }] });
     // Default rule: hold for research — no AI call at all
-    const held = await pz.generateForLead(s.workspaceId, campaignId, leads[0].id, steps[0].id);
+    const held = await pz.generateForLead(s.workspaceId, campaignId, leads[0].id, steps[0].id, { delivery: true });
     expect(held.status).toBe('NEEDS_RESEARCH');
     expect(personalizationCalls()).toHaveLength(0);
     await studio.saveConfig(s.workspaceId, 'RESEARCH', { onMissing: 'use_role_and_company_only' }, 'v', ACTOR);
-    const r = await pz.generateForLead(s.workspaceId, campaignId, leads[0].id, steps[0].id);
+    const r = await pz.generateForLead(s.workspaceId, campaignId, leads[0].id, steps[0].id, { delivery: true });
     expect(r.status).toBe('BLOCKED');
     expect(personalizationCalls()).toHaveLength(0);
     const p = await db().leadPersonalization.findUniqueOrThrow({ where: { id: r.id! } });

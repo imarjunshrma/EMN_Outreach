@@ -10,6 +10,15 @@ export function isCompanySource(url: string, companyWebsite?: string | null) {
   }
 }
 
+export function draftTargetScope(profile: { firstName?: string | null; lastName?: string | null; title?: string | null; companyName?: string | null },
+  hasCompanyContext: boolean, corroboratedIdentity: boolean) {
+  const nameKey = (value: string) => normalize(value).replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const name = nameKey([profile.firstName, profile.lastName].filter(Boolean).join(' '));
+  const namedContact = profile.firstName?.trim() && profile.title?.trim() &&
+    name !== nameKey(profile.companyName ?? '') && name !== nameKey(profile.title ?? '');
+  return namedContact && (corroboratedIdentity || !hasCompanyContext) ? 'READY_PERSON' : 'READY_COMPANY';
+}
+
 export function assessPreparationEvidence(claim: {
   status: string;
   confidence: number;
@@ -29,11 +38,12 @@ export function assessPreparationEvidence(claim: {
 }
 
 export function uncoveredDraftText(text: string, reviewed: string[]) {
-  const normalizeText = (value: string) => value.normalize('NFKC').replace(/\s+/g, ' ').trim();
+  const normalizeText = (value: string) => value.normalize('NFKC')
+    .replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/\s+/g, ' ').trim();
   const covered = reviewed.map(normalizeText).filter(Boolean);
-  const paragraphs = text.split(/\n+/).map(normalizeText).filter(Boolean);
+  const paragraphs = text.split(/\n+/).map(value => value.trim()).filter(Boolean);
   return paragraphs.filter(paragraph => {
-    let remaining = paragraph;
+    let remaining = normalizeText(paragraph);
     while (remaining) {
       const match = covered.filter(segment => remaining.startsWith(segment))
         .sort((a, b) => b.length - a.length)[0];
@@ -171,17 +181,21 @@ export function assessOpportunity(input: {
   contextClaims?: readonly { quote: string }[];
   approvedServiceIds: ReadonlySet<string>;
   now?: number;
+  draftProfile?: string;
 }): OpportunityAssessment {
   const { analysis, claims } = input;
+  const drafting = input.draftProfile !== undefined;
   const matchIds = analysis.serviceMatchClaimIds;
   const cited = matchIds.filter(id => claims.has(id));
   const linkedFacts = analysis.facts.filter(fact => fact.statement.trim() && cited.includes(fact.claimId));
   const sourceFacts = [...new Set([...cited, ...(analysis.contactTiming?.claimIds ?? []).filter(id => claims.has(id))])]
     .map(claimId => ({ claimId, quote: claims.get(claimId)!.quote }));
   const quotes = sourceFacts.map(fact => fact.quote);
-  const signal: Dimension = !matchIds.length ? { met: false, detail: 'No observable source signal was cited.' }
+  const signal: Dimension = drafting && !matchIds.length && input.draftProfile
+    ? { met: true, detail: 'The opportunity uses supplied prospect context. QA checks the connection.' }
+    : !matchIds.length ? { met: false, detail: 'No observable source signal was cited.' }
     : cited.length !== matchIds.length ? { met: false, detail: 'A cited signal is not an eligible source claim.' }
-    : !linkedFacts.length ? { met: false, detail: 'The cited signal is not stated as a source fact.' }
+    : !drafting && !linkedFacts.length ? { met: false, detail: 'The cited signal is not stated as a source fact.' }
     : { met: true, detail: `Cited source signal: ${quotes[0]}` };
 
   const hypotheses = [analysis.opportunity, analysis.serviceFit, analysis.recommendedApproach, ...analysis.inferences.map(i => i.statement)]
@@ -191,17 +205,18 @@ export function assessOpportunity(input: {
   const sharesSignal = [...tokens(analysis.opportunity ?? '')].some(token => signalTokens.has(token));
   const opportunity: Dimension = !analysis.opportunity?.trim() ? { met: false, detail: 'No opportunity hypothesis was stated.' }
     : unsupportedAssertions.length ? { met: false, detail: `The hypothesis asserts an unsourced need: ${unsupportedAssertions.join(', ')}.` }
-    : !sharesSignal ? { met: false, detail: 'The opportunity is generic; it is not derived from the cited signal.' }
+    : !drafting && !sharesSignal ? { met: false, detail: 'The opportunity is generic; it is not derived from the cited signal.' }
     : { met: true, detail: analysis.opportunity.trim() };
 
-  const commercial = hasCommercialOutreachContext(input.contextClaims ?? [...claims.values()], cited.map(id => claims.get(id)!));
+  const commercial = hasCommercialOutreachContext([...(input.contextClaims ?? claims.values()), ...(input.draftProfile ? [{ quote: input.draftProfile }] : [])], cited.map(id => claims.get(id)!));
   const service: Dimension = !analysis.serviceVersionId || !input.approvedServiceIds.has(analysis.serviceVersionId)
     ? { met: false, detail: 'No campaign-approved service was matched.' }
     : !analysis.serviceFit?.trim() ? { met: false, detail: 'The service connection was not explained.' }
     : !commercial ? { met: false, detail: 'The cited signal concerns a public function, not a commercial engagement.' }
     : { met: true, detail: analysis.serviceFit.trim() };
 
-  const timing: Dimension = assessOpportunityTiming(analysis.contactTiming, claims, input.now)
+  const timing: Dimension = drafting ? { met: true, detail: 'An ongoing activity can support a conversation.' }
+    : assessOpportunityTiming(analysis.contactTiming, claims, input.now)
     ? { met: true, detail: analysis.contactTiming!.reason.trim() }
     : { met: false, detail: 'No cited launch, upcoming event, active initiative or recent change supports contacting now.' };
 

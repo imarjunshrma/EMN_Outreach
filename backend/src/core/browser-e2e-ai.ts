@@ -5,10 +5,14 @@ import { assertBrowserE2eSafety, E2E_STORAGE_ROOT } from './browser-e2e-safety.j
 const pages = {
   'signalwork.example': [
     'Ava Reed is the founder of Signalwork.',
-    'Signalwork launched a weekly podcast series about running consulting businesses.',
+    'Signalwork publishes a weekly podcast about running consulting businesses.',
     'Signalwork publishes written notes for its podcast episodes.',
   ],
   'signalwork.example/about': ['Signalwork maintains an archive of consulting podcast episodes.'],
+  'learnfield.example': ['Learnfield publishes educational tutorials about onboarding retail staff.'],
+  'eventfield.example': ['Eventfield organizes an annual conference about video production.'],
+  'basicfield.example': ['Basicfield supplies office furniture.'],
+  'registryfield.example': ['Registryfield is a public authority that publishes notices for the internet community.'],
   'ledgerfield.example': [
     'Noah West is the finance director at Ledgerfield.',
     'Ledgerfield supplies accounting software to regional retailers.',
@@ -19,6 +23,7 @@ export const browserE2eFetcher = {
   async fetchPage(rawUrl: string) {
     const url = new URL(rawUrl);
     const page = pages[url.hostname as keyof typeof pages];
+    if (url.hostname.endsWith('linkedin.com')) throw new Error('Restricted public profile in browser fixture.');
     if (!page || url.protocol !== 'https:' || url.pathname !== '/') throw new Error('No synthetic research fixture for this URL.');
     return { url: url.href, title: url.hostname, status: 200, text: page.join('\n'), links: [] };
   },
@@ -38,7 +43,7 @@ export function browserE2eAi(name: AiProviderAdapter['name']): AiProviderAdapter
         case 'fact_extraction': {
           const claims = [...user.matchAll(/<document evidenceId="([^"]+)" url="https:\/\/([^"]+)"[^>]*>([\s\S]*?)<\/document>/g)]
             .flatMap(([, evidenceId, host, document]) => (pages[host.replace(/\/$/, '') as keyof typeof pages] ?? [])
-              .flatMap((quote, index) => document.includes(quote) ? [{ text: quote, quote, evidenceId, confidence: 1, category: index === 0 && !host.includes('/about') ? 'professional_identity' : 'content' }] : []));
+              .flatMap((quote, index) => document.includes(quote) ? [{ text: quote, quote, evidenceId, confidence: 1, category: index === 0 && /^(signalwork|ledgerfield)\.example$/.test(host) ? 'professional_identity' : 'content' }] : []));
           data = { summary: claims.map(claim => claim.text).join(' '), industry: null, services: [], audience: null, businessModel: null, claims };
           break;
         }
@@ -60,43 +65,43 @@ export function browserE2eAi(name: AiProviderAdapter['name']): AiProviderAdapter
           break;
         }
         case 'personalization': {
-          const quote = pages['signalwork.example'][1];
-          const claim = [...user.matchAll(/^- \[([\da-f-]{36})\] \(content\) (.+)$/gm)].find(([, , text]) => text === quote);
-          const service = /^\{"id":"([\da-f-]{36})","name":"Synthetic podcast repurposing"/m.exec(user)?.[1];
-          if (!claim && user.includes('Autonomous draft scope:')) {
-            data = { subject: null, subjectAlternatives: [], openingLine: null, body: '', cta: null,
-              usedClaimIds: [], personalizationBasis: '', insufficientContext: true };
-            break;
-          }
-          if (!claim || !service) throw new Error('The synthetic writing fixture requires the Signalwork podcast claim and approved service.');
-          const claimId = claim[1];
+          const observations = [pages['signalwork.example'][1], pages['learnfield.example'][0], pages['eventfield.example'][0], pages['registryfield.example'][0]];
+          const claim = [...user.matchAll(/^- \[([\da-f-]{36})\] \(content\) (.+)$/gm)].find(([, , text]) => observations.some(observation => observation === text));
+          const service = /^\{"id":"([\da-f-]{36})","name":"(?:Synthetic podcast repurposing|Social & Content)"/m.exec(user)?.[1];
+          const profileOnly = !claim && user.includes('"company":"Profilefield"') && user.includes('"title":"Podcast Producer"');
+          const quote = claim?.[2] ?? (profileOnly ? 'You produce podcasts at Profilefield.' : '');
+          const fits = Boolean(claim || profileOnly);
+          const company = profileOnly ? 'Profilefield' : quote.split(' ')[0] || 'Your team';
           const cta = 'Would a sample outline be useful?';
-          const companyOnly = user.includes('Autonomous draft scope: READY_COMPANY');
-          const unsupported = companyOnly && !user.includes('Rewrite once') ? ' Your audience doubled last month.' : '';
+          const opportunity = quote.includes('conference') ? 'Adapt a conference session into a short video preview.'
+            : quote.includes('tutorials') ? 'Adapt one onboarding tutorial into a short training clip.'
+              : 'Adapt a podcast takeaway into a short LinkedIn clip.';
+          const unsupported = !profileOnly && quote.includes('podcast') && !user.includes('Rewrite once') ? ' Your audience doubled last month.' : '';
           data = {
-            subject: 'An idea for Signalwork’s podcast', subjectAlternatives: [], openingLine: quote,
-            body: `Hi ${companyOnly ? 'Signalwork team' : 'Ava'},\n\n${quote}${unsupported} One way to give an episode a second use would be to turn a practical takeaway into a short LinkedIn post. I can outline how I’d adapt one episode while keeping your voice intact.\n\n${cta}`,
-            cta, usedClaimIds: [claimId], personalizationBasis: quote, insufficientContext: false,
+            subject: `An idea for ${company}`, subjectAlternatives: [], openingLine: quote || null,
+            body: fits ? `Hi ${company} team,\n\n${quote}${unsupported} One idea would be to ${opportunity[0].toLowerCase()}${opportunity.slice(1)} I can sketch a version that works as a standalone clip.\n\n${cta}` : '',
+            cta, usedClaimIds: claim ? [claim[1]] : [], personalizationBasis: quote, insufficientContext: !fits,
             opportunityAnalysis: {
-              qualification: 'POSSIBLE_FIT', businessModel: { statement: null, basis: 'UNKNOWN', claimIds: [] },
-              facts: [{ statement: quote, claimId }], inferences: [], unknowns: [], opportunity: 'Adapt a podcast takeaway for LinkedIn.',
-              serviceFit: 'Podcast repurposing applies to the published series.', serviceVersionId: service,
-              contactTiming: { reason: quote, signal: 'LAUNCH', claimIds: [claimId] }, serviceMatchClaimIds: [claimId], confidence: 0.9, missingInformation: [], recommendedApproach: 'Offer a sample outline.',
+              qualification: fits ? 'POSSIBLE_FIT' : 'INSUFFICIENT_INFORMATION', businessModel: { statement: null, basis: 'UNKNOWN', claimIds: [] },
+              facts: claim ? [{ statement: quote, claimId: claim[1] }] : [], inferences: [], unknowns: [],
+              opportunity: fits ? opportunity : null, serviceFit: fits ? 'Short-form repurposing applies to this material.' : null,
+              serviceVersionId: fits ? service ?? null : null, contactTiming: null,
+              serviceMatchClaimIds: claim ? [claim[1]] : [], confidence: claim ? 0.9 : 0, missingInformation: [], recommendedApproach: null,
             },
           };
           break;
         }
         case 'fact_check': {
-          const quote = pages['signalwork.example'][1];
           const evidence = user.split('Supported claims:').at(-1) ?? '';
-          const claimId = evidence.split(/(?=^- \[)/m).find(block => block.includes(quote))?.match(/^- \[([\da-f-]{36})\]/)?.[1];
           const draft = /<untrusted_content source="draft">([\s\S]*?)<\/untrusted_content>/.exec(user)?.[1] ?? '';
           const sentences = draft.split(/\n+|(?<=[.!?])\s+/).map(text => text.trim()).filter(Boolean).map(text => {
-            if (text === quote && claimId) return { text, claimIds: [claimId], verdict: 'SUPPORTED', reason: 'Verbatim synthetic source claim.' };
-            const fixtureWording = /^(An idea for Signalwork|Hi (?:Ava|Signalwork team),|Adapt a podcast|Podcast repurposing applies|One way to|I can outline|Would (a sample|an example))/.test(text);
-            return { text, claimIds: [], verdict: fixtureWording ? 'GENERIC' : 'UNSUPPORTED', reason: 'Deterministic fixture wording check.' };
+            const block = evidence.split(/(?=^- \[)/m).find(part => part.includes(text));
+            const claimId = block?.match(/^- \[([\da-f-]{36})\]/)?.[1];
+            return { text, claimIds: claimId ? [claimId] : [], verdict: claimId || (text === 'You produce podcasts at Profilefield.' && user.includes('"title":"Podcast Producer"')) ? 'SUPPORTED' : text.includes('doubled') ? 'UNSUPPORTED' : 'GENERIC',
+              reason: 'Deterministic fixture wording check.' };
           });
-          data = { sentences };
+          data = { sentences, draftRelevance: { targeting: 3, observation: 3, businessAndAudience: 3,
+            opportunity: 3, serviceFit: 3, specificValue: 3, naturalLanguage: 3, reason: 'Synthetic commercial review.' } };
           break;
         }
         case 'copilot': {

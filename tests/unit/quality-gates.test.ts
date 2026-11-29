@@ -43,6 +43,15 @@ describe('campaign email quality gates', () => {
     expect(report.checks.find((c) => c.id === 'evidence')?.status).toBe('fail');
   });
 
+  it('accepts a verified Apollo-profile observation for drafts without changing delivery QA', () => {
+    const profile = input({
+      usedClaims: [], availableClaimCount: 0, factCheck: [{ ...factCheck[0], claimIds: [] }],
+    });
+    expect(runQualityChecks(profile).passed).toBe(false);
+    expect(runQualityChecks({ ...profile, allowProfileContext: true }).passed).toBe(true);
+    expect(runQualityChecks({ ...profile, allowProfileContext: true, factCheck: [] }).passed).toBe(false);
+  });
+
   it('blocks generic opening even when light personalization is configured', () => {
     const report = runQualityChecks(input({ openingLine: 'I noticed you are a founder.', body: 'I noticed you are a founder. We help with short videos. Would a sample be useful?' }));
     expect(report.passed).toBe(false);

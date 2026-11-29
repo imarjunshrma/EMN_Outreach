@@ -491,7 +491,7 @@ describe('AI personalization in the send pipeline', () => {
       const unsupported = req.user.split('</untrusted_content>')[0].includes('winning an award');
       return { sentences: [{ text: unsupported ? 'Congrats on winning an award last month.' : supportedSignal, verdict: unsupported ? 'UNSUPPORTED' : 'SUPPORTED', claimIds: unsupported ? [] : [claimIds[0]], reason: unsupported ? 'Not in the source' : 'Backed by the source' }] };
     });
-    const generated = await personalization.generateForLead(s.workspaceId, campaignId, leads[0].id, step.id);
+    const generated = await personalization.generateForLead(s.workspaceId, campaignId, leads[0].id, step.id, { delivery: true });
     expect(generated.status).toBe('BLOCKED');
     await expect(personalization.approvePersonalizations(s.workspaceId, [generated.id!], fixtureActor)).rejects.toMatchObject({ code: 'QUALITY_CHECK_FAILED' });
     await approveAndStart(s, campaignId);
@@ -537,7 +537,7 @@ describe('never sends an email without a message (the "Hi Test, … Best" incide
     await engine.tick(MONDAY_10_UTC);
     for (const [index, body] of ['', 'Hi Lead1,\n\n…\n\nBest,\nArjun'].entries()) {
       ai.on('PERSONALIZATION', () => writerFixture(serviceVersionId, claimIds[index], body));
-      const generated = await personalization.generateForLead(s.workspaceId, campaignId, leads[index].id, step.id);
+      const generated = await personalization.generateForLead(s.workspaceId, campaignId, leads[index].id, step.id, { delivery: true });
       expect(['FAILED', 'BLOCKED']).toContain(generated.status);
       await expect(personalization.approvePersonalizations(s.workspaceId, [generated.id!], fixtureActor)).rejects.toMatchObject({ code: 'QUALITY_CHECK_FAILED' });
       const outbound = await db().outboundEmail.findFirstOrThrow({ where: { campaignId, enrollment: { leadId: leads[index].id } } });

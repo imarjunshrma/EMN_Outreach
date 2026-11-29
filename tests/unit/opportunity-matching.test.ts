@@ -69,6 +69,19 @@ describe('Phase 1: four-dimension opportunity matching', () => {
     expect(timing('UPCOMING_EVENT', 'Creator Summit tickets are on sale for the event on January 14, 2027.')).toBe(true);
   });
 
+  it('allows ongoing activity for a draft while retaining the delivery timing rule', () => {
+    const fixture = kitEducationalOnly;
+    const service = 'approved-service';
+    const result = assessOpportunity({
+      analysis: { ...fixture.analysis, serviceVersionId: service, contactTiming: null },
+      claims: new Map(fixture.claims.map(claim => [claim.id, claim])),
+      approvedServiceIds: new Set([service]),
+      draftProfile: 'Kit publishes educational resources for creators.',
+    });
+    expect(result.decision).toBe('RELEVANT_OPPORTUNITY');
+    expect(result.dimensions.timing.met).toBe(true);
+  });
+
   it('rejects the IANA-style public-function match but keeps an explicit external engagement', () => {
     expect(assess(iana).dimensions.service.detail).toMatch(/public function/);
     const engagement = { ...iana, claims: [...iana.claims, { id: '00000000-0000-4000-8000-000000000033', category: 'signal',

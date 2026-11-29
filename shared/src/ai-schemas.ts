@@ -63,6 +63,18 @@ export const EmailWritingOutput = z.object({
 
 export const SubjectLinesOutput = z.object({ subjects: z.array(z.string()).min(1).max(10) });
 
+export const DraftRelevanceOutput = z.object({
+  targeting: z.number().int().min(0).max(4),
+  observation: z.number().int().min(0).max(4),
+  businessAndAudience: z.number().int().min(0).max(4),
+  opportunity: z.number().int().min(0).max(4),
+  serviceFit: z.number().int().min(0).max(4),
+  specificValue: z.number().int().min(0).max(4),
+  naturalLanguage: z.number().int().min(0).max(4),
+  reason: z.string().min(1).max(500),
+});
+export type DraftRelevance = z.infer<typeof DraftRelevanceOutput>;
+
 export const FactCheckOutput = z.object({
   sentences: z.array(
     z.object({
@@ -73,6 +85,7 @@ export const FactCheckOutput = z.object({
     }),
   ),
 });
+export const DraftFactCheckOutput = FactCheckOutput.extend({ draftRelevance: DraftRelevanceOutput });
 export type FactCheck = z.infer<typeof FactCheckOutput>;
 
 export const ReplyCategoryValues = [

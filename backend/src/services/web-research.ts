@@ -94,6 +94,14 @@ export async function groundFinding(
   return { keep: false, reason: 'quote not found on the page or in the search results' };
 }
 
+/** Provider-supplied page metadata can establish a title, even when the page body is unavailable. */
+export function firstPartyContentTitle(finding: Finding, sources: Source[], companyWebsite?: string | null) {
+  if (!['content', 'interview'].includes(finding.category) || !isCompanySource(finding.url, companyWebsite)) return null;
+  const source = sources.find(item => sameSource(item.url, finding.url) && item.title &&
+    isCompanySource(item.url, companyWebsite) && item.title.trim().length >= 16);
+  return source?.title ? { url: source.url, title: source.title.trim().slice(0, 500) } : null;
+}
+
 function prospectBlock(lead: Prisma.LeadGetPayload<{ include: { company: true } }>) {
   const links = new Set<string>();
   for (const value of [lead.linkedinUrl, lead.company?.linkedinUrl, lead.website, lead.company?.website,
@@ -108,7 +116,7 @@ function prospectBlock(lead: Prisma.LeadGetPayload<{ include: { company: true } 
 }
 
 export async function webResearchLead(workspaceId: string, leadId: string, opts: {
-  campaignId?: string | null; autonomous?: boolean; maxLeadCostUsd?: number | null; maxSearches?: number;
+  campaignId?: string | null; autonomous?: boolean; drafting?: boolean; maxLeadCostUsd?: number | null; maxSearches?: number;
 } = {}) {
   const lead = await db().lead.findFirst({ where: { id: leadId, workspaceId }, include: { company: true } });
   if (!lead) return null;
@@ -151,20 +159,23 @@ export async function webResearchLead(workspaceId: string, leadId: string, opts:
   };
   const kept: Array<{ claimId: string; evidenceId: string; verification: string; url: string }> = [];
   const dropped: Array<{ url: string; reason: string }> = [];
-  const evidenceByUrl = new Map<string, string>();
+  const evidenceBySource = new Map<string, string>();
   for (const finding of result.data.findings) {
     const decision = await groundFinding(finding, sources, identifiers, fetchPage);
     if (!decision.keep) { dropped.push({ url: finding.url.slice(0, 300), reason: decision.reason }); continue; }
-    let evidenceId = evidenceByUrl.get(decision.url);
+    // A search provider can return distinct text excerpts for the same URL.
+    const contentHash = sha256(decision.content);
+    const sourceKey = `${decision.url}:${contentHash}`;
+    let evidenceId = evidenceBySource.get(sourceKey);
     if (!evidenceId) {
       const publishedAt = finding.publishedAt && Number.isFinite(Date.parse(finding.publishedAt)) && Date.parse(finding.publishedAt) <= Date.now() ? new Date(finding.publishedAt) : undefined;
       const evidence = await db().researchEvidence.create({ data: {
         workspaceId, reportId: report.id, url: decision.url, title: decision.title?.slice(0, 500) ?? null,
         sourceType: isCompanySource(decision.url, lead.company?.website ?? lead.website) ? 'WEBSITE' : 'SEARCH_RESULT',
-        content: decision.content, contentHash: sha256(decision.content), httpStatus: decision.verification === 'PAGE' ? decision.httpStatus ?? 200 : null, publishedAt,
+        content: decision.content, contentHash, httpStatus: decision.verification === 'PAGE' ? decision.httpStatus ?? 200 : null, publishedAt,
       } });
       evidenceId = evidence.id;
-      evidenceByUrl.set(decision.url, evidenceId);
+      evidenceBySource.set(sourceKey, evidenceId);
     }
     const claim = await db().researchClaim.create({ data: {
       workspaceId, reportId: report.id, evidenceId, category: finding.category, text: finding.text.slice(0, 1000), quote: finding.quote.slice(0, 1000),
@@ -172,12 +183,30 @@ export async function webResearchLead(workspaceId: string, leadId: string, opts:
     } });
     kept.push({ claimId: claim.id, evidenceId, verification: decision.verification, url: decision.url });
   }
-  const verifiedEvidenceIds = [...new Set(kept.map(k => k.evidenceId))];
+  if (!kept.length && opts.drafting) {
+    const used = new Set<string>();
+    for (const finding of result.data.findings) {
+      const metadata = firstPartyContentTitle(finding, sources, lead.company?.website ?? lead.website);
+      if (!metadata || used.has(metadata.url)) continue;
+      used.add(metadata.url);
+      const evidence = await db().researchEvidence.create({ data: {
+        workspaceId, reportId: report.id, url: metadata.url, title: metadata.title, sourceType: 'WEBSITE',
+        content: metadata.title, contentHash: sha256(metadata.title),
+      } });
+      const claim = await db().researchClaim.create({ data: {
+        workspaceId, reportId: report.id, evidenceId: evidence.id, category: 'content',
+        text: `Public page title: ${metadata.title}`, quote: metadata.title, confidence: 0.65, status: 'NEEDS_REVIEW',
+      } });
+      kept.push({ claimId: claim.id, evidenceId: evidence.id, verification: 'PROVIDER_TITLE', url: metadata.url });
+      if (used.size >= 3) break;
+    }
+  }
+  const verifiedEvidenceIds = [...new Set(kept.filter(k => k.verification !== 'PROVIDER_TITLE').map(k => k.evidenceId))];
   await db().researchReport.update({ where: { id: report.id }, data: {
     status: 'COMPLETED', completedAt: new Date(), summary: result.data.summary.slice(0, 4000), searchCount: result.web?.searches ?? 0, pageCount: pageChecks,
     coverage: {
       researchOutcome: kept.length ? null : 'INSUFFICIENT_CONTEXT',
-      webAgent: { provider: result.provider, model: result.model, searches: result.web?.searches ?? 0, findings: result.data.findings.length,
+      webAgent: { ...(opts.drafting ? { draftCollectionVersion: 1 } : {}), provider: result.provider, model: result.model, searches: result.web?.searches ?? 0, findings: result.data.findings.length,
         kept: kept.length, dropped, verifiedEvidenceIds, socialProfiles: result.data.socialProfiles, unknowns: result.data.unknowns },
     } as Prisma.InputJsonValue,
   } });

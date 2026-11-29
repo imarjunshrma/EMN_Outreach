@@ -95,7 +95,8 @@ function verbatimQa(req: StructuredRequest) {
     return claim ? { text, verdict: 'SUPPORTED', claimIds: [claim.id], reason: 'Verbatim source excerpt.' }
       : { text, verdict: 'GENERIC', claimIds: [], reason: 'No factual claim.' };
   });
-  return { sentences };
+  return { sentences, draftRelevance: { targeting: 3, observation: 3, businessAndAudience: 3,
+    opportunity: 3, serviceFit: 3, specificValue: 3, naturalLanguage: 3, reason: 'Synthetic commercial review.' } };
 }
 
 const writerCalls = () => ai.calls.filter(call => call.schemaName === 'personalization');
@@ -111,7 +112,7 @@ describe('Phase 1: autonomous opportunity matching', () => {
     const { campaignId, stepId, listId, serviceVersionId } = await campaignFor(s);
     const lead = await prospect(s, listId, fixture);
     ai.on('PERSONALIZATION', fixtureWriter(fixture, serviceVersionId)).on('FACT_CHECK', verbatimQa);
-    const result = await pz.generateForLead(s.workspaceId, campaignId, lead.id, stepId, { autonomous: true });
+    const result = await pz.generateForLead(s.workspaceId, campaignId, lead.id, stepId, { autonomous: true, delivery: true });
     const row = await db().leadPersonalization.findUniqueOrThrow({ where: { id: result.id! } });
     const failed = ((row.quality as { checks?: Array<{ id: string; status: string; detail: string }> } | null)?.checks ?? []).filter(c => c.status === 'fail');
     expect(result.status, JSON.stringify({ error: row.error, failed })).toBe('GENERATED');
@@ -129,7 +130,7 @@ describe('Phase 1: autonomous opportunity matching', () => {
     const { campaignId, stepId, listId, serviceVersionId } = await campaignFor(s);
     const lead = await prospect(s, listId, fixture);
     ai.on('PERSONALIZATION', fixtureWriter(fixture, serviceVersionId)).on('FACT_CHECK', verbatimQa);
-    const result = await pz.generateForLead(s.workspaceId, campaignId, lead.id, stepId, { autonomous: true });
+    const result = await pz.generateForLead(s.workspaceId, campaignId, lead.id, stepId, { autonomous: true, delivery: true });
     expect(result).toMatchObject({ status: 'BLOCKED', opportunityDecision: 'NO_RELEVANT_OPPORTUNITY' });
     const row = await db().leadPersonalization.findUniqueOrThrow({ where: { id: result.id! } });
     expect(row.error).toMatch(/^NO_RELEVANT_OPPORTUNITY: /);
@@ -151,7 +152,7 @@ describe('Phase 2: QA citation persistence', () => {
     const [a, b] = fixture.claims.map(claim => claim.id);
     ai.on('PERSONALIZATION', fixtureWriter(fixture, serviceVersionId, draft => { draft.usedClaimIds = [`${a}, ${b}`]; }))
       .on('FACT_CHECK', req => ({ sentences: verbatimQa(req).sentences.map(sentence => ({ ...sentence, claimIds: sentence.claimIds.length ? [`${a}, ${b}`] : [] })) }));
-    const result = await pz.generateForLead(s.workspaceId, campaignId, lead.id, stepId, { autonomous: true });
+    const result = await pz.generateForLead(s.workspaceId, campaignId, lead.id, stepId, { autonomous: true, delivery: true });
     expect(result.status).toBe('BLOCKED');
     const row = await db().leadPersonalization.findUniqueOrThrow({ where: { id: result.id! } });
     const checks = (row.quality as { checks: Array<{ id: string; status: string; detail: string }> }).checks;
@@ -184,7 +185,7 @@ describe('Phase 3 and 4: approved scope and sender identity', () => {
     ai.on('PERSONALIZATION', fixtureWriter(basecamp, serviceVersionId, draft => {
       draft.body = `${draft.body as string}\n\nBest,\nEMN Validation Sandbox`;
     })).on('FACT_CHECK', verbatimQa);
-    const result = await pz.generateForLead(s.workspaceId, campaignId, lead.id, stepId, { autonomous: true });
+    const result = await pz.generateForLead(s.workspaceId, campaignId, lead.id, stepId, { autonomous: true, delivery: true });
     const prompt = writerCalls()[0].user;
     expect(prompt).toContain(APPROVED_DESCRIPTION);
     expect(prompt).not.toContain('guaranteed viral growth');
@@ -205,7 +206,7 @@ describe('Phase 3 and 4: approved scope and sender identity', () => {
     const { campaignId, stepId, listId, serviceVersionId } = await campaignFor(s, { mailboxName: 'Morgan Lee' });
     const lead = await prospect(s, listId, basecamp);
     ai.on('PERSONALIZATION', fixtureWriter(basecamp, serviceVersionId)).on('FACT_CHECK', verbatimQa);
-    const result = await pz.generateForLead(s.workspaceId, campaignId, lead.id, stepId, { autonomous: true });
+    const result = await pz.generateForLead(s.workspaceId, campaignId, lead.id, stepId, { autonomous: true, delivery: true });
     expect(writerCalls()[0].user).toContain('Authorized sender name: Morgan Lee');
     expect(writerCalls()[0].user).toContain('Authorized company name: Elite Media Networks');
     const row = await db().leadPersonalization.findUniqueOrThrow({ where: { id: result.id! } });
@@ -253,7 +254,7 @@ describe('Phase 5: source collection', () => {
     expect(requested).toEqual(['https://www.smartpassive.example/']);
     const report = await getReport(s.workspaceId, research!.reportId);
     expect(report.coverage).toMatchObject({ researchOutcome: 'INSUFFICIENT_CONTEXT', sourceAccessOutcome: 'SOURCE_RESTRICTED' });
-    const result = await pz.generateForLead(s.workspaceId, campaignId, lead.id, stepId, { autonomous: true });
+    const result = await pz.generateForLead(s.workspaceId, campaignId, lead.id, stepId, { autonomous: true, delivery: true });
     expect(result.status).toBe('NEEDS_RESEARCH');
     const row = await db().leadPersonalization.findUniqueOrThrow({ where: { id: result.id! } });
     expect(row.error).toMatch(/^INSUFFICIENT_CONTEXT: SOURCE_RESTRICTED on https:\/\/www\.smartpassive\.example\/.*not a relevance decision/);

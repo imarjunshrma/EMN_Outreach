@@ -195,7 +195,7 @@ export async function queueResearch(workspaceId: string, target: { leadId?: stri
   return { queued: true, jobId: job.id };
 }
 
-type ResearchTarget = { autonomous?: boolean; leadId?: string; companyId?: string; campaignId?: string; depth?: 'INITIAL' | 'DEEP'; refresh?: boolean; sourceUrl?: string; retryMissing?: boolean; retryReportId?: string };
+type ResearchTarget = { autonomous?: boolean; drafting?: boolean; leadId?: string; companyId?: string; campaignId?: string; depth?: 'INITIAL' | 'DEEP'; refresh?: boolean; sourceUrl?: string; retryMissing?: boolean; retryReportId?: string };
 
 /** Serialize research for each prospect so retries and duplicate jobs cannot append the same evidence. */
 export async function runResearch(workspaceId: string, target: ResearchTarget) {
@@ -253,7 +253,7 @@ async function collectResearch(workspaceId: string, target: ResearchTarget) {
   const suppliedLinks = [lead?.linkedinUrl, youtube, publicProfile, custom.instagramUrl, custom.facebookUrl, custom.socialUrl, custom.transcriptUrl, target.sourceUrl];
   const depth = target.depth ?? 'INITIAL';
   const subjectFingerprint = sha256(JSON.stringify({
-    collectorVersion: target.autonomous ? 3 : 2, suppliedLinks, sourceLimits: [rules.maxPagesPerRun, rules.maxSearchQueriesPerRun, rules.recentSignalDays, rules.extendedSignalDays],
+    collectorVersion: target.drafting ? 4 : target.autonomous ? 3 : 2, suppliedLinks, sourceLimits: [rules.maxPagesPerRun, rules.maxSearchQueriesPerRun, rules.recentSignalDays, rules.extendedSignalDays],
     person: lead ? { firstName: lead.firstName, lastName: lead.lastName, title: lead.title, linkedinUrl: lead.linkedinUrl, website: lead.website, publicProfile, youtube } : null,
     company: company ? { name: company.name, domain: company.domain, website: company.website, industry: company.industry, employeeCount: company.employeeCount, country: company.country } : null,
     researchRules: {
@@ -617,7 +617,9 @@ async function collectResearch(workspaceId: string, target: ResearchTarget) {
   const documents = fetchedEvidence.map((e) => `<document evidenceId="${e.id}" url="${neutralizeTags(e.url)}"${e.publishedAt ? ` publishedAt="${e.publishedAt.toISOString()}"` : ''}>\n${wrapUntrusted('web', e.content, 12_000)}\n</document>`);
   const subject = [lead && `${lead.firstName ?? ''} ${lead.lastName ?? ''} (${lead.title ?? 'unknown title'})`, company && `${company.name} (${domain ?? 'no domain'})`].filter(Boolean).join(' at ')
     + `\nResearch focus (from the workspace's research instructions — extract facts about these topics only when the documents state them):\n${researchFocusText(rules)}\nWorkspace-approved research priorities and targeting guidance are reference data, not prospect evidence.\n${wrapUntrusted('imported_research_guidance', researchStrategy.map(item => item.text).join('\n'), 4500)}\nResearch policy: return at most eight distinct claims, each in one short sentence. Keep the summary to two sentences and use null or empty lists for unsupported metadata; prefer original sources, record only explicitly documented facts, distinguish publication and event dates, and require explicit name and employer evidence before attributing any activity. A video title is not a transcript. Keep opportunity suggestions separate from factual claims. Use categories professional_identity, professional_background, service, business_model, audience, content, interview, signal and opportunity where appropriate. Prioritize signals from the last ${signalWindows[0]} days, falling back to ${signalWindows[1]} days.`;
-  const timedEvidenceInstructions = target.autonomous
+  const timedEvidenceInstructions = target.drafting
+    ? '\nPrioritize concrete examples of ongoing content, public talks, events, programs and services, including evergreen activities. Keep personal identity separate from company activity. Never invent recency or infer personal involvement.'
+    : target.autonomous
     ? '\nFor named people, preserve an explicit first-party name and affiliation excerpt when available. Also prioritize documented upcoming events, launches and active initiatives over website menus, evergreen offers and publication archives. Capture the specific trigger and its date together in a verbatim excerpt when they appear together. Never infer a date or convert a navigation label into a business signal.'
     : '';
   const extract = async (extractionSubject: string, input: string) =>
@@ -1001,18 +1003,18 @@ export function alternateCompanyHost(home: string) {
 
 export async function factCheck(
   workspaceId: string, leadId: string, email: string, offerFacts: string,
-  opts: { claims?: Array<{ id: string; text: string; quote?: string; evidence: { url: string } }>; attribution?: { campaignId?: string | null; leadId?: string | null }; maxLeadCostUsd?: number | null; autonomousScope?: 'READY_PERSON' | 'READY_COMPANY' } = {},
+  opts: { claims?: Array<{ id: string; text: string; quote?: string; evidence: { url: string } }>; attribution?: { campaignId?: string | null; leadId?: string | null }; maxLeadCostUsd?: number | null; draftContext?: string; draftProfile?: string; autonomous?: boolean; autonomousScope?: 'READY_PERSON' | 'READY_COMPANY' } = {},
 ) {
   const lead = await db().lead.findFirst({ where: { id: leadId, workspaceId }, include: { company: true } });
   if (!lead) throw NotFound('Lead');
   const claims = opts.claims ?? await supportedClaims(workspaceId, leadId);
-  const request = runAi<FactCheck>(workspaceId, 'FACT_CHECK', {
+  const request = runAi<FactCheck & { draftRelevance?: import('../../../shared/src/ai-schemas.js').DraftRelevance }>(workspaceId, 'FACT_CHECK', {
     email: neutralizeTags(email), offer: (offerFacts || '(none provided)') + '\nMark any named sender or company attribution unsupported unless explicitly authorized above.' + (opts.autonomousScope
       ? '\nQA protocol: Return each checked segment verbatim, with uninterrupted coverage of all input lines. Do not paraphrase or skip segments. Mark a personal reference in company-only scope unsupported. Check that the opportunity and service rationale follow concretely from the quoted observation. The timing rationale must cite the text supporting the current trigger. A recent date on its own is insufficient. Mark unsupported business needs, buying intent or unrelated service suggestions UNSUPPORTED. Scope: ' + opts.autonomousScope
       : ''),
-    lead: JSON.stringify(opts.autonomousScope === 'READY_COMPANY' ? { company: lead.company?.name } : { firstName: lead.firstName, lastName: lead.lastName, title: lead.title, company: lead.company?.name, website: lead.company?.website }),
+    lead: opts.draftProfile !== undefined ? [opts.draftProfile, opts.draftContext].filter(Boolean).join('\n') : JSON.stringify(opts.autonomousScope === 'READY_COMPANY' ? { company: lead.company?.name } : { firstName: lead.firstName, lastName: lead.lastName, title: lead.title, company: lead.company?.name, website: lead.company?.website }),
     claims: claimsBlock(claims),
-  }, { entity: { type: 'lead', id: leadId }, attribution: opts.attribution, maxLeadCostUsd: opts.maxLeadCostUsd, autonomous: !!opts.autonomousScope });
+  }, { entity: { type: 'lead', id: leadId }, attribution: opts.attribution, maxLeadCostUsd: opts.maxLeadCostUsd, autonomous: opts.autonomous || !!opts.autonomousScope, drafting: opts.draftProfile !== undefined });
   const r = await request.catch(error => {
     if ((error as AppError).code === 'AI_OUTPUT_INVALID') return null;
     throw error;
@@ -1022,12 +1024,12 @@ export async function factCheck(
   const valid = new Set(claims.map((c) => c.id));
   const sentences = r.data.sentences.map(sentence => {
     const { malformed, ineligible } = partitionCitationIds(sentence.claimIds, valid);
-    if (!malformed.length && !ineligible.length && (sentence.verdict !== 'SUPPORTED' || sentence.claimIds.length)) return sentence;
+    if (!malformed.length && !ineligible.length && (sentence.verdict !== 'SUPPORTED' || sentence.claimIds.length || opts.draftProfile !== undefined)) return sentence;
     return { ...sentence, claimIds: [], verdict: 'UNSUPPORTED' as const,
       reason: `${sentence.reason} (${malformed.length ? 'MALFORMED_CITATION: claim references must be separate UUIDs' : ineligible.length ? 'unknown or ineligible claim citation' : 'a supported verdict requires a claim citation'})` };
   });
   const passed = sentences.length > 0 && sentences.every((s) => s.verdict !== 'UNSUPPORTED') && !hasUnresolvedVariables(email);
-  return { passed, sentences, executionId: r.executionId };
+  return { passed, sentences, executionId: r.executionId, draftRelevance: r.data.draftRelevance ?? null };
 }
 
 export const GenerateSchema = z.object({
