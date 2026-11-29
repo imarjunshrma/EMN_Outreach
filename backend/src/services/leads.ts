@@ -1,3 +1,4 @@
+import { IMPORT_FIELDS, importCountryCode, suggestLeadImportMapping } from '../../../shared/src/lead-import.js';
 import { assessWorkspaceExclusions, isCurrentQualificationScore } from '../../../shared/src/personalization-gates.js';
 import { getImportExclusions, prospectExclusionSubject } from './knowledge-import-apply.js';
 import { emptyTracking, trackingTotals } from './tracking-analytics.js';
@@ -423,8 +424,7 @@ export async function deleteNote(workspaceId: string, id: string) {
 
 // ---------------------------------------------------------------- CSV import / export
 
-const IMPORT_FIELDS = ['email', 'firstName', 'lastName', 'fullName', 'title', 'companyName', 'companyDomain', 'website', 'linkedinUrl', 'phone', 'country', 'city', 'timezone', 'tags'] as const;
-export const ImportMappingSchema = z.record(z.string(), z.enum([...IMPORT_FIELDS, 'ignore'] as [string, ...string[]]).or(z.string().regex(/^custom\.[a-zA-Z0-9_]+$/)));
+export const ImportMappingSchema = z.record(z.string(), z.enum([...IMPORT_FIELDS, 'ignore']).or(z.string().startsWith('custom.').min(8)));
 
 export async function uploadImport(workspaceId: string, file: { originalname: string; buffer: Buffer }, actor: Actor) {
   if (file.buffer.length > 20 * 1024 * 1024) throw BadRequest('VALIDATION_FAILED', 'CSV must be 20 MB or smaller');
@@ -436,13 +436,11 @@ export async function uploadImport(workspaceId: string, file: { originalname: st
   }
   if (rows.length === 0) throw BadRequest('VALIDATION_FAILED', 'CSV is empty');
   const headers = rows[0].map((h) => h.trim());
-  const key = await (await import('./storage-accounting.js')).putTracked(workspaceId, 'imports', file.buffer, 'csv', { enforce: true });
-  const guess: Record<string, string> = {};
-  for (const h of headers) {
-    const n = h.toLowerCase().replace(/[^a-z]/g, '');
-    const map: Record<string, string> = { email: 'email', emailaddress: 'email', workemail: 'email', firstname: 'firstName', first: 'firstName', lastname: 'lastName', last: 'lastName', fullname: 'fullName', name: 'fullName', title: 'title', jobtitle: 'title', company: 'companyName', companyname: 'companyName', organization: 'companyName', domain: 'companyDomain', companydomain: 'companyDomain', website: 'website', companywebsite: 'website', youtube: 'custom.youtubeUrl', youtubeurl: 'custom.youtubeUrl', instagramurl: 'custom.instagramUrl', facebookurl: 'custom.facebookUrl', socialurl: 'custom.socialUrl', transcripturl: 'custom.transcriptUrl', profileurl: 'custom.publicProfileUrl', publicprofileurl: 'custom.publicProfileUrl', notes: 'custom.notes', additionalnotes: 'custom.notes', linkedin: 'linkedinUrl', linkedinurl: 'linkedinUrl', phone: 'phone', country: 'country', city: 'city', timezone: 'timezone', tags: 'tags' };
-    guess[h] = map[n] ?? 'ignore';
+  if (headers.some(h => !h) || new Set(headers).size !== headers.length) {
+    throw BadRequest('VALIDATION_FAILED', 'CSV headers must be non-empty and unique.');
   }
+  const guess = suggestLeadImportMapping(headers);
+  const key = await (await import('./storage-accounting.js')).putTracked(workspaceId, 'imports', file.buffer, 'csv', { enforce: true });
   const job = await db().importJob.create({ data: { workspaceId, fileName: file.originalname.slice(0, 200), storageKey: key, headers, mapping: guess, createdById: actor.userId ?? null } });
   await audit(workspaceId, actor, 'import.uploaded', { type: 'import', id: job.id }, { file: file.originalname });
   return { importId: job.id, headers, sampleRows: rows.slice(1, 6), suggestedMapping: guess };
@@ -548,7 +546,13 @@ async function processImportRows(workspaceId: string, importId: string) {
   const opts = job.options as { dedupeMode: 'skip' | 'update'; sourceName: string; lawfulBasis: (typeof LAWFUL_BASES)[number]; lawfulBasisNote: string | null; defaultCountry: string | null; retryRows?: number[] };
   const mapping = job.mapping as Record<string, string>;
   const source = await db().leadSource.upsert({ where: { workspaceId_name: { workspaceId, name: opts.sourceName } }, update: {}, create: { workspaceId, name: opts.sourceName, type: 'CSV_IMPORT', provider: 'csv' } });
-  const records = parse(await store().get(job.storageKey), { bom: true, columns: true, skip_empty_lines: true, relax_column_count: true, trim: true }) as Record<string, string>[];
+  const [headers = [], ...records] = parse(await store().get(job.storageKey), {
+    bom: true, skip_empty_lines: true, relax_column_count: true, trim: true,
+  }) as string[][];
+  const columns = headers.map(rawHeader => {
+    const header = rawHeader.trim();
+    return { header, field: Object.hasOwn(mapping, header) ? mapping[header] : undefined };
+  });
   const targeted = opts.retryRows ? new Set(opts.retryRows) : null;
   const prior = z.array(ImportErrorSchema).safeParse(job.errors);
   const errors = targeted && prior.success ? prior.data.filter(error => !targeted.has(error.row)) : [];
@@ -564,13 +568,18 @@ async function processImportRows(workspaceId: string, importId: string) {
 
   for (let i = 0; i < records.length; i++) {
     if (targeted && !targeted.has(i + 2)) continue;
-    const rec = records[i];
-    const row: Record<string, string> = {};
-    const custom: Record<string, string> = {};
-    for (const [col, field] of Object.entries(mapping)) {
-      const v = (rec[col] ?? '').trim();
-      if (!v || field === 'ignore') continue;
-      if (field.startsWith('custom.')) custom[field.slice(7)] = v; else row[field] = v;
+    const row: Record<string, string | undefined> = {};
+    const custom: Record<string, string> = Object.create(null);
+    for (const [index, { header, field }] of columns.entries()) {
+      const value = records[i][index]?.trim();
+      if (!value || !field || field === 'ignore') continue;
+      if (field.startsWith('custom.')) {
+        custom[field.slice(7)] = value;
+      } else {
+        row[field] = value;
+        if ((field.startsWith('company') && field !== 'companyName' && field !== 'companyDomain') || field === 'fullName' ||
+          (field === 'country' && importCountryCode(value) !== value)) custom[header] = value;
+      }
     }
     if (row.fullName) {
       const [firstName, ...rest] = row.fullName.split(/\s+/);
@@ -594,7 +603,14 @@ async function processImportRows(workspaceId: string, importId: string) {
     if (email && suppressed.has(email)) { counters.skipped++; if (errors.length < 200) errors.push({ row: i + 2, error: 'email is on the suppression list' }); continue; }
     try {
       const existing = await db().lead.findUnique({ where: { workspaceId_emailNormalized: { workspaceId, emailNormalized: key } } });
-      const country = (row.country ?? opts.defaultCountry ?? '').toUpperCase().slice(0, 2) || null;
+      const country = importCountryCode(row.country ?? opts.defaultCountry ?? undefined);
+      const employees = row.companyEmployeeCount?.replace(/,/g, '');
+      const employeeCount = employees && /^\d+$/.test(employees) && Number(employees) <= 2_147_483_647 ? Number(employees) : undefined;
+      const companyDetails = {
+        ...(row.website ? { website: row.website } : {}), linkedinUrl: row.companyLinkedinUrl, industry: row.companyIndustry,
+        employeeCount, city: row.companyCity, country: importCountryCode(row.companyCountry),
+      };
+      const tags = row.tags?.split(/[;,]/).map(tag => tag.trim()).filter(Boolean);
       let leadId: string;
       let outcome: 'imported' | 'updated' | 'skipped';
       if (existing) {
@@ -602,9 +618,18 @@ async function processImportRows(workspaceId: string, importId: string) {
         else {
           const previousCustom = existing.customFields && typeof existing.customFields === 'object' && !Array.isArray(existing.customFields)
             ? existing.customFields : {};
+          const company = row.companyName || companySource
+            ? await upsertCompany(workspaceId, row.companyName, companySource ?? email, companyDetails) : null;
+          if (Object.values(companyDetails).some(value => value !== undefined)) {
+            const companyId = company?.id ?? existing.companyId;
+            if (companyId && !company?.domain) {
+              await db().company.updateMany({ where: { workspaceId, id: companyId }, data: companyDetails });
+            }
+          }
           await db().lead.update({ where: { id: existing.id }, data: {
+            companyId: company?.id,
             firstName: row.firstName, lastName: row.lastName, title: row.title, country: country ?? undefined,
-            city: row.city, phone: row.phone, linkedinUrl: row.linkedinUrl, website: row.website,
+            city: row.city, phone: row.phone, linkedinUrl: row.linkedinUrl, website: row.website, timezone: row.timezone, tags,
             ...(Object.keys(custom).length ? { customFields: { ...previousCustom, ...custom } } : {}),
           } });
           outcome = 'updated'; leadId = existing.id;
@@ -612,12 +637,12 @@ async function processImportRows(workspaceId: string, importId: string) {
       } else {
         if (leadRoom <= 0) { counters.skipped++; if (errors.length < 500) errors.push({ row: i + 2, error: 'Plan lead limit reached — upgrade to import more' }); continue; }
         leadRoom--;
-        const company = await upsertCompany(workspaceId, row.companyName, companySource ?? email);
+        const company = await upsertCompany(workspaceId, row.companyName, companySource ?? email, companyDetails);
         const lead = await db().lead.create({
           data: {
             workspaceId, email, emailNormalized: key, ...(researchOnly ? { emailVerificationStatus: 'INVALID' as const } : {}), firstName: row.firstName, lastName: row.lastName, title: row.title, website: row.website,
             linkedinUrl: row.linkedinUrl, phone: row.phone, country, city: row.city, timezone: row.timezone,
-            tags: row.tags ? row.tags.split(/[;,]/).map((t) => t.trim()).filter(Boolean) : [], customFields: custom,
+            tags: tags ?? [], customFields: { ...custom },
             lawfulBasis: researchOnly ? 'UNKNOWN' : opts.lawfulBasis, lawfulBasisNote: researchOnly ? null : opts.lawfulBasisNote, sourceId: source.id, companyId: company?.id,
             statusChanges: { create: { workspaceId, toStatus: 'NEW', reason: `import ${job.fileName}` } },
           },

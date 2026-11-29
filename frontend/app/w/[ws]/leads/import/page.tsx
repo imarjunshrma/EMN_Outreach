@@ -9,8 +9,15 @@ import { fmtDate } from '@/lib/format';
 import { LAWFUL_BASES } from '@/lib/constants';
 import { Badge, Button, Card, Field, Input, Notice, PageHeader, QueryView, Select, Table } from '@/components/ui';
 import { useToast } from '@/components/toast';
+import { IMPORT_FIELDS } from '../../../../../../shared/src/lead-import';
 
-const FIELDS = ['ignore', 'email', 'firstName', 'lastName', 'fullName', 'title', 'companyName', 'companyDomain', 'website', 'linkedinUrl', 'custom.youtubeUrl', 'custom.instagramUrl', 'custom.facebookUrl', 'custom.socialUrl', 'custom.transcriptUrl', 'custom.publicProfileUrl', 'custom.notes', 'phone', 'country', 'city', 'timezone', 'tags'];
+const FIELDS = ['ignore', ...IMPORT_FIELDS, 'custom.youtubeUrl', 'custom.instagramUrl', 'custom.facebookUrl', 'custom.socialUrl', 'custom.transcriptUrl', 'custom.publicProfileUrl', 'custom.notes'];
+const FIELD_LABELS: Record<string, string> = {
+  ignore: 'Skip column', linkedinUrl: 'Person LinkedIn URL', phone: 'Primary phone',
+  country: 'Contact country', city: 'Contact city', companyLinkedinUrl: 'Company LinkedIn URL',
+  companyIndustry: 'Company industry', companyEmployeeCount: 'Company employee count',
+  companyCity: 'Company city', companyCountry: 'Company country',
+};
 interface Upload { importId: string; headers: string[]; sampleRows: string[][]; suggestedMapping: Record<string, string> }
 interface ImportJob { id: string; targetListId: string | null; fileName: string; status: string; totalRows: number; importedRows: number; updatedRows: number; skippedRows: number; errorRows: number; errors: Array<{ row: number; error: string; retryable?: boolean }>; createdAt: string }
 
@@ -84,16 +91,25 @@ function ImportForm({ initialDestination }: { initialDestination: string }) {
       ) : (
         <div className="space-y-4">
           <Card title="2. Map columns">
+            <p className="mb-3 text-sm text-slate-500">Columns without a matching field are saved as custom fields on the lead. Choose Skip column to exclude one.</p>
             <Table head={['File column', 'Sample', 'Maps to']}>
-              {upload.headers.map((h, i) => (
-                <tr key={h}>
-                  <td className="td font-medium">{h}</td>
-                  <td className="td text-xs text-slate-500">{upload.sampleRows.map((r) => r[i]).filter(Boolean).slice(0, 2).join(', ')}</td>
-                  <td className="td w-60">
-                    <Select value={mapping[h] ?? 'ignore'} onChange={(e) => setMapping({ ...mapping, [h]: e.target.value })} options={[...FIELDS.map((f) => ({ value: f, label: f })), { value: `custom.${h.replace(/[^a-zA-Z0-9_]/g, '_')}`, label: `custom field "${h}"` }]} />
-                  </td>
-                </tr>
-              ))}
+              {upload.headers.map((header, index) => {
+                const customField = `custom.${header}`;
+                const selected = mapping[header] ?? 'ignore';
+                const options = [...new Set([...FIELDS, customField, selected])].map(field => ({
+                  value: field,
+                  label: field === customField ? `Save as custom field: ${header}` : FIELD_LABELS[field] ?? field,
+                }));
+                return (
+                  <tr key={header}>
+                    <td className="td font-medium">{header}</td>
+                    <td className="td text-xs text-slate-500">{upload.sampleRows.map(row => row[index]).filter(Boolean).slice(0, 2).join(', ')}</td>
+                    <td className="td w-60">
+                      <Select aria-label={`Map ${header}`} value={selected} onChange={event => setMapping({ ...mapping, [header]: event.target.value })} options={options} />
+                    </td>
+                  </tr>
+                );
+              })}
             </Table>
           </Card>
           <Card title="3. Options">

@@ -39,6 +39,31 @@ describe('CSV import / export', () => {
     expect(await db().company.count({ where: { workspaceId: s.workspaceId, domain: 'acme.io' } })).toBe(1);
   });
 
+  it('stores Apollo metadata on new and existing leads while mapping company fields', async () => {
+    const s = await createUserSession('apollo-import@example.test');
+    const auth = { 'x-csrf-token': s.csrf };
+    const existing = await addLead(s.workspaceId, 'existing@acme.io', { customFields: { previous: 'keep' } });
+    const csv = [
+      'Email,Company Name,Website,Country,Company Country,# Employees,Industry,Company Linkedin Url,Secondary Email,Email Status,Do Not Call',
+      'existing@acme.io,Acme,https://acme.io,India,Singapore,"7,500",Software,https://www.linkedin.com/company/acme,backup@acme.io,Verified,false',
+      'new@acme.io,Acme,https://acme.io,United States,Singapore,"7,500",Software,https://www.linkedin.com/company/acme,,Verified,true',
+    ].join('\n');
+    const upload = await s.agent.post(`/api/v1/w/${s.workspaceId}/imports`).set(auth).attach('file', Buffer.from(csv), 'apollo.csv');
+    expect(upload.status).toBe(201);
+    const start = await s.agent.post(`/api/v1/w/${s.workspaceId}/imports/${upload.body.importId}/start`).set(auth)
+      .send({ mapping: upload.body.suggestedMapping, dedupeMode: 'update' });
+    expect(start.status).toBe(202);
+    await expect(processImport(s.workspaceId, upload.body.importId)).resolves.toMatchObject({ imported: 1, updated: 1, errors: 0 });
+    const updated = await db().lead.findUniqueOrThrow({ where: { id: existing.id }, include: { company: true } });
+    expect(updated).toMatchObject({
+      country: 'IN', emailVerificationStatus: existing.emailVerificationStatus,
+      company: { country: 'SG', employeeCount: 7500, industry: 'Software', linkedinUrl: 'https://www.linkedin.com/company/acme' },
+      customFields: { previous: 'keep', Country: 'India', 'Secondary Email': 'backup@acme.io', 'Email Status': 'Verified', 'Do Not Call': 'false' },
+    });
+    const created = await db().lead.findFirstOrThrow({ where: { workspaceId: s.workspaceId, emailNormalized: 'new@acme.io' } });
+    expect(created).toMatchObject({ country: 'US', companyId: updated.companyId, emailVerificationStatus: 'UNVERIFIED', customFields: { 'Do Not Call': 'true' } });
+  });
+
   it('retries recoverable rows and preserves successful imports and invalid-row diagnostics', async () => {
     const s = await createUserSession('import-retry@example.test');
     const auth = { 'x-csrf-token': s.csrf };
