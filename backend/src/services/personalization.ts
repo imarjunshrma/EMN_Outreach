@@ -547,6 +547,7 @@ export async function holdForAutoSend(workspaceId: string, campaignId: string, l
 
 async function generateForLeadOnce(workspaceId: string, campaignId: string, leadId: string, stepId: string, opts: GenerateOptions = {}) {
   const campaign = await loadCampaign(workspaceId, campaignId);
+  if (campaign.emailSequenceUploadId) throw new AppError('CAMPAIGN_STATE', 'Uploaded-sheet campaigns use their imported email content.', 409);
   const lead = await db().lead.findFirst({ where: { id: leadId, workspaceId }, include: { company: true } });
   if (!lead) throw NotFound('Lead');
   if (!(await campaignAudience(workspaceId, campaignId, [leadId])).includes(leadId)) throw NotFound('Campaign prospect');

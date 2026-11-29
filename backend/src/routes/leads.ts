@@ -10,11 +10,11 @@ import * as crm from '../services/crm.js';
 import * as ops from '../services/ops.js';
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024, files: 1 } });
-function readFile(req: Request, res: Response): Promise<{ originalname: string; buffer: Buffer }> {
+export function readFile(req: Request, res: Response): Promise<{ originalname: string; buffer: Buffer }> {
   return new Promise((resolve, reject) => upload.single('file')(req, res, (err) => {
     if (err) return reject(err);
     const f = (req as Request & { file?: Express.Multer.File }).file;
-    if (!f) return reject(BadRequest('VALIDATION_FAILED', 'Attach a CSV file in the "file" field'));
+    if (!f) return reject(BadRequest('VALIDATION_FAILED', 'Attach a file in the "file" field'));
     resolve({ originalname: f.originalname, buffer: f.buffer });
   }));
 }

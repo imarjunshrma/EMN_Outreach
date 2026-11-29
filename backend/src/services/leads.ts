@@ -674,9 +674,9 @@ export async function exportLeadsCsv(workspaceId: string, q: Partial<z.infer<typ
     const s = v === null || v === undefined ? '' : String(v);
     return /^[=+\-@\t\r]/.test(s) ? `'${s}` : s; // CSV formula-injection guard
   };
-  const rows = leads.map((l) => [l.email, l.firstName, l.lastName, l.title, l.company?.name, l.company?.domain, l.country, l.city, l.status, l.emailVerificationStatus, l.currentScore, l.qualificationReview, l.qualificationReviewReason, l.lawfulBasis, l.source?.name, l.tags.join(';'), l.createdAt.toISOString()].map(safe));
+  const rows = leads.map((l) => [l.id, l.email, l.firstName, l.lastName, l.title, l.company?.name, l.company?.domain, l.country, l.city, l.status, l.emailVerificationStatus, l.currentScore, l.qualificationReview, l.qualificationReviewReason, l.lawfulBasis, l.source?.name, l.tags.join(';'), l.createdAt.toISOString()].map(safe));
   await audit(workspaceId, actor, 'lead.exported', undefined, { count: leads.length });
-  return stringify([['email', 'firstName', 'lastName', 'title', 'company', 'companyDomain', 'country', 'city', 'status', 'verification', 'score', 'qualificationReview', 'qualificationReviewReason', 'lawfulBasis', 'source', 'tags', 'createdAt'], ...rows]);
+  return stringify([['lead_id', 'email', 'firstName', 'lastName', 'title', 'company', 'companyDomain', 'country', 'city', 'status', 'verification', 'score', 'qualificationReview', 'qualificationReviewReason', 'lawfulBasis', 'source', 'tags', 'createdAt'], ...rows]);
 }
 
 export async function getImport(workspaceId: string, id: string) {

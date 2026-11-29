@@ -1,3 +1,5 @@
+import { readFile } from './leads.js';
+import * as sheets from '../services/uploaded-email-sequences.js';
 import { blockBrowserE2eDelivery } from '../core/browser-e2e-safety.js';
 import * as warmup from '../services/warmup.js';
 import { listUncertainSends, ReconciliationSchema, resolveUncertainSend } from '../services/send-reconciliation.js';
@@ -5,7 +7,7 @@ import { emptyTracking, trackingTotals } from '../services/tracking-analytics.js
 import { z } from 'zod';
 import { route, Paging, paged } from '../http/router.js';
 import { db } from '../core/db.js';
-import { NotFound } from '../core/errors.js';
+import { BadRequest, NotFound } from '../core/errors.js';
 import * as engine from '../services/engine.js';
 import * as accounts from '../services/accounts.js';
 import * as inbox from '../services/inbox.js';
@@ -20,7 +22,22 @@ import { requireSecret } from '../services/integrations.js';
 
 // ---------------------------------------------------------------- campaigns
 route({ method: 'get', path: '/w/:workspaceId/campaigns', tag: 'Campaigns', summary: 'Campaigns with headline stats', auth: 'workspace', role: 'VIEWER', handler: (c) => engine.listCampaigns(c.workspaceId) });
-route({ method: 'post', path: '/w/:workspaceId/campaigns', tag: 'Campaigns', summary: 'Create a campaign (DRAFT)', auth: 'workspace', role: 'MEMBER', body: engine.CampaignSettingsSchema, handler: (c) => engine.createCampaign(c.workspaceId, c.body, c.actor) });
+route({ method: 'post', path: '/w/:workspaceId/campaigns', tag: 'Campaigns', summary: 'Create a campaign (DRAFT)', auth: 'workspace', role: 'MEMBER', body: engine.CampaignCreateSchema, handler: (c) => engine.createCampaign(c.workspaceId, c.body, c.actor) });
+route({ method: 'get', path: '/w/:workspaceId/email-sequence-uploads', tag: 'Campaigns', summary: 'List uploaded sequence sets', auth: 'workspace', role: 'VIEWER', handler: c => sheets.listUploads(c.workspaceId) });
+route({ method: 'post', path: '/w/:workspaceId/email-sequence-uploads/preview', tag: 'Campaigns', summary: 'Read email sheet headers', auth: 'workspace', role: 'MEMBER', rateLimit: { limit: 30, windowSec: 3600, key: 'workspace' },
+  handler: async c => sheets.sheetPreview((await readFile(c.req, c.res)).buffer) });
+route({ method: 'post', path: '/w/:workspaceId/email-sequence-uploads', tag: 'Campaigns', summary: 'Import a new immutable email sequence set', auth: 'workspace', role: 'MEMBER', rateLimit: { limit: 30, windowSec: 3600, key: 'workspace' },
+  handler: async c => {
+    const file = await readFile(c.req, c.res);
+    const mapping = z.string().transform((value, ctx) => {
+      try { return JSON.parse(value) as unknown; }
+      catch { ctx.addIssue({ code: 'custom', message: 'Invalid column mapping' }); return z.NEVER; }
+    }).pipe(sheets.MappingSchema).safeParse(c.req.body?.mapping);
+    if (!mapping.success) throw BadRequest('VALIDATION_FAILED', 'Invalid column mapping.');
+    return sheets.importSheet(c.workspaceId, file, mapping.data, c.actor);
+  } });
+route({ method: 'get', path: '/w/:workspaceId/campaigns/:id/uploaded-sequences', tag: 'Campaigns', summary: 'Preview the selected uploaded sequences', auth: 'workspace', role: 'VIEWER', query: Paging.extend({ leadId: z.uuid().optional() }),
+  handler: c => sheets.campaignSheet(c.workspaceId, c.params.id, c.query.page, c.query.pageSize, c.query.leadId) });
 route({ method: 'get', path: '/w/:workspaceId/campaigns/:id', tag: 'Campaigns', summary: 'Campaign with sequence, lists and mailboxes', auth: 'workspace', role: 'VIEWER', handler: async (c) => ({ ...await engine.getCampaign(c.workspaceId, c.params.id), workspaceDeliveryEnabled: await engine.workspaceCampaignDeliveryEnabled(c.workspaceId) }) });
 route({ method: 'get', path: '/w/:workspaceId/campaigns/:id/activity', tag: 'Campaigns', summary: 'Campaign activity for sent messages, engagement, replies, and opt-outs', auth: 'workspace', role: 'VIEWER', query: Paging,
   handler: async (c) => {
@@ -58,6 +75,7 @@ route({ method: 'post', path: '/w/:workspaceId/campaigns/:id/export-smartlead', 
   handler: async (c) => {
     blockBrowserE2eDelivery('campaign.external-export');
     const camp = await engine.getCampaign(c.workspaceId, c.params.id);
+    if (camp.emailSequenceUploadId) throw BadRequest('VALIDATION_FAILED', 'Uploaded sequences are sent through Outvexa mailboxes.');
     await engine.assertManualCampaignDelivery(c.workspaceId, camp);
     const { secret } = await requireSecret(c.workspaceId, 'smartlead');
     const members = await db().leadListMember.findMany({ where: { workspaceId: c.workspaceId, listId: { in: camp.lists.map((l) => l.listId) } }, include: { lead: { include: { company: true } } }, distinct: ['leadId'] });

@@ -1,5 +1,6 @@
 'use client';
 
+import { EmailSheetPicker } from '@/components/uploaded-email-sequences';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useState } from 'react';
@@ -15,11 +16,13 @@ export default function Campaigns() {
   const q = useWsQuery<Campaign[]>('/campaigns');
   const [open, setOpen] = useState(false);
   const [name, setName] = useState('');
+  const [source, setSource] = useState('ai');
+  const [uploadId, setUploadId] = useState('');
   const [folder, setFolder] = useState('');
   const [tag, setTag] = useState('');
   const [org, setOrg] = useState<{ id: string; folder: string; tags: string } | null>(null);
   const organize = useWsMutation(() => ({ path: `/campaigns/${org!.id}/organize`, method: 'PATCH', body: { folder: org!.folder.trim() || null, tags: org!.tags.split(',').map((t) => t.trim()).filter(Boolean) } }), { success: 'Saved', onSuccess: () => setOrg(null) });
-  const create = useWsMutation(() => ({ path: '/campaigns', body: { name } }), { success: 'Campaign created', onSuccess: (r: unknown) => router.push(`/w/${ws}/campaigns/${(r as { id: string }).id}`) });
+  const create = useWsMutation(() => ({ path: '/campaigns', body: { name, ...(source === 'uploaded' ? { emailSequenceUploadId: uploadId } : {}) } }), { success: 'Campaign created', onSuccess: (r: unknown) => router.push(`/w/${ws}/campaigns/${(r as { id: string }).id}`) });
   return (
     <>
       <PageHeader title="Campaigns & sequences" subtitle="Build a sequence, pick lists and mailboxes, submit for approval. Nothing is sent until a manager approves the exact content." actions={<Button onClick={() => setOpen(true)}>New campaign</Button>} />
@@ -47,8 +50,12 @@ export default function Campaigns() {
       <Modal open={!!org} onClose={() => setOrg(null)} title="Folder & tags" footer={<Button loading={organize.isPending} onClick={() => organize.mutate()}>Save</Button>}>
         {org && <><Field label="Folder"><Input value={org.folder} onChange={(e) => setOrg({ ...org, folder: e.target.value })} placeholder="Q1 — US doctors" /></Field><Field label="Tags (comma separated)"><Input value={org.tags} onChange={(e) => setOrg({ ...org, tags: e.target.value })} /></Field><p className="mt-2 text-xs text-slate-500">Organising does not change the campaign’s approval.</p></>}
       </Modal>
-      <Modal open={open} onClose={() => setOpen(false)} title="New campaign" footer={<Button disabled={!name.trim()} loading={create.isPending} onClick={() => create.mutate()}>Create</Button>}>
-        <Field label="Name"><Input value={name} onChange={(e) => setName(e.target.value)} placeholder="UK consultants — podcast growth" /></Field>
+      <Modal open={open} onClose={() => setOpen(false)} title="New campaign" footer={<Button disabled={!name.trim() || (source === 'uploaded' && !uploadId)} loading={create.isPending} onClick={() => create.mutate()}>Create</Button>}>
+        <Field label="Name"><Input value={name} onChange={(e) => setName(e.target.value)} aria-label="Campaign name" placeholder="UK consultants — podcast growth" /></Field>
+        <Field label="Email content source"><Select value={source} onChange={event => setSource(event.target.value)} options={[
+          { value: 'ai', label: 'AI-generated emails' }, { value: 'uploaded', label: 'Uploaded Email Sheet' },
+        ]} /></Field>
+        {source === 'uploaded' && <EmailSheetPicker uploadId={uploadId} onChange={setUploadId} />}
       </Modal>
     </>
   );

@@ -24,11 +24,11 @@ function prepareWorkbook(bytes: Uint8Array<ArrayBuffer>): ArrayBuffer {
   return new Uint8Array(zipSync(xml, { level: 0 })).buffer;
 }
 
-export async function workbookToCsv(file: File): Promise<File> {
+export async function workbookToCsv(file: File, options?: { preserveWhitespace?: boolean }): Promise<File> {
   let rows: SheetData;
   try {
     const workbook = prepareWorkbook(new Uint8Array(await file.arrayBuffer()));
-    rows = await readSheet(workbook, 1);
+    rows = await readSheet(workbook, 1, { trim: !options?.preserveWhitespace });
   } catch (error) {
     if (error instanceof Error && error.message === 'Expanded workbook is too large') throw new Error('Choose a workbook with less than 40 MB of expanded spreadsheet data.', { cause: error });
     throw new Error('The first worksheet could not be read. Check that the file is an Excel .xlsx workbook.', { cause: error });

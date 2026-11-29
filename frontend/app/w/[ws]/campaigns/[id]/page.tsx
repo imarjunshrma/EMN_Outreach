@@ -2,6 +2,7 @@
 
 import { TrackingTotals, type TrackingCounts } from '@/components/tracking-totals';
 
+import { EmailSheetPreview, EmailSheetSchedule } from '@/components/uploaded-email-sequences';
 import Link from 'next/link';
 import { useParams } from 'next/navigation';
 import { useEffect, useState } from 'react';
@@ -51,7 +52,7 @@ export default function CampaignDetail() {
           </>}
             actions={<>
               <Button variant="secondary" loading={validate.isPending} onClick={() => { if (c.status === 'PREPARING') setTab('settings'); validate.mutate(); }}>Validate sending setup</Button>
-              {['DRAFT', 'PREPARING'].includes(c.status) && <Button variant="secondary" loading={action.isPending} onClick={() => { setTab('ai'); action.mutate({ a: 'prepare', body: { autonomous: true, afterLeadId: latestPreparation?.options?.nextLeadId ?? undefined } }); }}>{latestPreparation?.options?.nextLeadId ? 'Continue draft preparation' : c.status === 'PREPARING' ? 'Run draft preparation again' : 'Prepare drafts'}</Button>}
+              {!c.emailSequenceUploadId && ['DRAFT', 'PREPARING'].includes(c.status) && <Button variant="secondary" loading={action.isPending} onClick={() => { setTab('ai'); action.mutate({ a: 'prepare', body: { autonomous: true, afterLeadId: latestPreparation?.options?.nextLeadId ?? undefined } }); }}>{latestPreparation?.options?.nextLeadId ? 'Continue draft preparation' : c.status === 'PREPARING' ? 'Run draft preparation again' : 'Prepare drafts'}</Button>}
               {c.status === 'PREPARING' && <Button variant="secondary" onClick={() => action.mutate({ a: 'pause' })}>{latestPreparation?.status === 'COMPLETED' && !latestPreparation?.options?.nextLeadId ? 'Return to campaign setup' : 'Pause draft preparation'}</Button>}
               {['DRAFT', 'PENDING_APPROVAL'].includes(c.status) && c.status === 'DRAFT' && <Button onClick={() => action.mutate({ a: 'submit' })} loading={action.isPending}>Submit for approval</Button>}
               {c.status === 'PENDING_APPROVAL' && <Button onClick={() => action.mutate({ a: 'approve' })} loading={action.isPending}>Approve</Button>}
@@ -70,11 +71,11 @@ export default function CampaignDetail() {
             </div>
           )}
           {['APPROVED', 'RUNNING', 'PAUSED'].includes(c.status) && <div className="mb-4"><Notice kind="warning">Editing the sequence or settings sends this campaign back for approval and stops sending until it is re-approved.</Notice></div>}
-          <Tabs active={tab} onChange={setTab} tabs={[{ id: 'sequence', label: 'Sequence builder' }, { id: 'ai', label: 'AI personalization' }, ...(owner.allowed ? [{ id: 'mygen', label: 'Generate with my AI' }] : []), { id: 'preview', label: 'Preview & test' }, { id: 'settings', label: 'Settings & schedule' }, { id: 'audience', label: 'Lists & mailboxes' }, { id: 'recipients', label: 'Recipients' }, { id: 'review', label: 'Review queue' }, { id: 'log', label: 'Send log' }, { id: 'activity', label: 'Activity' }, { id: 'results', label: 'A/B & step results' }, { id: 'versions', label: 'Versions' }]} />
-          {tab === 'sequence' && <SequenceBuilder campaign={c} />}
-          {tab === 'ai' && <CampaignAiPanel campaign={c} />}
-          {tab === 'mygen' && owner.allowed && <MyAiGenerate campaignId={c.id} />}
-          {tab === 'preview' && <PreviewPanel campaign={c} />}
+          <Tabs active={tab} onChange={setTab} tabs={[{ id: 'sequence', label: c.emailSequenceUploadId ? 'Sequence timing' : 'Sequence builder' }, ...(!c.emailSequenceUploadId ? [{ id: 'ai', label: 'AI personalization' }, ...(owner.allowed ? [{ id: 'mygen', label: 'Generate with my AI' }] : [])] : []), { id: 'preview', label: c.emailSequenceUploadId ? 'Preview uploaded emails' : 'Preview & test' }, { id: 'settings', label: 'Settings & schedule' }, { id: 'audience', label: 'Lists & mailboxes' }, { id: 'recipients', label: 'Recipients' }, { id: 'review', label: 'Review queue' }, { id: 'log', label: 'Send log' }, { id: 'activity', label: 'Activity' }, { id: 'results', label: 'A/B & step results' }, { id: 'versions', label: 'Versions' }]} />
+          {tab === 'sequence' && (c.emailSequenceUploadId ? <EmailSheetSchedule campaignId={c.id} steps={c.sequence?.steps ?? []} /> : <SequenceBuilder campaign={c} />)}
+          {tab === 'ai' && !c.emailSequenceUploadId && <CampaignAiPanel campaign={c} />}
+          {tab === 'mygen' && !c.emailSequenceUploadId && owner.allowed && <MyAiGenerate campaignId={c.id} />}
+          {tab === 'preview' && (c.emailSequenceUploadId ? <EmailSheetPreview campaignId={c.id} /> : <PreviewPanel campaign={c} />)}
           {tab === 'versions' && <VersionsPanel campaign={c} />}
           {tab === 'settings' && <>
             <Card title="Preparation and delivery" className="mb-4">
@@ -89,7 +90,7 @@ export default function CampaignDetail() {
             <SettingsForm campaign={c} />
           </>}
           {tab === 'audience' && <Audience campaign={c} />}
-          {tab === 'recipients' && <Recipients id={id} canGenerate={owner.allowed} />}
+          {tab === 'recipients' && <Recipients id={id} canGenerate={owner.allowed && !c.emailSequenceUploadId} />}
           {tab === 'review' && <ReviewPanel campaignId={id} />}
           {tab === 'log' && <SendLog id={id} />}
           {tab === 'activity' && <CampaignActivity id={id} />}
