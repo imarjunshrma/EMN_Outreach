@@ -1,4 +1,4 @@
-import { isCompanySource, sourceFailureCode } from '../../../shared/src/autonomous-evidence.js';
+import { isCompanySource, partitionCitationIds, researchContextOutcome, sourceFailureCode } from '../../../shared/src/autonomous-evidence.js';
 import { initialCoverage, overallCoverage, type ResearchArea } from '../../../shared/src/research-coverage.js';
 import { z } from 'zod';
 import { CampaignAiOverridesSchema, researchFocusText } from '../../../shared/src/ai-studio.js';
@@ -323,7 +323,8 @@ async function collectResearch(workspaceId: string, target: ResearchTarget) {
   const pendingExtractionIds: string[] = [];
   const reportCoverage = (technicalFailure = false) => ({
     ...coverage, sourceProvenance, sourceFailures,
-    researchOutcome: evidence.some(item => sourceUrlKey(item.url)) ? null : 'INSUFFICIENT_CONTEXT',
+    ...(({ outcome, sourceAccess }) => ({ researchOutcome: outcome, sourceAccessOutcome: sourceAccess }))(
+      researchContextOutcome(evidence.filter(item => sourceUrlKey(item.url)).length, sourceFailures)),
     pendingExtractionIds: technicalFailure ? evidence.filter((item) => sourceUrlKey(item.url)).map((item) => item.id) : pendingExtractionIds,
     ...(previous || target.retryMissing ? { retry: retrySummary(technicalFailure) } : {}),
   });
@@ -494,6 +495,16 @@ async function collectResearch(workspaceId: string, target: ResearchTarget) {
           ((e as { code?: string }).code === 'ROBOTS_DISALLOWED' || (e as { status?: number }).status === 404)) {
         try { await fetchAndStore(root, 'WEBSITE', 'company'); }
         catch (alternative) { errors.push(`Company homepage: ${(alternative as Error).message}`); }
+      } else {
+        // An unreadable robots.txt or an unavailable host is not a restriction. The company's other
+        // canonical host (www/apex) is a separate permitted source with its own robots.txt check; try it
+        // once within the page budget. A restriction (robots disallow, 401/403) is never worked around.
+        const code = sourceFailureCode((e as { code?: string }).code, (e as { status?: number }).status);
+        const alternate = alternateCompanyHost(home);
+        if (code !== 'SOURCE_RESTRICTED' && alternate && !isRestrictedResearchHost(new URL(alternate).hostname) && !visited.has(sourceUrlKey(alternate)!) && pageCount < rules.maxPagesPerRun) {
+          try { await fetchAndStore(alternate, 'WEBSITE', 'company'); }
+          catch (alternative) { errors.push(`Company alternate host: ${(alternative as Error).message}`); }
+        }
       }
     }
   }
@@ -713,8 +724,8 @@ export async function getReport(workspaceId: string, id: string) {
   const r = await db().researchReport.findFirst({ where: { id, workspaceId }, include: { evidence: { select: { id: true, url: true, title: true, sourceType: true, fetchedAt: true, publishedAt: true, httpStatus: true } }, claims: { include: { evidence: { select: { url: true, title: true, fetchedAt: true, publishedAt: true } } } }, lead: { select: { id: true, email: true, firstName: true, lastName: true } }, company: { select: { id: true, name: true, domain: true } } } });
   if (!r) throw NotFound('Research report');
   const grounded = r.claims.filter((claim) => claim.status === 'SUPPORTED' && claim.category !== 'opportunity' && !claim.evidence.url.startsWith('search:'));
-  const { retry, sourceProvenance, sourceFailures, researchOutcome, pendingExtractionIds: _pending, ...savedAreas } = (r.coverage ?? {}) as Partial<ReturnType<typeof initialCoverage>> & {
-    retry?: unknown; sourceProvenance?: unknown; sourceFailures?: unknown; researchOutcome?: string; pendingExtractionIds?: string[];
+  const { retry, sourceProvenance, sourceFailures, researchOutcome, sourceAccessOutcome, pendingExtractionIds: _pending, ...savedAreas } = (r.coverage ?? {}) as Partial<ReturnType<typeof initialCoverage>> & {
+    retry?: unknown; sourceProvenance?: unknown; sourceFailures?: unknown; researchOutcome?: string; sourceAccessOutcome?: string | null; pendingExtractionIds?: string[];
   };
   const areas = { ...initialCoverage(), ...savedAreas };
   const { getConfig } = await import('./ai-studio.js');
@@ -747,7 +758,7 @@ export async function getReport(workspaceId: string, id: string) {
   ];
   const evidenceQuality = grounded.length === 0 ? (r.claims.some((claim) => claim.status === 'NEEDS_REVIEW') ? 'AWAITING_REVIEW' : 'INSUFFICIENT') : grounded.some((claim) => claim.confidence >= 0.8) ? 'HAS_HIGH_CONFIDENCE_CITATIONS' : 'LIMITED';
   const researchCompleteness = overallCoverage(areas);
-  return { ...r, coverage: { areas, retry, sourceProvenance, sourceFailures, researchOutcome, researchCompleteness, evidenceQuality, supportedClaims: grounded.length, missingInformation } };
+  return { ...r, coverage: { areas, retry, sourceProvenance, sourceFailures, researchOutcome, sourceAccessOutcome: sourceAccessOutcome ?? null, researchCompleteness, evidenceQuality, supportedClaims: grounded.length, missingInformation } };
 }
 
 export async function listReports(workspaceId: string, q: { page: number; pageSize: number; status?: string }) {
@@ -975,6 +986,17 @@ export function leadVars(lead: { firstName: string | null; lastName: string | nu
   };
 }
 
+/** The www/apex counterpart of a company homepage, as a separate permitted source. */
+export function alternateCompanyHost(home: string) {
+  try {
+    const url = new URL('/', home);
+    if (!['http:', 'https:'].includes(url.protocol) || /^\d+\.\d+\.\d+\.\d+$/.test(url.hostname) || !url.hostname.includes('.')) return null;
+    url.hostname = url.hostname.startsWith('www.') ? url.hostname.slice(4) : `www.${url.hostname}`;
+    url.protocol = 'https:';
+    return url.hostname.includes('.') ? url.href : null;
+  } catch { return null; }
+}
+
 export async function factCheck(
   workspaceId: string, leadId: string, email: string, offerFacts: string,
   opts: { claims?: Array<{ id: string; text: string; quote?: string; evidence: { url: string } }>; attribution?: { campaignId?: string | null; leadId?: string | null }; maxLeadCostUsd?: number | null; autonomousScope?: 'READY_PERSON' | 'READY_COMPANY' } = {},
@@ -997,8 +1019,10 @@ export async function factCheck(
     claimIds: [], reason: 'INVALID_QA_OUTPUT: expected separately structured UUID citations.' }], executionId: null };
   const valid = new Set(claims.map((c) => c.id));
   const sentences = r.data.sentences.map(sentence => {
-    if (sentence.claimIds.every(id => z.uuid().safeParse(id).success && valid.has(id)) && (sentence.verdict !== 'SUPPORTED' || sentence.claimIds.length)) return sentence;
-    return { ...sentence, claimIds: [], verdict: 'UNSUPPORTED' as const, reason: `${sentence.reason} (unknown or ineligible claim citation)` };
+    const { malformed, ineligible } = partitionCitationIds(sentence.claimIds, valid);
+    if (!malformed.length && !ineligible.length && (sentence.verdict !== 'SUPPORTED' || sentence.claimIds.length)) return sentence;
+    return { ...sentence, claimIds: [], verdict: 'UNSUPPORTED' as const,
+      reason: `${sentence.reason} (${malformed.length ? 'MALFORMED_CITATION: claim references must be separate UUIDs' : ineligible.length ? 'unknown or ineligible claim citation' : 'a supported verdict requires a claim citation'})` };
   });
   const passed = sentences.length > 0 && sentences.every((s) => s.verdict !== 'UNSUPPORTED') && !hasUnresolvedVariables(email);
   return { passed, sentences, executionId: r.executionId };

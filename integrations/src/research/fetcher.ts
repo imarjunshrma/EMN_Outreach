@@ -136,7 +136,8 @@ function evaluateRobots(body: string, url: URL, userAgent: string) {
       applies ||= agent === '*' || agent === product || agent.includes('emn-outreach');
     } else if (key === 'allow' || key === 'disallow') {
       hasRules = true;
-      if (!hasAgent || (value && !value.startsWith('/'))) malformed = true;
+      // RFC 9309 paths start with '/'; a leading '*' wildcard is the widely used pattern extension.
+      if (!hasAgent || (value && !value.startsWith('/') && !value.startsWith('*'))) malformed = true;
       if (applies && key === 'disallow' && value &&
           (robotsPathMatches(value, path) || robotsPathMatches(normalizeRulePath(value), normalizedPath))) return 'ROBOTS_DISALLOWED';
     }

@@ -53,9 +53,9 @@ function factChecker(req: StructuredRequest) {
   const email = req.user.split('</untrusted_content>')[0];
   const claims = [...req.user.matchAll(/- \[([0-9a-f-]{36})\] <untrusted_content source="claim">\n([^\n]+)/g)].map((m) => ({ id: m[1], text: m[2].trim() }));
   const sentences = email.split(/(?<=[.?!])\s+/).filter((s) => s.trim().length > 3).map((text) => {
-    if (/Series B|award|raised \$/.test(text)) return { text, verdict: 'UNSUPPORTED', claimId: null, reason: 'not in evidence' };
+    if (/Series B|award|raised \$/.test(text)) return { text, verdict: 'UNSUPPORTED', claimIds: [], reason: 'not in evidence' };
     const c = claims.find((x) => text.toLowerCase().includes(x.text.toLowerCase().replace(/\.$/, '').slice(0, 30)));
-    return c ? { text, verdict: 'SUPPORTED', claimId: c.id, reason: 'matches claim' } : { text, verdict: 'GENERIC', claimId: null, reason: 'generic' };
+    return c ? { text, verdict: 'SUPPORTED', claimIds: [c.id], reason: 'matches claim' } : { text, verdict: 'GENERIC', claimIds: [], reason: 'generic' };
   });
   return { sentences };
 }
@@ -355,7 +355,7 @@ describe('AI personalization engine', () => {
     // one generation's estimate so the first email fits and the second does not.
     const { estimateCallCost } = await import('../../backend/src/services/ai.js');
     const pv = await pz.promptPreview(s.workspaceId, campaignId, leads[0].id, steps[0].id);
-    const est1 = await estimateCallCost(s.workspaceId, 'PERSONALIZATION', JSON.stringify(pv.prompt).length + 4000, 1500);
+    const est1 = await estimateCallCost(s.workspaceId, 'PERSONALIZATION', JSON.stringify(pv.prompt).length + 4000); // uses the task's configured output limit, as the real call does
     await engine.updateCampaignAi(s.workspaceId, campaignId, { maxAiCostPerLeadUsd: Number((est1.usd + 0.002).toFixed(4)) }, ACTOR);
     const first = await pz.generateForLead(s.workspaceId, campaignId, leads[0].id, steps[0].id);
     expect(first.status).toBe('GENERATED');

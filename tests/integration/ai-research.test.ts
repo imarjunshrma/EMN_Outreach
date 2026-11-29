@@ -44,6 +44,9 @@ describe('AI orchestrator', () => {
     expect(repaired.data.subjects).toEqual(['fixed']);
     expect(await db().aiExecution.findUniqueOrThrow({ where: { id: repaired.executionId } })).toMatchObject({ status: 'SUCCEEDED', generationMode: 'structured' });
     fakes.anthropic.failWith = new ProviderError('anthropic', 'HTTP 401 invalid key', 401);
+    // Paid fallback runs only with explicit consent for this task's exact fallback provider and model.
+    const { updateRoute } = await import('../../backend/src/services/ai.js');
+    await updateRoute(s.workspaceId, { task: 'SUBJECT_LINES', provider: 'ANTHROPIC', model: 'claude-haiku-5-5', fallbackProvider: 'OPENAI', fallbackModel: 'my-openai-model', fallbackEnabled: true }, { type: 'SYSTEM' });
     fakes.openai.on('SUBJECT_LINES', () => ({ subjects: ['from openai'] }));
     const r = await runAi<{ subjects: string[] }>(s.workspaceId, 'SUBJECT_LINES', { body: 'x', lead: '{}', count: '1' });
     expect(r.provider).toBe('OPENAI');
@@ -135,7 +138,7 @@ describe('evidence-backed research, scoring and writing', () => {
 
     // Writer: unknown claim ids are dropped; fact check result is returned
     fakes.anthropic.on('EMAIL_WRITING', () => ({ subject: 'Your podcast', firstLine: null, body: 'Saw you host a weekly podcast.', usedClaimIds: [report.claims[1].id, 'ghost'] }));
-    fakes.anthropic.on('FACT_CHECK', () => ({ sentences: [{ text: 'Saw you host a weekly podcast.', verdict: 'SUPPORTED', claimId: report.claims[1].id, reason: 'claim' }] }));
+    fakes.anthropic.on('FACT_CHECK', () => ({ sentences: [{ text: 'Saw you host a weekly podcast.', verdict: 'SUPPORTED', claimIds: [report.claims[1].id], reason: 'claim' }] }));
     const draft = await generateEmail(s.workspaceId, { leadId: lead.id, mode: 'full', templateSubject: '', templateBody: '', previousEmails: '', instructions: '' });
     expect(draft.usedClaimIds).toEqual([report.claims[1].id]);
     expect(draft.factCheck.passed).toBe(true);

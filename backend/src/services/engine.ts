@@ -23,6 +23,7 @@ import { variantSeedFor, contentHashOf, createBatch, cancelPreparationBatches, W
 import { buildSnapshot } from './ai-studio.js';
 import { CampaignAiOverridesSchema } from '../../../shared/src/ai-studio.js';
 import { captureCampaignTaskExecution } from './ai.js';
+import { queryableIds } from '../../../shared/src/autonomous-evidence.js';
 
 // =====================================================================================
 // Campaign management
@@ -422,7 +423,8 @@ export async function listOutbound(workspaceId: string, q: { page: number; pageS
 export async function getOutbound(workspaceId: string, id: string) {
   const o = await db().outboundEmail.findFirst({ where: { id, workspaceId }, include: { enrollment: { include: { lead: true } }, campaign: { select: { id: true, name: true, requireFactCheck: true } }, step: true, variant: true, emailAccount: { select: { emailAddress: true } } } });
   if (!o) throw NotFound('Outbound email');
-  const claims = o.usedClaimIds.length ? await db().researchClaim.findMany({ where: { workspaceId, id: { in: o.usedClaimIds } }, include: { evidence: { select: { url: true } } } }) : [];
+  const claimIds = queryableIds(o.usedClaimIds);
+  const claims = claimIds.length ? await db().researchClaim.findMany({ where: { workspaceId, id: { in: claimIds } }, include: { evidence: { select: { url: true } } } }) : [];
   return { ...o, claims };
 }
 

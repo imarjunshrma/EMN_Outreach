@@ -489,7 +489,7 @@ describe('AI personalization in the send pipeline', () => {
     ai.on('PERSONALIZATION', () => writerFixture(serviceVersionId, claimIds[0], unsafe));
     ai.on('FACT_CHECK', req => {
       const unsupported = req.user.split('</untrusted_content>')[0].includes('winning an award');
-      return { sentences: [{ text: unsupported ? 'Congrats on winning an award last month.' : supportedSignal, verdict: unsupported ? 'UNSUPPORTED' : 'SUPPORTED', claimId: unsupported ? null : claimIds[0], reason: unsupported ? 'Not in the source' : 'Backed by the source' }] };
+      return { sentences: [{ text: unsupported ? 'Congrats on winning an award last month.' : supportedSignal, verdict: unsupported ? 'UNSUPPORTED' : 'SUPPORTED', claimIds: unsupported ? [] : [claimIds[0]], reason: unsupported ? 'Not in the source' : 'Backed by the source' }] };
     });
     const generated = await personalization.generateForLead(s.workspaceId, campaignId, leads[0].id, step.id);
     expect(generated.status).toBe('BLOCKED');

@@ -49,6 +49,18 @@ describe('robots.txt fetch decisions', () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
+  it('reads leading-wildcard rules as patterns and still enforces them', async () => {
+    const { crawler } = fixture(() => new Response('User-agent: *\nDisallow: *?replytocom=\nDisallow: */private$\nSitemap: https://site.example/sitemap.xml'));
+    await expect(crawler.fetchPage(origin + '/about')).resolves.toMatchObject({ status: 200 });
+    await expect(crawler.fetchPage(origin + '/team/private')).rejects.toMatchObject({ code: 'ROBOTS_DISALLOWED' });
+    await expect(crawler.fetchPage(origin + '/post?replytocom=4')).rejects.toMatchObject({ code: 'ROBOTS_DISALLOWED' });
+  });
+
+  it('still holds the crawl for a rule that is neither a path nor a pattern', async () => {
+    const { crawler } = fixture(() => new Response('User-agent: *\nDisallow: private'));
+    await expect(crawler.fetchPage(origin + '/')).rejects.toMatchObject({ code: 'ROBOTS_MALFORMED' });
+  });
+
   it('distinguishes robots timeouts from DNS failures', async () => {
     const stalled = vi.fn(async (_url: string | URL, init?: RequestInit) => new Promise<Response>((_, reject) => {
       init?.signal?.addEventListener('abort', () => reject(new Error('request aborted')), { once: true });
