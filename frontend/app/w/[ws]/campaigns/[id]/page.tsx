@@ -1,5 +1,7 @@
 'use client';
 
+import { campaignStartFromLocal, campaignStartToLocal } from '../../../../../../shared/src/schedule';
+
 import { TrackingTotals, type TrackingCounts } from '@/components/tracking-totals';
 
 import { EmailSheetPreview, EmailSheetSchedule } from '@/components/uploaded-email-sequences';
@@ -29,6 +31,9 @@ export default function CampaignDetail() {
     q.data?.status === 'PREPARING' ? `/campaigns/${id}/personalizations/batches` : null,
     { refetchInterval: 5000 },
   );
+  const display = q.data ? displayState(q.data) : null;
+  const scheduled = display?.state === 'SCHEDULED';
+  const blocked = display?.state === 'BLOCKED' || display?.state === 'FAILED';
   const latestPreparation = preparation.data?.find(batch => batch.options?.prepareProspects);
   const [tab, setTab] = useState('sequence');
   const owner = useAiOwner();
@@ -44,11 +49,12 @@ export default function CampaignDetail() {
       {(c) => (
         <>
           <PageHeader title={c.name} subtitle={<>
-            <Badge>{c.status}</Badge>
+            <Badge>{display?.state ?? c.status}</Badge>
             {c.status === 'PREPARING' && <span className="ml-2 text-xs">Draft preparation {latestPreparation?.status === 'RUNNING' ? 'active' : latestPreparation?.status === 'COMPLETED' ? 'completed' : latestPreparation?.status === 'CANCELLED' ? 'stopped' : 'enabled'}</span>}
-            <span className="ml-2 text-xs">Campaign email sending {c.status === 'RUNNING' && c.workspaceDeliveryEnabled ? 'enabled' : 'off'}</span>
+            <span className="ml-2 text-xs">Campaign email sending {scheduled ? `scheduled for ${campaignStartToLocal(c.scheduledStartAt, c.timezone).replace('T', ' ')} (${c.timezone})` : !blocked && c.status === 'RUNNING' && c.workspaceDeliveryEnabled ? 'enabled' : 'off'}</span>
             {c.approvedAt && <span className="ml-2 text-xs">approved {fmtDate(c.approvedAt)}</span>}
             {c.pauseReason && <span className="ml-2 text-xs text-amber-700">{c.pauseReason}</span>}
+            {display?.reason && display.reason !== c.pauseReason && <span className="ml-2 text-xs text-amber-700">{display.reason}</span>}
           </>}
             actions={<>
               <Button variant="secondary" loading={validate.isPending} onClick={() => { if (c.status === 'PREPARING') setTab('settings'); validate.mutate(); }}>Validate sending setup</Button>
@@ -70,6 +76,7 @@ export default function CampaignDetail() {
               <Notice>Recipients in selected lists: <b>{validation.recipients.total}</b> · currently eligible: <b>{validation.recipients.eligible}</b>{Object.keys(validation.recipients.excluded).length > 0 && <> · excluded: {Object.entries(validation.recipients.excluded).map(([k, v]) => `${k} (${v})`).join('; ')}</>}</Notice>
             </div>
           )}
+          {['RUNNING', 'PAUSED', 'COMPLETED'].includes(c.status) && <PipelinePanel campaignId={c.id} />}
           {['APPROVED', 'RUNNING', 'PAUSED'].includes(c.status) && <div className="mb-4"><Notice kind="warning">Editing the sequence or settings sends this campaign back for approval and stops sending until it is re-approved.</Notice></div>}
           <Tabs active={tab} onChange={setTab} tabs={[{ id: 'sequence', label: c.emailSequenceUploadId ? 'Sequence timing' : 'Sequence builder' }, ...(!c.emailSequenceUploadId ? [{ id: 'ai', label: 'AI personalization' }, ...(owner.allowed ? [{ id: 'mygen', label: 'Generate with my AI' }] : [])] : []), { id: 'preview', label: c.emailSequenceUploadId ? 'Preview uploaded emails' : 'Preview & test' }, { id: 'settings', label: 'Settings & schedule' }, { id: 'audience', label: 'Lists & mailboxes' }, { id: 'recipients', label: 'Recipients' }, { id: 'review', label: 'Review queue' }, { id: 'log', label: 'Send log' }, { id: 'activity', label: 'Activity' }, { id: 'results', label: 'A/B & step results' }, { id: 'versions', label: 'Versions' }]} />
           {tab === 'sequence' && (c.emailSequenceUploadId ? <EmailSheetSchedule campaignId={c.id} steps={c.sequence?.steps ?? []} /> : <SequenceBuilder campaign={c} />)}
@@ -151,10 +158,57 @@ function SequenceBuilder({ campaign }: { campaign: any }) {
   );
 }
 
+type CampaignDisplayState = 'DRAFT' | 'PENDING_APPROVAL' | 'APPROVED' | 'PREPARING' | 'SCHEDULED' | 'RUNNING' | 'BLOCKED' | 'PAUSED' | 'COMPLETED' | 'FAILED' | 'ARCHIVED';
+
+/** Derives the operator-facing state from the stored status and the latest scheduler evaluation. */
+function displayState(c: any): { state: CampaignDisplayState; reason: string | null } {
+  const s = c.schedulerState ?? {};
+  if (c.status !== 'RUNNING') return { state: c.status === 'COMPLETED' && s.reason ? 'COMPLETED' : c.status, reason: c.status === 'COMPLETED' ? s.reason ?? null : null };
+  if (c.scheduledStartAt && Date.parse(c.scheduledStartAt) > Date.now()) return { state: 'SCHEDULED', reason: null };
+  if (c.workspaceDeliveryEnabled === false) return { state: 'BLOCKED', reason: 'Automatic campaign sending is off or emergency pause is active in workspace settings.' };
+  if (s.outcome === 'failed') return { state: 'FAILED', reason: s.reason ?? null };
+  if (s.outcome === 'blocked') return { state: 'BLOCKED', reason: s.reason ?? null };
+  return { state: 'RUNNING', reason: null };
+}
+
+function PipelinePanel({ campaignId }: { campaignId: string }) {
+  const d = useWsQuery<any>(`/campaigns/${campaignId}/diagnostics`, { refetchInterval: 30_000 });
+  return (
+    <div className="mb-4"><Card title="Delivery pipeline">
+      <QueryView q={d}>{(x) => {
+        const e = x.enrollments ?? {}; const o = x.outbound ?? {};
+        const skipped = Object.entries(x.scheduler.skipped ?? {}) as Array<[string, number]>;
+        const local = x.scheduledStartAt ? campaignStartToLocal(x.scheduledStartAt, x.timezone).replace('T', ' ') : null;
+        return (<div className="space-y-2 text-sm">
+          <div className="grid gap-2 md:grid-cols-4">
+            <div><span className="text-slate-500">Scheduled start</span><br />{local ? <>{local} ({x.timezone})<br /><span className="text-xs text-slate-500">{new Date(x.scheduledStartAt).toISOString().replace('.000Z', 'Z')} UTC</span></> : 'Immediately on activation'}</div>
+            <div><span className="text-slate-500">Last scheduler evaluation</span><br />{x.scheduler.checkedAt ? fmtDate(x.scheduler.checkedAt) : 'Not evaluated yet'}{x.scheduler.outcome && <> · {x.scheduler.outcome}</>}</div>
+            <div><span className="text-slate-500">Last dispatch attempt</span><br />{x.lastDispatchAttemptAt ? fmtDate(x.lastDispatchAttemptAt) : 'None'}</div>
+            <div><span className="text-slate-500">Last sent</span><br />{x.lastSentAt ? fmtDate(x.lastSentAt) : 'None'}</div>
+          </div>
+          {x.scheduler.startJob && <div className={x.scheduler.startJob.state === 'missing' ? 'text-red-600' : ''}>Start job: {x.scheduler.startJob.state}{x.scheduler.startJob.state === 'missing' && ' (the periodic scheduler recreates it within a minute while the worker runs)'}</div>}
+          {x.scheduler.reason && <Notice kind="warning">{x.scheduler.reason}</Notice>}
+          <div>Recipients: enrolled <b>{Object.values(e).reduce((a: number, b) => a + Number(b), 0)}</b> (active {e.ACTIVE ?? 0}, completed {e.COMPLETED ?? 0}, replied {e.STOPPED_REPLIED ?? 0}, stopped {(e.STOPPED_UNSUBSCRIBED ?? 0) + (e.STOPPED_BOUNCED ?? 0) + (e.STOPPED_SUPPRESSED ?? 0) + (e.STOPPED_INELIGIBLE ?? 0) + (e.STOPPED_COMPLAINT ?? 0) + (e.STOPPED_MANUAL ?? 0)}, failed {e.FAILED ?? 0})
+            {x.scheduler.scanned != null && <> · last pass checked {x.scheduler.scanned}{skipped.length > 0 && <>, skipped: {skipped.map(([k, v]) => `${k} (${v})`).join('; ')}</>}</>}</div>
+          <div>Emails: preparing {o.PENDING ?? 0} · awaiting review {o.AWAITING_APPROVAL ?? 0} · queued {o.QUEUED ?? 0} (awaiting retry {o.retrying ?? 0}) · sending {o.SENDING ?? 0} · sent <b>{o.SENT ?? 0}</b> · failed {o.FAILED ?? 0} · needs reconciliation {o.UNCERTAIN ?? 0} · cancelled {o.CANCELLED ?? 0}</div>
+          <div>Mailbox sync: {x.mailboxes.length ? x.mailboxes.map((m: any) => <span key={m.id} className={`mr-3 ${m.lastError ? 'text-amber-700' : ''}`}>{m.emailAddress}: {m.status}{m.operatorPaused ? ' (paused)' : ''}, last synced {m.lastSyncedAt ? fmtDate(m.lastSyncedAt) : 'never'}{m.lastError ? ` — ${m.lastError}` : ''}</span>) : 'No mailboxes selected'}</div>
+        </div>);
+      }}</QueryView>
+    </Card></div>
+  );
+}
+
 function SettingsForm({ campaign }: { campaign: any }) {
   const [f, setF] = useState<any>(null);
   useEffect(() => setF({ name: campaign.name, timezone: campaign.timezone, useLeadTimezone: campaign.useLeadTimezone, sendingWindow: campaign.sendingWindow, dailyNewLeadLimit: campaign.dailyNewLeadLimit, dailySendLimit: campaign.dailySendLimit, sendingPolicy: campaign.sendingPolicy ?? null, stopOnReply: campaign.stopOnReply, stopOnAutoReply: campaign.stopOnAutoReply, reviewMode: campaign.reviewMode, requireFactCheck: true, trackOpens: campaign.trackOpens, trackClicks: campaign.trackClicks, requireVerifiedEmail: campaign.requireVerifiedEmail, minLeadScore: campaign.minLeadScore, maxBounceRatePct: campaign.maxBounceRatePct, maxComplaints: campaign.maxComplaints, usePregeneratedAi: true, scheduledStartAt: campaign.scheduledStartAt }), [campaign]);
-  const save = useWsMutation(() => ({ path: `/campaigns/${campaign.id}`, method: 'PATCH', body: f }), { success: 'Settings saved' });
+  const [localStart, setLocalStart] = useState<string | null>(null);
+  useEffect(() => setLocalStart(null), [campaign]);
+  const parsedStart = localStart ? campaignStartFromLocal(localStart, f?.timezone) : null;
+  const invalidStart = !!localStart && !parsedStart;
+  const save = useWsMutation(() => ({
+    path: `/campaigns/${campaign.id}`, method: 'PATCH',
+    body: { ...f, scheduledStartAt: localStart === null ? f.scheduledStartAt : parsedStart?.toISOString() ?? null },
+  }), { success: 'Settings saved' });
   if (!f) return null;
   const w = f.sendingWindow;
   return (
@@ -188,7 +242,7 @@ function SettingsForm({ campaign }: { campaign: any }) {
         <Field label="Minimum lead score (optional)"><Input type="number" min={0} max={100} value={f.minLeadScore ?? ''} onChange={(e) => setF({ ...f, minLeadScore: e.target.value === '' ? null : Number(e.target.value) })} /></Field>
         <Field label="Human review"><Select value={f.reviewMode} onChange={(e) => setF({ ...f, reviewMode: e.target.value })} options={[{ value: 'AI_CONTENT_ONLY', label: 'Review AI-written emails' }, { value: 'ALL', label: 'Review every email' }, { value: 'NONE', label: 'No review (fact-check still applies)' }]} /></Field>
         <Field label="Auto-pause if bounce rate above (%)"><Input type="number" step="0.5" value={f.maxBounceRatePct} onChange={(e) => setF({ ...f, maxBounceRatePct: Number(e.target.value) })} /></Field>
-        <Field label="Scheduled start (optional)" hint="No new prospects are enrolled before this time"><Input type="datetime-local" value={f.scheduledStartAt ? String(f.scheduledStartAt).slice(0, 16) : ''} onChange={(e) => setF({ ...f, scheduledStartAt: e.target.value ? new Date(e.target.value).toISOString() : null })} /></Field>
+        <Field label="Scheduled start (optional)" hint={invalidStart ? 'Choose an unambiguous local time outside the daylight-saving transition.' : `Interpreted in ${f.timezone}`}><Input type="datetime-local" value={localStart ?? (f.scheduledStartAt ? campaignStartToLocal(f.scheduledStartAt, f.timezone) : '')} onChange={(e) => setLocalStart(e.target.value)} /></Field>
         <Field label="Auto-pause after complaints"><Input type="number" min={1} value={f.maxComplaints} onChange={(e) => setF({ ...f, maxComplaints: Number(e.target.value) })} /></Field>
       </div>
       <div className="mt-4 grid gap-2 md:grid-cols-2">
@@ -200,7 +254,7 @@ function SettingsForm({ campaign }: { campaign: any }) {
         <Checkbox label="Open tracking (optional)" hint="Adds a pixel; reduces deliverability; opens are estimates" checked={f.trackOpens} onChange={(v) => setF({ ...f, trackOpens: v })} />
         <Checkbox label="Click tracking (optional)" hint="Rewrites links through your server" checked={f.trackClicks} onChange={(v) => setF({ ...f, trackClicks: v })} />
       </div>
-      <Button className="mt-4" loading={save.isPending} onClick={() => save.mutate()}>Save settings</Button>
+      <Button className="mt-4" disabled={invalidStart} loading={save.isPending} onClick={() => save.mutate()}>Save settings</Button>
     </Card>
   );
 }

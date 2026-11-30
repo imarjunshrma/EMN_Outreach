@@ -1,4 +1,4 @@
-import { DateTime } from 'luxon';
+import { DateTime, IANAZone } from 'luxon';
 import { z } from 'zod';
 
 export const SendingWindowSchema = z.object({
@@ -14,6 +14,21 @@ export const DEFAULT_WINDOW: SendingWindow = { days: [1, 2, 3, 4, 5], start: '09
 export function isValidZone(zone: string | null | undefined): zone is string {
   if (!zone) return false;
   return DateTime.now().setZone(zone).isValid;
+}
+
+export const isIanaTimezone = (zone: string) => IANAZone.isValidZone(zone);
+
+export function campaignStartFromLocal(local: string, zone: string): Date | null {
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(local) || !isIanaTimezone(zone)) return null;
+  const zoned = DateTime.fromISO(local, { zone });
+  // Reject gaps and overlaps rather than silently choosing a different wall time or offset.
+  if (!zoned.isValid || zoned.toFormat("yyyy-MM-dd'T'HH:mm") !== local || zoned.getPossibleOffsets().length !== 1) return null;
+  return zoned.toUTC().toJSDate();
+}
+
+export function campaignStartToLocal(instant: string, zone: string): string {
+  const zoned = DateTime.fromISO(instant, { zone });
+  return zoned.isValid ? zoned.toFormat("yyyy-MM-dd'T'HH:mm") : '';
 }
 
 function parseHm(s: string): { hour: number; minute: number } {

@@ -7,7 +7,7 @@ import { createHmac } from 'node:crypto';
 import { safeEqual } from '../core/crypto.js';
 import { AppError, NotFound } from '../core/errors.js';
 import { audit, publish, notifyWorkspace, WORKER_ACTOR, type Actor } from '../core/audit.js';
-import { ALL_QUEUE_NAMES, enqueue, queue, QUEUES, type QueueName } from '../core/queues.js';
+import { ALL_QUEUE_NAMES, enqueue, queue, queueHeartbeat, QUEUES, type QueueName } from '../core/queues.js';
 import { assertKeyBelongsTo, store } from '../core/storage.js';
 import { startOfDayIn } from '../../../shared/src/schedule.js';
 import { checkDomain } from '../../../integrations/src/research/dns.js';
@@ -107,7 +107,8 @@ export async function queueOverview() {
   for (const name of ALL_QUEUE_NAMES) {
     const q = queue(name as QueueName);
     const counts = await q.getJobCounts('waiting', 'active', 'delayed', 'failed', 'completed');
-    out.push({ name, counts, isPaused: await q.isPaused() });
+    // Worker count comes from Redis client registrations; null means it could not be read (not "healthy").
+    out.push({ name, counts, isPaused: await q.isPaused(), workers: await q.getWorkersCount().catch(() => null), ...await queueHeartbeat(name as QueueName).catch(() => ({ lastCompletedAt: null, lastFailedAt: null })) });
   }
   return out;
 }
@@ -116,14 +117,14 @@ export async function failedJobs(workspaceId: string, queueName: QueueName, limi
   const q: Queue = queue(queueName);
   const jobs = await q.getFailed(0, 200);
   return jobs
-    .filter((j) => !j.data?.workspaceId || j.data.workspaceId === workspaceId)
+    .filter((j) => j.data?.workspaceId === workspaceId)
     .slice(0, limit)
-    .map((j) => ({ id: j.id, name: j.name, attemptsMade: j.attemptsMade, failedReason: j.failedReason?.slice(0, 500), timestamp: j.timestamp, finishedOn: j.finishedOn }));
+    .map((j) => ({ id: j.id, name: j.name, attemptsMade: j.attemptsMade, deadLetter: j.attemptsMade >= (j.opts.attempts ?? 1), failedReason: j.failedReason?.slice(0, 500), timestamp: j.timestamp, finishedOn: j.finishedOn }));
 }
 
 export async function retryJob(workspaceId: string, queueName: QueueName, jobId: string, actor: Actor) {
   const job = await queue(queueName).getJob(jobId);
-  if (!job || (job.data?.workspaceId && job.data.workspaceId !== workspaceId)) throw NotFound('Job');
+  if (!job || job.data?.workspaceId !== workspaceId) throw NotFound('Job');
   await job.retry();
   await audit(workspaceId, actor, 'job.retried', { type: 'job', id: jobId }, { queue: queueName });
 }

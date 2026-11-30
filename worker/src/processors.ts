@@ -5,7 +5,7 @@ import { orgIdOf } from '../../backend/src/core/tenant.js';
 import { tenantState } from '../../backend/src/services/entitlements.js';
 import * as tenancy from '../../backend/src/services/tenancy.js';
 import { db } from '../../backend/src/core/db.js';
-import { QUEUES, enqueue, type QueueName } from '../../backend/src/core/queues.js';
+import { QUEUES, enqueue, recordQueueOutcome, type QueueName } from '../../backend/src/core/queues.js';
 import { logError } from '../../backend/src/core/audit.js';
 import { logger } from '../../backend/src/core/logger.js';
 import { importStages } from '../../backend/src/services/knowledge-import.js';
@@ -58,13 +58,21 @@ export const HANDLERS: Record<QueueName, Record<string, Handler>> = {
     'warmup.tick': async () => (await import('../../backend/src/services/warmup.js')).tickWarmup(),
   },
   [QUEUES.scheduler]: {
-    'campaign.tick': async (j) => engine.tick(new Date(), j.data.campaignId ? s(j.data.campaignId) : undefined),
+    'campaign.tick': async (j) => engine.tick(new Date(), j.data.campaignId ? s(j.data.campaignId) : undefined, undefined, j.id),
+    'campaign.startDue': async (j) => engine.tick(new Date(), s(j.data.campaignId), s(j.data.workspaceId), j.id),
   },
   [QUEUES.prepare]: {
     'outbound.prepare': async (j) => engine.prepareOutbound(s(j.data.workspaceId), s(j.data.outboundId)),
   },
   [QUEUES.send]: {
-    'outbound.send': async (j) => engine.sendOutbound(s(j.data.workspaceId), s(j.data.outboundId)),
+    'outbound.send': async (j) => {
+      try {
+        return await engine.sendOutbound(s(j.data.workspaceId), s(j.data.outboundId), new Date(), j.id);
+      } catch {
+        // BullMQ and JobRun store the thrown message. Provider errors can contain payloads.
+        throw new Error('Campaign dispatch attempt failed. Check the outbound record and submission audit.');
+      }
+    },
   },
   [QUEUES.replySend]: {
     'reply.forward': async (j) => inbox.sendForward(s(j.data.workspaceId), s(j.data.conversationId), s(j.data.to), String(j.data.note ?? ''), (j.data.userId as string) ?? null),
@@ -293,12 +301,14 @@ export function processorFor(queueName: QueueName) {
     const started = Date.now();
     try {
       const result = await withTimeout(handler(job), jobTimeoutMs(queueName), `${queueName}/${job.name}`);
+      await recordQueueOutcome(queueName, 'completed').catch(() => undefined);
       if (!NOISY.has(job.name)) {
         await db().jobRun.create({ data: { workspaceId: wsOf(job.data), queue: queueName, jobName: job.name, jobId: String(job.id), status: 'COMPLETED', attempt: job.attemptsMade + 1, durationMs: Date.now() - started } }).catch(() => undefined);
       }
       return result ?? null;
     } catch (e) {
       const msg = (e as Error).message ?? String(e);
+      if (!(e instanceof DelayedError)) await recordQueueOutcome(queueName, 'failed').catch(() => undefined);
       await db().jobRun.create({ data: { workspaceId: wsOf(job.data), queue: queueName, jobName: job.name, jobId: String(job.id), status: 'FAILED', attempt: job.attemptsMade + 1, error: msg.slice(0, 1000), durationMs: Date.now() - started } }).catch(() => undefined);
       await logError('worker', `${queueName}/${job.name}`, msg, { workspaceId: wsOf(job.data), context: { jobId: job.id, attempt: job.attemptsMade + 1 } });
       if (isOutputLimitFailure(e)) throw new UnrecoverableError(msg);

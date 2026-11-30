@@ -1563,6 +1563,8 @@ model Campaign {
   aiConfigSnapshot       Json?
   aiSnapshotAt           DateTime?              @db.Timestamptz(3)
   scheduledStartAt       DateTime?              @db.Timestamptz(3)
+  // Last scheduler evaluation: {checkedAt, outcome, reason, counts, enrollCursor}. Diagnostic only; never gates sending.
+  schedulerState         Json?
   icp                    IdealCustomerProfile?  @relation(fields: [icpId], references: [id], onDelete: SetNull)
   aiProfile              PromptProfile?         @relation(fields: [aiProfileId], references: [id], onDelete: SetNull)
   personalizations       LeadPersonalization[]

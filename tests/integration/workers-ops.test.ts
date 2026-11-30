@@ -1,11 +1,12 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import type { Job } from 'bullmq';
+import { Worker, type Job } from 'bullmq';
+import { newRedis, redis } from '../../backend/src/core/redis.js';
 import { db } from '../../backend/src/core/db.js';
 import { processorFor } from '../../worker/src/processors.js';
 import { dispatch, createRule } from '../../backend/src/services/automation.js';
 import { deliver, signWebhook } from '../../backend/src/services/webhooks.js';
 import { encryptSecret } from '../../backend/src/services/workspace.js';
-import { runDomainCheck, runRetention, processPrivacyRequest, createPrivacyRequest, handleBookingWebhook } from '../../backend/src/services/ops.js';
+import { runDomainCheck, runRetention, processPrivacyRequest, createPrivacyRequest, handleBookingWebhook, queueOverview } from '../../backend/src/services/ops.js';
 import { buildOpenApi } from '../../backend/src/http/openapi.js';
 import { routes } from '../../backend/src/http/router.js';
 import { hmac } from '../../backend/src/core/crypto.js';
@@ -43,6 +44,31 @@ describe('background workers', () => {
     await expect(processorFor('privacy')(job('privacy.export', { workspaceId: 'not-a-uuid', requestId: 'x' }))).rejects.toThrow();
     expect(await db().jobRun.count({ where: { status: 'FAILED' } })).toBe(1);
     expect(await db().errorLog.count({ where: { source: 'worker' } })).toBe(1);
+  });
+});
+
+describe('queue health reflects actual processing', () => {
+  it('reports no workers until one connects and records last success and failure from processed jobs', async () => {
+    const s = await createUserSession('queue-health@example.test');
+    const mailbox = await addMailbox(s.workspaceId);
+    await redis().del(`${process.env.QUEUE_PREFIX}:health:mailbox-sync`, `${process.env.QUEUE_PREFIX}:health:privacy`);
+    const before = (await queueOverview()).find(q => q.name === 'mailbox-sync')!;
+    expect(before).toMatchObject({ workers: 0, lastCompletedAt: null, lastFailedAt: null });
+
+    const startedAt = Date.now();
+    await processorFor('mailbox-sync')(job('sync.account', { workspaceId: s.workspaceId, accountId: mailbox.id }));
+    await expect(processorFor('privacy')(job('privacy.export', { workspaceId: 'not-a-uuid', requestId: 'x' }))).rejects.toThrow();
+    const rows = await queueOverview();
+    const sync = rows.find(q => q.name === 'mailbox-sync')!;
+    expect(Date.parse(sync.lastCompletedAt!)).toBeGreaterThanOrEqual(startedAt);
+    expect(sync.lastFailedAt).toBeNull();
+    expect(Date.parse(rows.find(q => q.name === 'privacy')!.lastFailedAt!)).toBeGreaterThanOrEqual(startedAt);
+
+    const worker = new Worker('mailbox-sync', async () => null, { connection: newRedis(), prefix: process.env.QUEUE_PREFIX });
+    try {
+      await worker.waitUntilReady();
+      expect((await queueOverview()).find(q => q.name === 'mailbox-sync')!.workers).toBe(1);
+    } finally { await worker.close(); }
   });
 });
 

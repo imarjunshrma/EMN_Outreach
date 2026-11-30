@@ -8,13 +8,13 @@ import { adapters } from '../core/container.js';
 import { randomToken, sha256 } from '../core/crypto.js';
 import { AppError, BadRequest, NotFound } from '../core/errors.js';
 import { audit, notifyWorkspace, publish, WORKER_ACTOR, type Actor } from '../core/audit.js';
-import { enqueue, QUEUES } from '../core/queues.js';
+import { enqueue, queue, QUEUES } from '../core/queues.js';
 import { acquireLock } from '../core/redis.js';
 import { logger } from '../core/logger.js';
 import { ProviderError } from '../../../integrations/src/http.js';
 import { OUTBOUND_HEADER, type OutgoingMessage } from '../../../integrations/src/email/types.js';
 import { renderTemplate, lintTemplate, bodyContentProblem } from '../../../shared/src/template.js';
-import { DEFAULT_WINDOW, SendingWindowSchema, computeNextStepAt, isInWindow, isValidZone, nextWindowStart, startOfDayIn, startOfNextDayIn, type SendingWindow } from '../../../shared/src/schedule.js';
+import { DEFAULT_WINDOW, SendingWindowSchema, computeNextStepAt, isInWindow, isIanaTimezone, isValidZone, nextWindowStart, startOfDayIn, startOfNextDayIn, type SendingWindow } from '../../../shared/src/schedule.js';
 import { addSuppression, canContact } from './compliance.js';
 import { getAuth, markNeedsReauth } from './accounts.js';
 import { readSettings, unsubscribeToken } from './workspace.js';
@@ -32,7 +32,7 @@ import { queryableIds } from '../../../shared/src/autonomous-evidence.js';
 
 export const CampaignSettingsSchema = z.object({
   name: z.string().min(1).max(150),
-  timezone: z.string().refine(isValidZone, 'Unknown IANA timezone').default('UTC'),
+  timezone: z.string().refine(isIanaTimezone, 'Unknown IANA timezone').default('UTC'),
   useLeadTimezone: z.boolean().default(true),
   sendingWindow: SendingWindowSchema.default(DEFAULT_WINDOW),
   dailyNewLeadLimit: z.number().int().min(1).max(1000).default(25),
@@ -49,8 +49,18 @@ export const CampaignSettingsSchema = z.object({
   maxBounceRatePct: z.number().min(0.5).max(50).default(5),
   maxComplaints: z.number().int().min(1).max(100).default(1),
   usePregeneratedAi: z.boolean().default(true),
-  scheduledStartAt: z.coerce.date().nullable().default(null),
+  scheduledStartAt: z.union([z.iso.datetime({ offset: true }).transform(value => new Date(value)), z.date()]).nullable().default(null),
 });
+
+// Zod applies nested defaults even after partial(). PATCH must preserve omitted settings.
+const campaignSettingsShape = CampaignSettingsSchema.shape;
+const patchSettingsShape = Object.fromEntries(Object.entries(campaignSettingsShape).map(([key, schema]) => [
+  key, schema instanceof z.ZodDefault ? schema.unwrap() : schema,
+])) as {
+  [K in keyof typeof campaignSettingsShape]: typeof campaignSettingsShape[K] extends z.ZodDefault<infer Inner>
+    ? Inner : typeof campaignSettingsShape[K];
+};
+export const CampaignUpdateSchema = z.object(patchSettingsShape).partial();
 
 export const CampaignCreateSchema = CampaignSettingsSchema.extend({ emailSequenceUploadId: z.uuid().optional() });
 
@@ -288,7 +298,8 @@ export async function validateCampaign(workspaceId: string, id: string) {
     if (r.allowed) eligible++;
     for (const reason of r.reasons) reasons.set(reason, (reasons.get(reason) ?? 0) + 1);
   }
-  if ((members.length || c.emailSequenceUploadId) && eligible === 0) blocking.push('No recipients are currently eligible (see exclusion reasons)');
+  if (!members.length && c.lists.length) blocking.push('The selected lead lists are empty. Add recipients before submitting.');
+  if (members.length && eligible === 0) blocking.push('No recipients are currently eligible (see exclusion reasons)');
   return { blocking, warnings, recipients: { total: members.length, eligible, excluded: Object.fromEntries(reasons) } };
 }
 
@@ -378,10 +389,28 @@ export async function startCampaign(workspaceId: string, id: string, actor: Acto
   await (await import('./billing.js')).assertEntitled(workspaceId, 'activeCampaigns');
   await (await import('./tenancy.js')).assertEmailVerified(actor.userId);
   await assertHash(workspaceId, id);
-  await db().campaign.update({ where: { id }, data: { status: 'RUNNING', startedAt: c.startedAt ?? new Date(), pausedAt: null, pauseReason: null } });
-  await db().sequenceEnrollment.updateMany({ where: { campaignId: id, status: 'PAUSED', stopReason: 'campaign paused' }, data: { status: 'ACTIVE', stopReason: null } });
+  const now = new Date();
+  const startedAt = c.startedAt ?? now;
+  await db().$transaction(async tx => {
+    const changed = await tx.campaign.updateMany({
+      where: { id, workspaceId, status: c.status, updatedAt: c.updatedAt },
+      data: { status: 'RUNNING', startedAt, pausedAt: null, pauseReason: null, schedulerState: {
+        checkedAt: now.toISOString(), outcome: c.scheduledStartAt && c.scheduledStartAt > now ? 'scheduled' : 'processing',
+        reason: null, jobId: campaignStartJobId(c), enrollCursor: stateOf(c).enrollCursor ?? null,
+      } satisfies SchedulerState as Prisma.InputJsonValue },
+    });
+    if (!changed.count) throw new AppError('CONFLICT', 'Campaign state changed', 409);
+    await tx.sequenceEnrollment.updateMany({ where: { workspaceId, campaignId: id, status: 'PAUSED', stopReason: 'campaign paused' }, data: { status: 'ACTIVE', stopReason: null } });
+  });
+  try {
+    await registerCampaignStart(c, now);
+  } catch {
+    // The periodic scheduler recovers from the durable campaign row.
+    await recordSchedulerState(c, { outcome: c.scheduledStartAt && c.scheduledStartAt > now ? 'scheduled' : 'processing', jobId: campaignStartJobId(c),
+      reason: 'Scheduler queue registration failed. The periodic scheduler will recover it from the saved campaign.', enrollCursor: stateOf(c).enrollCursor ?? null }, now).catch(() => undefined);
+    logger.warn({ ...campaignLog(c), queue: QUEUES.scheduler, jobId: campaignStartJobId(c), outcome: 'enqueue_failed' }, 'campaign start registration');
+  }
   await audit(workspaceId, actor, c.status === 'PAUSED' ? 'campaign.resumed' : 'campaign.started', { type: 'campaign', id });
-  await enqueue(QUEUES.scheduler, 'campaign.tick', { campaignId: id }, { jobId: `tick-start-${id}-${Date.now()}` });
   await publish(workspaceId, 'campaign.updated', { campaignId: id });
   return { status: 'RUNNING' };
 }
@@ -403,8 +432,11 @@ export async function pauseCampaign(workspaceId: string, id: string, reason: str
     } finally { await release(); }
   }
   if (c.status !== 'RUNNING') throw new AppError('CAMPAIGN_STATE', 'Only active campaigns can be paused', 409);
-  await db().campaign.update({ where: { id }, data: { status: 'PAUSED', pausedAt: new Date(), pauseReason: reason } });
-  await db().sequenceEnrollment.updateMany({ where: { campaignId: id, status: 'ACTIVE' }, data: { status: 'PAUSED', stopReason: 'campaign paused' } });
+  await db().$transaction(async tx => {
+    const changed = await tx.campaign.updateMany({ where: { id, workspaceId, status: 'RUNNING' }, data: { status: 'PAUSED', pausedAt: new Date(), pauseReason: reason } });
+    if (!changed.count) throw new AppError('CONFLICT', 'Campaign state changed', 409);
+    await tx.sequenceEnrollment.updateMany({ where: { workspaceId, campaignId: id, status: 'ACTIVE' }, data: { status: 'PAUSED', stopReason: 'campaign paused' } });
+  });
   await audit(workspaceId, actor, 'campaign.paused', { type: 'campaign', id }, { reason });
   await emitEvent(workspaceId, 'campaign.paused', `${id}:${Date.now()}`, { campaignId: id, reason });
   await publish(workspaceId, 'campaign.updated', { campaignId: id });
@@ -499,7 +531,9 @@ export async function reviewOutbound(workspaceId: string, id: string, input: { d
 type StopStatus = 'STOPPED_REPLIED' | 'STOPPED_BOUNCED' | 'STOPPED_UNSUBSCRIBED' | 'STOPPED_SUPPRESSED' | 'STOPPED_COMPLAINT' | 'STOPPED_INELIGIBLE' | 'STOPPED_MANUAL';
 
 export async function stopEnrollmentsForLead(workspaceId: string, leadId: string, status: StopStatus, reason: string, onlyCampaignId?: string) {
-  const enrollments = await db().sequenceEnrollment.findMany({ where: { workspaceId, leadId, status: { in: ['ACTIVE', 'PAUSED'] }, ...(onlyCampaignId ? { campaignId: onlyCampaignId } : {}) } });
+  // Enrollments held for send reconciliation are included: a reply, opt-out or bounce must win over a later
+  // reconciliation, otherwise proving the first send would resume follow-ups to a prospect who already responded.
+  const enrollments = await db().sequenceEnrollment.findMany({ where: { workspaceId, leadId, OR: [{ status: { in: ['ACTIVE', 'PAUSED'] } }, { status: 'FAILED', stopReason: UNCERTAIN_REASON }], ...(onlyCampaignId ? { campaignId: onlyCampaignId } : {}) } });
   if (!enrollments.length) return 0;
   const ids = enrollments.map((e) => e.id);
   await db().$transaction([
@@ -554,17 +588,91 @@ async function checkThresholds(c: { id: string; workspaceId: string; name: strin
   return false;
 }
 
-/** One scheduler pass over running campaigns (or one campaign). Safe to run concurrently-ish: all writes are idempotent. */
-export async function tick(now = new Date(), onlyCampaignId?: string) {
+type ScheduledCampaign = Pick<FullCampaign, 'id' | 'workspaceId' | 'scheduledStartAt' | 'timezone'> & { schedulerState?: Prisma.JsonValue | null };
+
+/** Durable, diagnostic-only record of the latest scheduler evaluation. It never gates sending. */
+export type SchedulerState = {
+  checkedAt: string;
+  outcome: 'scheduled' | 'blocked' | 'processing' | 'completed' | 'failed';
+  reason: string | null;
+  jobId?: string | null;
+  enrolled?: number;
+  outboundCreated?: number;
+  scanned?: number;
+  skipped?: Record<string, number>;
+  enrollCursor?: EnrollCursor | null;
+};
+type EnrollCursor = { addedAt: string; id: string };
+
+/** Recipients examined per campaign per scheduler pass; the next pass resumes after the last one examined. */
+export const ENROLL_SCAN_BUDGET = 250;
+
+function campaignLog(c: ScheduledCampaign) {
+  return { campaignId: c.id, workspaceId: c.workspaceId, scheduledStartAt: c.scheduledStartAt, timezone: c.timezone };
+}
+
+export function campaignStartJobId(c: Pick<ScheduledCampaign, 'id' | 'scheduledStartAt'>) {
+  return `campaign-start-${c.id}-${c.scheduledStartAt?.getTime() ?? 'now'}`;
+}
+
+async function registerCampaignStart(c: ScheduledCampaign, now: Date, recovery = false) {
+  const jobId = campaignStartJobId(c);
+  const delay = Math.max(0, (c.scheduledStartAt?.getTime() ?? now.getTime()) - now.getTime());
+  const existing = await queue(QUEUES.scheduler).getJob(jobId);
+  if (existing) {
+    // A start job that exhausted its attempts (e.g. it reached a worker from a previous release) is retried, not duplicated.
+    if (await existing.getState() === 'failed') {
+      await existing.retry();
+      logger.info({ ...campaignLog(c), queue: QUEUES.scheduler, jobId, outcome: 'retried', recovery }, 'campaign start registration');
+    }
+    return;
+  }
+  await enqueue(QUEUES.scheduler, 'campaign.startDue', { workspaceId: c.workspaceId, campaignId: c.id }, { jobId, delay, timestamp: now.getTime() });
+  logger.info({ ...campaignLog(c), queue: QUEUES.scheduler, jobId, outcome: delay ? 'delayed' : 'queued', recovery }, 'campaign start registration');
+}
+
+function stateOf(c: { schedulerState?: Prisma.JsonValue | null }): Partial<SchedulerState> {
+  return c.schedulerState && typeof c.schedulerState === 'object' && !Array.isArray(c.schedulerState) ? c.schedulerState as Partial<SchedulerState> : {};
+}
+
+/**
+ * Records an evaluation only while the campaign is still RUNNING, so a concurrent pause or completion wins.
+ * Raw SQL on purpose: a diagnostic write must not bump Campaign.updatedAt every minute.
+ */
+async function recordSchedulerState(c: ScheduledCampaign, state: Omit<SchedulerState, 'checkedAt'>, now: Date) {
+  const json = JSON.stringify({ ...state, checkedAt: now.toISOString() });
+  await db().$executeRaw`UPDATE "Campaign" SET "schedulerState" = ${json}::jsonb WHERE "id" = ${c.id}::uuid AND "workspaceId" = ${c.workspaceId}::uuid AND "status" = 'RUNNING'`;
+}
+
+/** The periodic pass also recovers campaigns after lost queue registrations or worker downtime. */
+export async function tick(now = new Date(), onlyCampaignId?: string, workspaceId?: string, jobId?: string) {
   blockBrowserE2eDelivery('campaign.tick');
-  const campaigns = await db().campaign.findMany({ where: { status: 'RUNNING', ...(onlyCampaignId ? { id: onlyCampaignId } : {}) } });
+  const campaigns = await db().campaign.findMany({ where: { status: 'RUNNING', id: onlyCampaignId, workspaceId } });
   const summary = { campaigns: campaigns.length, enrolled: 0, outboundCreated: 0, completed: 0, requeued: 0 };
-  for (const c of campaigns) {
+  let failed = 0;
+  for (const listed of campaigns) {
+    const release = await acquireLock(`campaign:scheduler:${listed.workspaceId}:${listed.id}`, 60_000, { renewEveryMs: 20_000 });
+    if (!release) continue;
+    // Re-read under the lock: a pause, completion or another pass may have landed since the list was loaded.
+    const c = await db().campaign.findFirst({ where: { id: listed.id, workspaceId: listed.workspaceId, status: 'RUNNING' } });
+    if (!c) { await release(); continue; }
+    const context = { ...campaignLog(c), queue: QUEUES.scheduler, jobId };
+    const previous = stateOf(c);
     try {
+      if (c.scheduledStartAt && c.scheduledStartAt > now) {
+        await registerCampaignStart(c, now, true);
+        await recordSchedulerState(c, { outcome: 'scheduled', reason: null, jobId: campaignStartJobId(c), enrollCursor: previous.enrollCursor ?? null }, now);
+        continue;
+      }
       if (await checkThresholds(c)) continue;
       const rawWs = await db().workspace.findUnique({ where: { id: c.workspaceId }, select: { settings: true } });
       const automation = readSettings(rawWs?.settings);
-      if (automation.emergencyPause || !automation.automaticCampaignSending) continue;
+      if (automation.emergencyPause || !automation.automaticCampaignSending) {
+        const reason = automation.emergencyPause ? 'Workspace emergency pause is active.' : 'Automatic campaign sending is off in workspace settings.';
+        await recordSchedulerState(c, { outcome: 'blocked', reason, jobId, enrollCursor: previous.enrollCursor ?? null }, now);
+        if (previous.reason !== reason) logger.info({ ...context, outcome: 'blocked', reason }, 'campaign scheduler pass');
+        continue;
+      }
       const bill = await import('./billing.js');
       const tstate = await bill.billingState(c.workspaceId);
       if (!tstate.active) {
@@ -577,21 +685,45 @@ export async function tick(now = new Date(), onlyCampaignId?: string) {
         continue;
       }
       const uploadedIds = full.emailSequenceUploadId ? await matchingUploadedLeadIds(c.workspaceId, full.emailSequenceUploadId) : undefined;
-      summary.enrolled += await enrollNew(full, now, uploadedIds);
+      const enrollment = await enrollNew(full, now, uploadedIds, previous.enrollCursor ?? null);
+      summary.enrolled += enrollment.created;
       const r = await advanceDue(full, now);
       summary.outboundCreated += r.created;
       summary.completed += r.completed;
-      const remaining = await db().sequenceEnrollment.count({ where: { campaignId: c.id, status: { in: ['ACTIVE', 'PAUSED'] } } });
-      const pendingMembers = await db().leadListMember.count({ where: { ...(uploadedIds ? { leadId: { in: uploadedIds } } : {}), listId: { in: full.lists.map((l) => l.listId) }, lead: { enrollments: { none: { campaignId: c.id } } } } });
-      if (remaining === 0 && pendingMembers === 0 && (await db().outboundEmail.count({ where: { campaignId: c.id, status: { in: ['PENDING', 'AWAITING_APPROVAL', 'QUEUED', 'SENDING'] } } })) === 0 && summary.enrolled === 0) {
-        const anyEnrollment = await db().sequenceEnrollment.count({ where: { campaignId: c.id } });
-        if (anyEnrollment > 0) await db().campaign.update({ where: { id: c.id }, data: { status: 'COMPLETED', completedAt: now } });
+      const remaining = await db().sequenceEnrollment.count({ where: { workspaceId: c.workspaceId, campaignId: c.id, status: { in: ['ACTIVE', 'PAUSED'] } } });
+      const pendingMembers = await db().leadListMember.count({ where: { workspaceId: c.workspaceId, ...(uploadedIds ? { leadId: { in: uploadedIds } } : {}), listId: { in: full.lists.map((l) => l.listId) }, lead: { enrollments: { none: { campaignId: c.id } } } } });
+      // A reason is only actionable when nothing else is progressing, or when recipients are waiting but cannot enroll.
+      const reason = remaining === 0 || pendingMembers > 0 ? enrollment.reason : null;
+      const counts = { enrolled: enrollment.created, outboundCreated: r.created, scanned: enrollment.scanned, skipped: enrollment.skipped, enrollCursor: enrollment.cursor };
+      if (remaining === 0 && pendingMembers === 0 && enrollment.created === 0) {
+        const [enrollmentCount, unfinished, failedRecipients] = await Promise.all([
+          db().sequenceEnrollment.count({ where: { workspaceId: c.workspaceId, campaignId: c.id } }),
+          db().outboundEmail.count({ where: { workspaceId: c.workspaceId, campaignId: c.id, status: { in: ['PENDING', 'AWAITING_APPROVAL', 'QUEUED', 'SENDING', 'UNCERTAIN'] } } }),
+          db().sequenceEnrollment.count({ where: { workspaceId: c.workspaceId, campaignId: c.id, status: 'FAILED' } }),
+        ]);
+        if (enrollmentCount > 0 && !unfinished) {
+          const state: SchedulerState = { ...counts, checkedAt: now.toISOString(), outcome: 'completed', jobId,
+            reason: failedRecipients ? `${failedRecipients} recipient(s) failed. Review outbound errors.` : null };
+          await db().campaign.updateMany({ where: { id: c.id, workspaceId: c.workspaceId, status: 'RUNNING' }, data: { status: 'COMPLETED', completedAt: now, schedulerState: state as Prisma.InputJsonValue } });
+          logger.info({ ...context, outcome: 'completed', failedRecipients }, 'campaign scheduler pass');
+          continue;
+        }
       }
-    } catch (e) {
-      logger.error({ err: e, campaignId: c.id }, 'tick failed for campaign');
+      await recordSchedulerState(c, { ...counts, outcome: reason ? 'blocked' : 'processing', reason, jobId }, now);
+      if (enrollment.created || r.created || reason !== (previous.reason ?? null)) {
+        logger.info({ ...context, outcome: reason ? 'blocked' : 'processed', enrolled: enrollment.created, outboundCreated: r.created, scanned: enrollment.scanned }, 'campaign scheduler pass');
+      }
+    } catch (error) {
+      // Isolated per campaign: the remaining campaigns are still processed; the job is failed at the end.
+      await recordSchedulerState(c, { outcome: 'failed', reason: 'Scheduler processing failed. Check failed scheduler jobs and worker logs.', jobId, enrollCursor: previous.enrollCursor ?? null }, now).catch(() => undefined);
+      logger.error({ ...context, outcome: 'failed', errorCode: (error as { code?: string }).code }, 'tick failed for campaign');
+      failed++;
+    } finally {
+      await release();
     }
   }
-  summary.requeued = await sweepQueued(now);
+  if (!onlyCampaignId) summary.requeued = await sweepQueued(now);
+  if (failed) throw new Error(`Scheduler processing failed for ${failed} campaign(s). See scheduler logs for job context.`);
   return summary;
 }
 
@@ -603,19 +735,28 @@ async function eligibleCampaignMailboxes(c: FullCampaign) {
   return connected.filter(({ emailAccount }) => !domainAuthenticationReason(domains.get(emailAccount.emailAddress.split('@').at(-1)?.toLowerCase() ?? '') ?? null));
 }
 
-async function enrollNew(c: FullCampaign, now: Date, uploadedIds?: string[]): Promise<number> {
-  if (c.scheduledStartAt && c.scheduledStartAt > now) return 0; // campaign scheduled to start later
+type EnrollResult = { created: number; reason: string | null; scanned: number; skipped: Record<string, number>; cursor: EnrollCursor | null };
+
+async function enrollNew(c: FullCampaign, now: Date, uploadedIds?: string[], resumeFrom: EnrollCursor | null = null): Promise<EnrollResult> {
+  const idle = (reason: string): EnrollResult => ({ created: 0, reason, scanned: 0, skipped: {}, cursor: resumeFrom });
+  const connected = c.accounts.filter(({ emailAccount }) => emailAccount.status === 'CONNECTED' && !emailAccount.operatorPaused);
   const accounts = (await eligibleCampaignMailboxes(c)).map(account => account.emailAccountId);
-  if (!accounts.length) return 0;
-  const enrolledToday = await db().sequenceEnrollment.count({ where: { campaignId: c.id, enrolledAt: { gte: startOfDayIn(c.timezone, now) } } });
+  if (!accounts.length) {
+    return idle(connected.length
+      ? 'No sending mailbox passes domain authentication (SPF/DKIM/DMARC) or rotation settings. Check Domains and Mailbox Health.'
+      : 'No connected sending mailbox. Reconnect or unpause a campaign mailbox.');
+  }
+  const enrolledToday = await db().sequenceEnrollment.count({ where: { workspaceId: c.workspaceId, campaignId: c.id, enrolledAt: { gte: startOfDayIn(c.timezone, now) } } });
   let capacity = c.dailyNewLeadLimit - enrolledToday;
-  if (capacity <= 0) return 0;
-  const candidates = await db().leadListMember.findMany({
-    where: { workspaceId: c.workspaceId, ...(uploadedIds ? { leadId: { in: uploadedIds } } : {}), listId: { in: c.lists.map((l) => l.listId) }, lead: { enrollments: { none: { OR: [{ campaignId: c.id }, { status: 'ACTIVE' }] } } } },
-    include: { lead: true }, distinct: ['leadId'], orderBy: { addedAt: 'asc' }, take: capacity * 4,
-  });
+  if (capacity <= 0) return idle('Daily new-recipient limit reached. Enrollment resumes on the next campaign day.');
+  const baseWhere: Prisma.LeadListMemberWhereInput = {
+    workspaceId: c.workspaceId,
+    leadId: uploadedIds ? { in: uploadedIds } : undefined,
+    listId: { in: c.lists.map(l => l.listId) },
+    lead: { enrollments: { none: { OR: [{ campaignId: c.id }, { status: 'ACTIVE' }] } } },
+  };
   const load = new Map<string, number>(accounts.map((a) => [a, 0]));
-  for (const g of await db().sequenceEnrollment.groupBy({ by: ['emailAccountId'], where: { campaignId: c.id, status: 'ACTIVE' }, _count: { _all: true } })) if (load.has(g.emailAccountId)) load.set(g.emailAccountId, g._count._all);
+  for (const g of await db().sequenceEnrollment.groupBy({ by: ['emailAccountId'], where: { workspaceId: c.workspaceId, campaignId: c.id, status: 'ACTIVE' }, _count: { _all: true } })) if (load.has(g.emailAccountId)) load.set(g.emailAccountId, g._count._all);
   let created = 0;
   const ws = await db().workspace.findUniqueOrThrow({ where: { id: c.workspaceId }, select: { settings: true } });
   const automation = readSettings(ws.settings);
@@ -625,37 +766,78 @@ async function enrollNew(c: FullCampaign, now: Date, uploadedIds?: string[]): Pr
     const providers = [...new Set([...automation.verifierOrder, ...(automation.verifierProvider === 'none' ? [] : [automation.verifierProvider])])];
     for (const provider of providers) if (await getSecret(c.workspaceId, provider)) { externalVerifierAvailable = true; break; }
   }
-  for (const m of candidates) {
-    if (capacity <= 0) break;
-    const lead = m.lead;
-    if (c.emailSequenceUploadId && !(await uploadedMessages(c.workspaceId, c.emailSequenceUploadId, lead.id, lead.emailNormalized)).length) continue;
-    if (c.minLeadScore !== null && (lead.currentScore ?? -1) < c.minLeadScore) continue;
-    const ok = await canContact(c.workspaceId, lead, { requireVerified: c.requireVerifiedEmail, icpId: c.icpId });
-    if (!ok.allowed) {
-      // Queue verification only for potentially eligible addresses. The mail is held from
-      // enrollment until the result is known; UNKNOWN and risky outcomes remain held.
-      const needsCheck = lead.emailVerificationStatus !== 'INVALID'
-        && (!lead.emailVerifiedAt || now.getTime() - lead.emailVerifiedAt.getTime() > automation.verificationFreshnessDays * 86_400_000);
-      if (needsCheck && automation.emailVerificationMode === 'custom') {
-        const fp = await import('./first-party-verification.js');
-        const v = await fp.createVerification(c.workspaceId, lead.emailNormalized, { leadId: lead.id });
-        if (!v.cached) await enqueue(QUEUES.verify, 'verify.address', { workspaceId: c.workspaceId, verificationId: v.id }, { jobId: `fpv-${v.id}`, attempts: 4, backoff: { type: 'emnVerify' } });
-      } else if (needsCheck && automation.emailVerificationMode === 'external' && externalVerifierAvailable) {
-        await enqueue(QUEUES.verify, 'verify.lead', { workspaceId: c.workspaceId, leadId: lead.id, freshDays: automation.verificationFreshnessDays }, { jobId: `campaign-verify-${lead.id}-${Math.floor(now.getTime() / (automation.verificationFreshnessDays * 86_400_000))}`, attempts: 3, backoff: { type: 'exponential', delay: 30_000 } });
-      }
-      continue;
+  // Keyset scan in (addedAt, id) order, resuming where the previous pass stopped and wrapping once.
+  // This keeps per-pass work bounded and lets an ineligible cohort at the head of a list never starve later recipients.
+  let cursor: EnrollCursor | null = resumeFrom;
+  let wrapped = !resumeFrom;
+  let scanned = 0;
+  let exhausted = false;
+  const seen = new Set<string>();
+  const exclusions = new Map<string, number>();
+  const exclude = (reason: string) => exclusions.set(reason, (exclusions.get(reason) ?? 0) + 1);
+  while (capacity > 0 && scanned < ENROLL_SCAN_BUDGET) {
+    const after: Prisma.LeadListMemberWhereInput | undefined = cursor ? { OR: [
+      { addedAt: { gt: new Date(cursor.addedAt) } },
+      { addedAt: new Date(cursor.addedAt), id: { gt: cursor.id } },
+    ] } : undefined;
+    const candidates = await db().leadListMember.findMany({
+      where: after ? { AND: [baseWhere, after] } : baseWhere, include: { lead: true },
+      orderBy: [{ addedAt: 'asc' }, { id: 'asc' }], take: Math.min(100, ENROLL_SCAN_BUDGET - scanned),
+    });
+    if (candidates.length === 0) {
+      if (wrapped) { exhausted = true; cursor = null; break; }
+      wrapped = true; cursor = null; continue;
     }
-    // Fixed sender per prospect: least-loaded connected mailbox at enrollment time, never changed afterwards.
-    const accountId = [...load.entries()].sort((a, b) => a[1] - b[1])[0][0];
-    try {
-      await db().sequenceEnrollment.create({ data: { workspaceId: c.workspaceId, campaignId: c.id, leadId: lead.id, emailAccountId: accountId, variantSeed: variantSeedFor(c.id, lead.id), nextActionAt: nextWindowStart(now, windowOf(c), recipientZone(c, lead)) } });
-      load.set(accountId, (load.get(accountId) ?? 0) + 1);
-      capacity--; created++;
-    } catch (e) {
-      if ((e as { code?: string }).code !== 'P2002') throw e;
+    for (const member of candidates) {
+      cursor = { addedAt: member.addedAt.toISOString(), id: member.id };
+      scanned++;
+      const { lead } = member;
+      if (seen.has(lead.id)) continue;
+      seen.add(lead.id);
+      if (c.emailSequenceUploadId && !(await uploadedMessages(c.workspaceId, c.emailSequenceUploadId, lead.id, lead.emailNormalized)).length) {
+        exclude('no matching uploaded sequence');
+        continue;
+      }
+      if (c.minLeadScore !== null && (lead.currentScore ?? -1) < c.minLeadScore) {
+        exclude(`score below ${c.minLeadScore}`);
+        continue;
+      }
+      const ok = await canContact(c.workspaceId, lead, { requireVerified: c.requireVerifiedEmail, icpId: c.icpId });
+      if (!ok.allowed) {
+        for (const reason of ok.reasons) exclude(reason);
+        // Queue verification only for potentially eligible addresses. The mail is held from
+        // enrollment until the result is known; UNKNOWN and risky outcomes remain held.
+        const needsCheck = lead.emailVerificationStatus !== 'INVALID'
+          && (!lead.emailVerifiedAt || now.getTime() - lead.emailVerifiedAt.getTime() > automation.verificationFreshnessDays * 86_400_000);
+        if (needsCheck && automation.emailVerificationMode === 'custom') {
+          const fp = await import('./first-party-verification.js');
+          const v = await fp.createVerification(c.workspaceId, lead.emailNormalized, { leadId: lead.id });
+          if (!v.cached) await enqueue(QUEUES.verify, 'verify.address', { workspaceId: c.workspaceId, verificationId: v.id }, { jobId: `fpv-${v.id}`, attempts: 4, backoff: { type: 'emnVerify' } });
+        } else if (needsCheck && automation.emailVerificationMode === 'external' && externalVerifierAvailable) {
+          await enqueue(QUEUES.verify, 'verify.lead', { workspaceId: c.workspaceId, leadId: lead.id, freshDays: automation.verificationFreshnessDays }, { jobId: `campaign-verify-${lead.id}-${Math.floor(now.getTime() / (automation.verificationFreshnessDays * 86_400_000))}`, attempts: 3, backoff: { type: 'exponential', delay: 30_000 } });
+        }
+        continue;
+      }
+      // Fixed sender per prospect: least-loaded connected mailbox at enrollment time, never changed afterwards.
+      const accountId = [...load.entries()].sort((a, b) => a[1] - b[1])[0][0];
+      try {
+        await db().sequenceEnrollment.create({ data: { workspaceId: c.workspaceId, campaignId: c.id, leadId: lead.id, emailAccountId: accountId, variantSeed: variantSeedFor(c.id, lead.id), nextActionAt: nextWindowStart(now, windowOf(c), recipientZone(c, lead)) } });
+        load.set(accountId, (load.get(accountId) ?? 0) + 1);
+        capacity--; created++;
+      } catch (e) {
+        if ((e as { code?: string }).code !== 'P2002') throw e; // (campaignId, leadId) is unique: a concurrent pass already enrolled this lead
+      }
+      if (capacity <= 0) break;
     }
   }
-  return created;
+  const skipped = Object.fromEntries(exclusions);
+  const result = { created, scanned, skipped, cursor };
+  if (created) return { ...result, reason: null };
+  if (!exhausted) return { ...result, reason: `Checked ${scanned} recipient(s) this pass without finding an eligible one; scanning continues next pass.` };
+  const topReasons = [...exclusions].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([reason, count]) => `${reason} (${count})`);
+  return { ...result, reason: topReasons.length
+    ? `No eligible unenrolled recipients. Review ${topReasons.join(', ')}.`
+    : 'No eligible unenrolled recipients. Check list membership, uploaded recipients, and active sequences.' };
 }
 
 async function advanceDue(c: FullCampaign, now: Date) {
@@ -693,15 +875,23 @@ async function advanceDue(c: FullCampaign, now: Date) {
     const id = randomUUID();
     const domain = (await db().emailAccount.findUniqueOrThrow({ where: { id: e.emailAccountId } })).emailAddress.split('@')[1];
     try {
-      await db().$transaction([
-        db().outboundEmail.create({ data: { id, workspaceId: c.workspaceId, campaignId: c.id, enrollmentId: e.id, stepId: step.id, variantId: variant.id, emailAccountId: e.emailAccountId, idempotencyKey: `${e.id}:${step.id}`, internetMessageId: `<${id}@${domain}>`, toAddress: e.lead.emailNormalized, scheduledFor: now } }),
-        db().sequenceEnrollment.update({ where: { id: e.id }, data: { nextActionAt: null } }),
-      ]);
+      const claimed = await db().$transaction(async tx => {
+        const changed = await tx.sequenceEnrollment.updateMany({
+          where: { id: e.id, workspaceId: c.workspaceId, status: 'ACTIVE', currentStepOrder: e.currentStepOrder, nextActionAt: e.nextActionAt },
+          data: { nextActionAt: null },
+        });
+        if (!changed.count) return false;
+        await tx.outboundEmail.create({ data: { id, workspaceId: c.workspaceId, campaignId: c.id, enrollmentId: e.id, stepId: step.id, variantId: variant.id, emailAccountId: e.emailAccountId, idempotencyKey: `${e.id}:${step.id}`, internetMessageId: `<${id}@${domain}>`, toAddress: e.lead.emailNormalized, scheduledFor: now } });
+        return true;
+      });
+      if (!claimed) continue;
       created++;
       await enqueue(QUEUES.prepare, 'outbound.prepare', { workspaceId: c.workspaceId, outboundId: id }, { jobId: `prepare-${id}` });
+      logger.info({ ...campaignLog(c), recipientId: e.leadId, queue: QUEUES.prepare, jobId: `prepare-${id}`, outcome: 'queued' }, 'dispatch preparation queued');
     } catch (err) {
       if ((err as { code?: string }).code === 'P2002') {
-        await db().sequenceEnrollment.update({ where: { id: e.id }, data: { nextActionAt: null } }); // already created by a previous pass
+        // An email for this enrollment step already exists (e.g. legacy data). Stop re-claiming it every pass.
+        await db().sequenceEnrollment.updateMany({ where: { id: e.id, workspaceId: c.workspaceId, status: 'ACTIVE', currentStepOrder: e.currentStepOrder }, data: { nextActionAt: null } });
         continue;
       }
       throw err;
@@ -712,10 +902,31 @@ async function advanceDue(c: FullCampaign, now: Date) {
 
 /** Re-enqueue QUEUED emails whose job may have been lost or deferred (window/limits/pause). */
 async function sweepQueued(now: Date) {
-  const stale = await db().outboundEmail.findMany({ where: { status: 'QUEUED', campaign: { status: { not: 'PREPARING' } }, scheduledFor: { lte: now }, updatedAt: { lte: new Date(now.getTime() - 60_000) } }, select: { id: true, workspaceId: true }, take: 500 });
+  let recovered = 0;
+  let after: string | undefined;
+  while (recovered < 500) {
+    const pending = await db().outboundEmail.findMany({
+      where: { id: after ? { gt: after } : undefined, status: 'PENDING',
+        campaign: { status: 'RUNNING', OR: [{ scheduledStartAt: null }, { scheduledStartAt: { lte: now } }] },
+        scheduledFor: { lte: now }, updatedAt: { lte: new Date(now.getTime() - 60_000) } },
+      orderBy: { id: 'asc' }, select: { id: true, workspaceId: true, updatedAt: true }, take: 100,
+    });
+    if (!pending.length) break;
+    after = pending[pending.length - 1].id;
+    for (const o of pending) {
+      const originalId = `prepare-${o.id}`;
+      const original = await queue(QUEUES.prepare).getJob(originalId);
+      if (original && await original.getState() !== 'completed') continue;
+      const jobId = original ? `${originalId}-recover-${o.updatedAt.getTime()}` : originalId;
+      if (original && await queue(QUEUES.prepare).getJob(jobId)) continue;
+      await enqueue(QUEUES.prepare, 'outbound.prepare', { workspaceId: o.workspaceId, outboundId: o.id }, { jobId });
+      if (++recovered === 500) break;
+    }
+  }
+  const stale = await db().outboundEmail.findMany({ where: { status: 'QUEUED', campaign: { status: 'RUNNING' }, scheduledFor: { lte: now }, updatedAt: { lte: new Date(now.getTime() - 60_000) } }, select: { id: true, workspaceId: true }, take: 500 });
   const stuck = await db().outboundEmail.findMany({ where: { status: 'SENDING', campaign: { status: { not: 'PREPARING' } }, sendStartedAt: { lte: new Date(now.getTime() - 3 * 60_000) } }, select: { id: true, workspaceId: true }, take: 100 });
   for (const o of [...stale, ...stuck]) await enqueue(QUEUES.send, 'outbound.send', { workspaceId: o.workspaceId, outboundId: o.id }, { jobId: `send-${o.id}-${Math.floor(now.getTime() / 60_000)}`, attempts: 5 });
-  return stale.length + stuck.length;
+  return recovered + stale.length + stuck.length;
 }
 
 // =====================================================================================
@@ -733,10 +944,15 @@ export async function prepareOutbound(workspaceId: string, outboundId: string) {
   const settings = readSettings(ws.settings);
   const lead = o.enrollment.lead;
   const unsubscribeUrl = `${process.env.APP_URL}/u/${unsubscribeToken(workspaceId, lead.emailNormalized, lead.id, o.id)}`;
+  // Guarded writes: a reply, unsubscribe or manual stop may cancel this email while content is being prepared.
   const fail = async (msg: string) => {
-    await db().outboundEmail.update({ where: { id: o.id }, data: { status: 'FAILED', lastError: msg } });
-    await db().sequenceEnrollment.update({ where: { id: o.enrollmentId }, data: { status: 'FAILED', stopReason: msg } });
-    return { failed: msg };
+    const changed = await db().$transaction(async tx => {
+      const updated = await tx.outboundEmail.updateMany({ where: { id: o.id, workspaceId, status: 'PENDING' }, data: { status: 'FAILED', lastError: msg } });
+      if (updated.count) await tx.sequenceEnrollment.updateMany({ where: { id: o.enrollmentId, workspaceId, status: 'ACTIVE' }, data: { status: 'FAILED', stopReason: msg.slice(0, 200) } });
+      return updated.count;
+    });
+    if (changed) logger.warn({ ...campaignLog(o.campaign), outboundId: o.id, recipientId: lead.id, queue: QUEUES.prepare, outcome: 'preparation_failed' }, 'campaign preparation outcome');
+    return changed ? { failed: msg } : { skipped: true };
   };
 
   if (o.campaign.emailSequenceUploadId) {
@@ -850,13 +1066,14 @@ export async function prepareOutbound(workspaceId: string, outboundId: string) {
     }
   }
   const needsReview = !preApproved && (o.campaign.reviewMode === 'ALL' || (o.campaign.reviewMode === 'AI_CONTENT_ONLY' && aiGenerated) || factCheckStatus === 'FAILED');
-  await db().outboundEmail.update({
-    where: { id: o.id },
+  const prepared = await db().outboundEmail.updateMany({
+    where: { id: o.id, workspaceId, status: 'PENDING' },
     data: {
       subject: finalSubject, bodyText, usedClaimIds, aiGenerated, factCheckStatus, factCheckReport: factCheckReport as Prisma.InputJsonValue ?? Prisma.JsonNull,
       status: needsReview ? 'AWAITING_APPROVAL' : 'QUEUED', approvalStatus: needsReview ? 'PENDING' : 'NOT_REQUIRED',
     },
   });
+  if (!prepared.count) return { skipped: true };
   if (needsReview) {
     await publish(workspaceId, 'review.pending', { outboundId: o.id, campaignId: o.campaignId });
   } else {
@@ -951,10 +1168,27 @@ async function holdUncertain(workspaceId: string, outboundId: string, enrollment
   }
 }
 
-export async function sendOutbound(workspaceId: string, outboundId: string, now = new Date()): Promise<{ outcome: SendOutcome; detail?: string }> {
+export async function sendOutbound(workspaceId: string, outboundId: string, now = new Date(), jobId?: string): Promise<{ outcome: SendOutcome; detail?: string }> {
   blockBrowserE2eDelivery('campaign.send');
   const o = await db().outboundEmail.findFirst({ where: { id: outboundId, workspaceId }, include: { campaign: true, step: true, emailAccount: true, enrollment: { include: { lead: true } } } });
   if (!o) return { outcome: 'skipped', detail: 'not found' };
+  const context = { ...campaignLog(o.campaign), outboundId, recipientId: o.enrollment.leadId, queue: QUEUES.send, jobId };
+  try {
+    const result = await dispatchOutbound(o, now);
+    logger.info({ ...context, outcome: result.outcome }, 'campaign dispatch outcome');
+    return result;
+  } catch (error) {
+    logger.warn({ ...context, outcome: 'attempt_failed' }, 'campaign dispatch outcome');
+    throw error;
+  }
+}
+
+type DispatchRecord = Prisma.OutboundEmailGetPayload<{ include: {
+  campaign: true; step: true; emailAccount: true; enrollment: { include: { lead: true } };
+} }>;
+
+async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome: SendOutcome; detail?: string }> {
+  const { workspaceId, id: outboundId } = o;
   if (o.campaign.status === 'PREPARING') return { outcome: 'deferred', detail: 'campaign email sending is off' };
   if (o.status === 'UNCERTAIN' && o.resolvedAt) return { outcome: 'skipped', detail: 'operator decision recorded' };
   if (['SENT', 'CANCELLED', 'SKIPPED', 'FAILED', 'PENDING', 'AWAITING_APPROVAL'].includes(o.status)) return { outcome: 'skipped', detail: o.status };
@@ -983,6 +1217,9 @@ export async function sendOutbound(workspaceId: string, outboundId: string, now 
     return { outcome: 'deferred' as const, detail: reason };
   };
 
+  if (o.status === 'QUEUED' && o.campaign.scheduledStartAt && o.campaign.scheduledStartAt > now) {
+    return defer(o.campaign.scheduledStartAt, 'campaign start is scheduled for later');
+  }
   if (o.status === 'QUEUED' && o.step.condition !== 'ALWAYS') {
     return defer(new Date(now.getTime() + 3600_000), 'open-based follow-up is held until the campaign is updated');
   }
@@ -1107,11 +1344,16 @@ export async function sendOutbound(workspaceId: string, outboundId: string, now 
     if (!latestAutomation.automaticCampaignSending) return defer(new Date(now.getTime() + 60 * 60_000), 'automatic campaign sending is disabled');
     // The reservation is visible to the next lock holder before this lock is released.
     const claim = await db().$transaction(async tx => {
-      const claimed = await tx.outboundEmail.updateMany({ where: { id: o.id, status: 'QUEUED' }, data: { status: 'SENDING', sendStartedAt: now, attempts: { increment: 1 } } });
+      // Re-check campaign and enrollment in the same statement: a pause, reply, unsubscribe or bounce that
+      // landed after the gates above wins, and nothing is submitted.
+      const claimed = await tx.outboundEmail.updateMany({
+        where: { id: o.id, workspaceId, status: 'QUEUED', campaign: { is: { status: 'RUNNING' } }, enrollment: { is: { status: 'ACTIVE' } } },
+        data: { status: 'SENDING', sendStartedAt: now, attempts: { increment: 1 } },
+      });
       if (claimed.count) await tx.emailAccount.update({ where: { id: o.emailAccountId }, data: { lastSentAt: now } });
       return claimed;
     });
-    if (claim.count === 0) return { outcome: 'skipped', detail: 'claimed by another worker' };
+    if (claim.count === 0) return { outcome: 'skipped', detail: 'claimed by another worker or stopped before submission' };
   } finally {
     await releaseQuotaLock();
   }
@@ -1234,11 +1476,26 @@ async function finalizeSent(outboundId: string, result: { providerMessageId: str
     });
     await tx.outboundEmail.update({ where: { id: o.id }, data: { status: 'SENT', sentAt: at, providerMessageId: result.providerMessageId, providerThreadId: result.providerThreadId, internetMessageId: result.internetMessageId || o.internetMessageId, emailMessageId: msg.id, lastError: reconciled ? 'reconciled after crash' : null } });
     await tx.emailEvent.upsert({ where: { dedupeKey: `SENT:${o.id}` }, update: {}, create: { workspaceId: o.workspaceId, type: 'SENT', leadId: o.enrollment.leadId, campaignId: o.campaignId, enrollmentId: o.enrollmentId, outboundEmailId: o.id, emailMessageId: msg.id, emailAccountId: o.emailAccountId, dedupeKey: `SENT:${o.id}`, occurredAt: at } });
+    // holdUncertain() halts the enrollment; once the send is proven, resume it unless something else stopped it.
+    // A reply that arrived during the uncertain window could not be threaded to this campaign yet (no conversation
+    // existed), so any human inbound mail from the prospect since submission stops the sequence instead of resuming it.
+    if (reconciled) {
+      const repliedMeanwhile = await tx.emailMessage.count({ where: {
+        workspaceId: o.workspaceId, emailAccountId: o.emailAccountId, direction: 'INBOUND', isAutoReply: false, isBounce: false,
+        fromAddress: { equals: o.enrollment.lead.emailNormalized, mode: 'insensitive' }, sentAt: { gte: o.sendStartedAt ?? o.createdAt },
+      } });
+      if (repliedMeanwhile) {
+        await tx.sequenceEnrollment.updateMany({
+          where: { id: o.enrollmentId, status: 'FAILED', stopReason: UNCERTAIN_REASON },
+          data: { status: 'STOPPED_REPLIED', stopReason: 'prospect replied while the send was being reconciled', currentStepOrder: o.step.order, conversationId: conv.id, nextActionAt: null, completedAt: at },
+        });
+      }
+    }
     await tx.sequenceEnrollment.updateMany({
-      where: { id: o.enrollmentId, status: 'ACTIVE' },
+      where: { id: o.enrollmentId, OR: [{ status: 'ACTIVE' }, ...(reconciled ? [{ status: 'FAILED' as const, stopReason: UNCERTAIN_REASON }] : [])] },
       data: next
-        ? { currentStepOrder: o.step.order, conversationId: conv.id, nextActionAt: computeNextStepAt(at, next.delayDays, windowOf(o.campaign), zone) }
-        : { currentStepOrder: o.step.order, conversationId: conv.id, nextActionAt: null, status: 'COMPLETED', completedAt: at },
+        ? { status: 'ACTIVE', stopReason: null, currentStepOrder: o.step.order, conversationId: conv.id, nextActionAt: computeNextStepAt(at, next.delayDays, windowOf(o.campaign), zone) }
+        : { status: 'COMPLETED', stopReason: null, currentStepOrder: o.step.order, conversationId: conv.id, nextActionAt: null, completedAt: at },
     });
     const lead = o.enrollment.lead;
     await tx.lead.update({ where: { id: lead.id }, data: { lastContactedAt: at, ...(['NEW', 'RESEARCHED', 'QUALIFIED'].includes(lead.status) ? { status: 'CONTACTED' } : {}) } });
@@ -1374,6 +1631,39 @@ export const TestEmailSchema = z.object({ leadId: z.string().uuid(), stepOrder: 
  * Send one rendered step to a workspace member's own address. Never to prospects, never counted as a
  * campaign send, no tracking. Restricting the recipient to members stops "test" from becoming a bypass.
  */
+/** Operational view of one campaign: the latest scheduler evaluation, pipeline counts and mailbox sync health. */
+export async function campaignDiagnostics(workspaceId: string, id: string, now = new Date()) {
+  const c = await db().campaign.findFirst({
+    where: { id, workspaceId },
+    select: { id: true, workspaceId: true, status: true, timezone: true, scheduledStartAt: true, pauseReason: true, schedulerState: true,
+      accounts: { select: { emailAccount: { select: { id: true, emailAddress: true, status: true, operatorPaused: true, lastSyncedAt: true, lastError: true, lastErrorAt: true } } } } },
+  });
+  if (!c) throw NotFound('Campaign');
+  const [enrollments, outbound, retrying, lastAttempt, lastSent] = await Promise.all([
+    db().sequenceEnrollment.groupBy({ by: ['status'], where: { workspaceId, campaignId: id }, _count: { _all: true } }),
+    db().outboundEmail.groupBy({ by: ['status'], where: { workspaceId, campaignId: id }, _count: { _all: true } }),
+    db().outboundEmail.count({ where: { workspaceId, campaignId: id, status: 'QUEUED', lastError: { startsWith: 'Temporary submission failure:' } } }),
+    db().outboundEmail.aggregate({ where: { workspaceId, campaignId: id }, _max: { sendStartedAt: true } }),
+    db().outboundEmail.aggregate({ where: { workspaceId, campaignId: id, status: 'SENT' }, _max: { sentAt: true } }),
+  ]);
+  const byStatus = <T extends string>(rows: Array<{ status: T; _count: { _all: number } }>) => Object.fromEntries(rows.map(r => [r.status, r._count._all])) as Partial<Record<T, number>>;
+  let startJob: { id: string; state: string; runAt: string | null } | null = null;
+  if (c.status === 'RUNNING' && c.scheduledStartAt && c.scheduledStartAt > now) {
+    const jobId = campaignStartJobId(c);
+    const job = await queue(QUEUES.scheduler).getJob(jobId).catch(() => undefined);
+    startJob = { id: jobId, state: job ? await job.getState() : 'missing', runAt: job ? new Date(job.timestamp + (job.delay ?? 0)).toISOString() : null };
+  }
+  const state = stateOf(c);
+  return {
+    status: c.status, timezone: c.timezone, scheduledStartAt: c.scheduledStartAt, pauseReason: c.pauseReason,
+    scheduler: { checkedAt: state.checkedAt ?? null, outcome: state.outcome ?? null, reason: state.reason ?? null, scanned: state.scanned ?? null, skipped: state.skipped ?? {}, startJob },
+    enrollments: byStatus(enrollments),
+    outbound: { ...byStatus(outbound), retrying },
+    lastDispatchAttemptAt: lastAttempt._max.sendStartedAt, lastSentAt: lastSent._max.sentAt,
+    mailboxes: c.accounts.map(({ emailAccount: m }) => ({ id: m.id, emailAddress: m.emailAddress, status: m.status, operatorPaused: m.operatorPaused, lastSyncedAt: m.lastSyncedAt, lastError: m.lastError, lastErrorAt: m.lastErrorAt })),
+  };
+}
+
 export async function workspaceCampaignDeliveryEnabled(workspaceId: string) {
   const workspace = await db().workspace.findUniqueOrThrow({ where: { id: workspaceId }, select: { settings: true } });
   const settings = readSettings(workspace.settings);

@@ -1,6 +1,11 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { Worker } from 'bullmq';
+import { queue, QUEUES } from '../../backend/src/core/queues.js';
+import { newRedis } from '../../backend/src/core/redis.js';
+import { processorFor } from '../../worker/src/processors.js';
+import { campaignStartFromLocal } from '../../shared/src/schedule.js';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { encryptSecret } from '../../backend/src/services/workspace.js';
-import { db } from '../../backend/src/core/db.js';
+import { db, Prisma } from '../../backend/src/core/db.js';
 import { bulkAction, BulkActionSchema } from '../../backend/src/services/leads.js';
 import * as engine from '../../backend/src/services/engine.js';
 import * as business from '../../backend/src/services/business-knowledge.js';
@@ -91,6 +96,290 @@ describe('campaign lifecycle & approval', () => {
     expect(c.status).toBe('PAUSED');
     expect(c.pauseReason).toMatch(/content changed/);
     expect(fakes.gmail.sent).toHaveLength(0);
+  });
+});
+
+describe('scheduled dispatch recovery', () => {
+  it('persists a zoned start and enrolls only when that instant becomes due', async () => {
+    const s = await createUserSession('schedule@fixture.example');
+    const timezone = 'America/Los_Angeles';
+    const due = campaignStartFromLocal('2030-01-07T09:00', timezone)!;
+    const { campaignId, h } = await setupCampaign(s, { settings: { scheduledStartAt: due.toISOString(), timezone } });
+    const patched = await s.agent.patch(`/api/v1/w/${s.workspaceId}/campaigns/${campaignId}`).set(h).send({ name: 'Renamed campaign' });
+    expect(patched.status).toBe(200);
+    expect(patched.body).toMatchObject({ timezone, scheduledStartAt: due.toISOString(), reviewMode: 'NONE' });
+    await approveAndStart(s, campaignId);
+    const campaign = await db().campaign.findUniqueOrThrow({ where: { id: campaignId } });
+    expect(campaign).toMatchObject({ timezone, scheduledStartAt: new Date('2030-01-07T17:00:00Z') });
+    const scheduler = queue(QUEUES.scheduler);
+    const id = engine.campaignStartJobId(campaign);
+    const job = await scheduler.getJob(id);
+    expect(await job?.getState()).toBe('delayed');
+    expect(job!.timestamp + job!.delay).toBeCloseTo(due.getTime(), -2);
+    await job!.remove();
+    expect(await scheduler.getJob(id)).toBeUndefined();
+    await engine.tick(new Date(due.getTime() - 1_000));
+    expect(await (await scheduler.getJob(id))?.getState()).toBe('delayed');
+    expect(await db().sequenceEnrollment.count({ where: { campaignId } })).toBe(0);
+    await Promise.all([engine.tick(due, campaignId, s.workspaceId), engine.tick(due, campaignId, s.workspaceId)]);
+    expect(await db().sequenceEnrollment.count({ where: { campaignId } })).toBe(1);
+    const outbound = await db().outboundEmail.findMany({ where: { campaignId } });
+    expect(outbound).toHaveLength(1);
+    expect(await queue(QUEUES.prepare).getJob(`prepare-${outbound[0].id}`)).toBeDefined();
+  });
+
+  it('keeps a delayed job across worker restart and dispatches after worker downtime', async () => {
+    const s = await createUserSession('restart@fixture.example');
+    const due = new Date(Date.now() + 4_000);
+    const { campaignId } = await setupCampaign(s, { settings: { scheduledStartAt: due.toISOString() } });
+    const connection = newRedis();
+    const makeWorker = (name: typeof QUEUES.scheduler | typeof QUEUES.prepare | typeof QUEUES.send) =>
+      new Worker(name, processorFor(name), { connection, prefix: process.env.QUEUE_PREFIX });
+    const workers: Worker[] = [];
+    try {
+      const old = makeWorker(QUEUES.scheduler);
+      workers.push(old);
+      await old.waitUntilReady();
+      await approveAndStart(s, campaignId);
+      const id = engine.campaignStartJobId({ id: campaignId, scheduledStartAt: due });
+      await old.close();
+      expect(await (await queue(QUEUES.scheduler).getJob(id))?.getState()).toBe('delayed');
+      expect(await queue(QUEUES.scheduler).getWorkersCount()).toBe(0);
+      await new Promise(resolve => setTimeout(resolve, Math.max(0, due.getTime() - Date.now() + 50)));
+      expect(await db().outboundEmail.count({ where: { campaignId } })).toBe(0);
+      workers.push(makeWorker(QUEUES.scheduler), makeWorker(QUEUES.prepare), makeWorker(QUEUES.send));
+      await vi.waitFor(async () => {
+        expect(await (await queue(QUEUES.scheduler).getJob(id))?.getState()).toBe('completed');
+        expect(await db().outboundEmail.findFirst({ where: { campaignId } })).toMatchObject({
+          status: 'SENT', providerMessageId: expect.any(String), sentAt: expect.any(Date), attempts: 1,
+        });
+      }, { timeout: 8_000 });
+      expect(fakes.gmail.sent).toHaveLength(1);
+    } finally {
+      await Promise.all(workers.map(worker => worker.close()));
+      await connection.quit();
+    }
+  });
+
+  it('recovers persisted preparation work when the Redis job is missing', async () => {
+    const s = await createUserSession('recovery@fixture.example');
+    const { campaignId } = await setupCampaign(s);
+    await approveAndStart(s, campaignId);
+    await engine.tick(MONDAY_10_UTC);
+    const o = await db().outboundEmail.findFirstOrThrow({ where: { campaignId } });
+    const id = `prepare-${o.id}`;
+    await (await queue(QUEUES.prepare).getJob(id))!.remove();
+    await db().outboundEmail.update({ where: { id: o.id }, data: { updatedAt: MONDAY_10_UTC } });
+    await engine.tick(new Date(MONDAY_10_UTC.getTime() + 61_000));
+    expect(await queue(QUEUES.prepare).getJob(id)).toBeDefined();
+    expect(await db().outboundEmail.count({ where: { campaignId } })).toBe(1);
+  });
+
+  it('reports suppression that leaves an approved campaign with no eligible recipients', async () => {
+    const s = await createUserSession('suppressed@fixture.example');
+    const { campaignId, leads } = await setupCampaign(s);
+    await approveAndStart(s, campaignId);
+    await db().lead.update({ where: { id: leads[0].id }, data: { status: 'UNSUBSCRIBED' } });
+    await engine.tick(MONDAY_10_UTC);
+    expect(await db().campaign.findUniqueOrThrow({ where: { id: campaignId } })).toMatchObject({
+      status: 'RUNNING', pauseReason: null,
+      schedulerState: { outcome: 'blocked', checkedAt: MONDAY_10_UTC.toISOString(), reason: expect.stringMatching(/No eligible unenrolled recipients.*UNSUBSCRIBED/) },
+    });
+    expect(await db().outboundEmail.count({ where: { campaignId } })).toBe(0);
+  });
+});
+
+describe('scheduling persistence, gates and observability', () => {
+  it('keeps the scheduled instant across repeated full and partial settings saves', async () => {
+    const s = await createUserSession('repeat-save@fixture.example');
+    const timezone = 'America/New_York';
+    const due = campaignStartFromLocal('2030-03-12T09:00', timezone)!; // first Tuesday after the US spring-forward change
+    const { campaignId, h } = await setupCampaign(s, { settings: { scheduledStartAt: due.toISOString(), timezone } });
+    const url = `/api/v1/w/${s.workspaceId}/campaigns/${campaignId}`;
+    for (let i = 0; i < 3; i++) {
+      // Exactly what the settings form sends back: the stored UTC instant, unchanged.
+      const current = (await s.agent.get(url)).body;
+      const saved = await s.agent.patch(url).set(h).send({ name: `Save ${i}`, timezone: current.timezone, scheduledStartAt: current.scheduledStartAt, reviewMode: current.reviewMode });
+      expect(saved.status).toBe(200);
+      expect(saved.body).toMatchObject({ scheduledStartAt: '2030-03-12T13:00:00.000Z', timezone });
+    }
+    expect((await s.agent.patch(url).set(h).send({ dailySendLimit: 40 })).body).toMatchObject({ scheduledStartAt: '2030-03-12T13:00:00.000Z', timezone, reviewMode: 'NONE', dailySendLimit: 40 });
+    // A zone-free local string is ambiguous and is rejected rather than reinterpreted in the server's zone.
+    expect((await s.agent.patch(url).set(h).send({ scheduledStartAt: '2030-03-12T09:00' })).status).toBe(400);
+  });
+
+  it('recovers a pre-existing scheduled campaign without changing its schedule or status', async () => {
+    const s = await createUserSession('preserve@fixture.example');
+    const due = new Date('2030-05-01T15:30:00Z');
+    const { campaignId } = await setupCampaign(s, { settings: { scheduledStartAt: due.toISOString() } });
+    await approveAndStart(s, campaignId);
+    // Simulate a campaign activated by the previous release: no start job and no scheduler state.
+    const before = await db().campaign.update({ where: { id: campaignId }, data: { schedulerState: Prisma.DbNull } });
+    const id = engine.campaignStartJobId(before);
+    await (await queue(QUEUES.scheduler).getJob(id))?.remove();
+    expect((await s.agent.get(`/api/v1/w/${s.workspaceId}/campaigns/${campaignId}/diagnostics`)).status).toBe(200);
+    expect((await db().campaign.findUniqueOrThrow({ where: { id: campaignId } })).updatedAt).toEqual(before.updatedAt); // read-only
+    await engine.tick(MONDAY_10_UTC);
+    const after = await db().campaign.findUniqueOrThrow({ where: { id: campaignId } });
+    expect(after).toMatchObject({ status: 'RUNNING', scheduledStartAt: due, timezone: before.timezone, startedAt: before.startedAt, updatedAt: before.updatedAt, schedulerState: { outcome: 'scheduled', reason: null, jobId: id } });
+    expect(await (await queue(QUEUES.scheduler).getJob(id))?.getState()).toBe('delayed');
+    expect(await db().sequenceEnrollment.count({ where: { campaignId } })).toBe(0);
+    const d = await engine.campaignDiagnostics(s.workspaceId, campaignId, MONDAY_10_UTC);
+    expect(d.scheduler).toMatchObject({ outcome: 'scheduled', startJob: { id, state: 'delayed', runAt: due.toISOString() } });
+    // A start job that failed on a worker from the previous release is retried, not left failed or duplicated.
+    const job = (await queue(QUEUES.scheduler).getJob(id))!;
+    await job.remove();
+    const failedJob = await queue(QUEUES.scheduler).add('campaign.startDue', { workspaceId: s.workspaceId, campaignId }, { jobId: id, attempts: 1 });
+    await failedJob.moveToFailed(new Error('No handler for scheduler/campaign.startDue'), '0', false).catch(async () => {
+      // Without a lock token BullMQ refuses moveToFailed on a waiting job; fail it through a throwaway worker instead.
+      const w = new Worker(QUEUES.scheduler, async () => { throw new Error('No handler for scheduler/campaign.startDue'); }, { connection: newRedis(), prefix: process.env.QUEUE_PREFIX });
+      await vi.waitFor(async () => expect(await (await queue(QUEUES.scheduler).getJob(id))?.getState()).toBe('failed'), { timeout: 5_000 });
+      await w.close();
+    });
+    await engine.tick(new Date(MONDAY_10_UTC.getTime() + 60_000));
+    expect(['waiting', 'delayed', 'prioritized']).toContain(await (await queue(QUEUES.scheduler).getJob(id))?.getState());
+    expect(await queue(QUEUES.scheduler).getJobCounts('waiting', 'delayed', 'failed')).toMatchObject({ failed: 0 });
+  });
+
+  it('scans past more ineligible recipients than one pass allows and never enrolls a contact twice', async () => {
+    const s = await createUserSession('paging@fixture.example');
+    const { campaignId, list, leads } = await setupCampaign(s, { leads: 0, settings: { dailyNewLeadLimit: 1 } });
+    expect(leads).toHaveLength(0);
+    const blocked = engine.ENROLL_SCAN_BUDGET + 10;
+    await db().lead.createMany({ data: Array.from({ length: blocked }, (_, i) => ({
+      workspaceId: s.workspaceId, email: `opted-out${i}@fixture.example`, emailNormalized: `opted-out${i}@fixture.example`, firstName: 'Out',
+      country: 'US', lawfulBasis: 'LEGITIMATE_INTEREST' as const, emailVerificationStatus: 'VALID' as const, emailVerifiedAt: new Date(), status: 'UNSUBSCRIBED' as const,
+    })) });
+    const optedOut = await db().lead.findMany({ where: { workspaceId: s.workspaceId }, select: { id: true } });
+    await db().leadListMember.createMany({ data: optedOut.map(l => ({ workspaceId: s.workspaceId, listId: list.id, leadId: l.id, addedAt: new Date('2026-01-01T00:00:00Z') })) });
+    const eligible = await addLead(s.workspaceId, 'eligible@fixture.example', { timezone: 'UTC' });
+    const second = await db().leadList.create({ data: { workspaceId: s.workspaceId, name: 'Overlap' } });
+    await db().leadListMember.createMany({ data: [list.id, second.id].map(listId => ({ workspaceId: s.workspaceId, listId, leadId: eligible.id, addedAt: new Date('2026-02-01T00:00:00Z') })) });
+    await engine.setCampaignLists(s.workspaceId, campaignId, [list.id, second.id], { type: 'SYSTEM' });
+    await approveAndStart(s, campaignId);
+
+    await engine.tick(MONDAY_10_UTC);
+    const first = await db().campaign.findUniqueOrThrow({ where: { id: campaignId } });
+    expect(await db().sequenceEnrollment.count({ where: { campaignId } })).toBe(0);
+    expect(first.schedulerState).toMatchObject({ outcome: 'blocked', scanned: engine.ENROLL_SCAN_BUDGET, enrollCursor: expect.any(Object), reason: expect.stringMatching(/scanning continues/) });
+    const cursor = (first.schedulerState as { enrollCursor: unknown }).enrollCursor;
+    // Pause, a scheduler pass while paused, then resume: progress is kept and nothing is enrolled while paused.
+    const h = { 'x-csrf-token': s.csrf };
+    expect((await s.agent.post(`/api/v1/w/${s.workspaceId}/campaigns/${campaignId}/pause`).set(h).send({ reason: 'Paused by user' })).status).toBe(200);
+    await engine.tick(new Date(MONDAY_10_UTC.getTime() + 30_000));
+    expect(await db().campaign.findUniqueOrThrow({ where: { id: campaignId } })).toMatchObject({ status: 'PAUSED', schedulerState: { enrollCursor: cursor } });
+    expect((await s.agent.post(`/api/v1/w/${s.workspaceId}/campaigns/${campaignId}/start`).set(h)).status).toBe(200);
+    expect((await db().campaign.findUniqueOrThrow({ where: { id: campaignId } })).schedulerState).toMatchObject({ enrollCursor: cursor });
+    // Passes 2..n continue from the saved position; a wrap re-reads the head without enrolling anyone twice.
+    for (let pass = 2; pass < Math.ceil((blocked + 1) / engine.ENROLL_SCAN_BUDGET); pass++) await engine.tick(new Date(MONDAY_10_UTC.getTime() + pass * 1_000));
+
+    await Promise.all([engine.tick(new Date(MONDAY_10_UTC.getTime() + 60_000)), engine.tick(new Date(MONDAY_10_UTC.getTime() + 60_000))]);
+    expect(await db().sequenceEnrollment.findMany({ where: { campaignId }, select: { leadId: true } })).toEqual([{ leadId: eligible.id }]);
+    expect(await db().outboundEmail.count({ where: { campaignId } })).toBe(1);
+    // With the list exhausted and only opted-out recipients left, further passes stay bounded and enroll nobody.
+    await engine.tick(new Date(MONDAY_10_UTC.getTime() + 86_400_000));
+    expect((await db().campaign.findUniqueOrThrow({ where: { id: campaignId } })).schedulerState).toMatchObject({ scanned: expect.any(Number) });
+    expect(((await db().campaign.findUniqueOrThrow({ where: { id: campaignId } })).schedulerState as { scanned: number }).scanned).toBeLessThanOrEqual(engine.ENROLL_SCAN_BUDGET);
+    expect(await db().sequenceEnrollment.count({ where: { campaignId } })).toBe(1);
+  });
+
+  it('survives a deleted cursor row and reaches recipients added behind or ahead of the cursor', async () => {
+    const s = await createUserSession('cursor-churn@fixture.example');
+    const { campaignId, list, leads } = await setupCampaign(s, { leads: 2, settings: { dailyNewLeadLimit: 1 } });
+    await approveAndStart(s, campaignId);
+    await engine.tick(MONDAY_10_UTC);
+    const firstState = (await db().campaign.findUniqueOrThrow({ where: { id: campaignId } })).schedulerState as { enrollCursor: { id: string } };
+    const cursorMember = await db().leadListMember.findUniqueOrThrow({ where: { id: firstState.enrollCursor.id } });
+    expect(cursorMember.leadId).toBe(leads[0].id);
+    // Remove the member the cursor points at, plus the remaining original recipient.
+    await db().leadListMember.deleteMany({ where: { listId: list.id } });
+    const behind = await addLead(s.workspaceId, 'behind@fixture.example', { timezone: 'UTC' });
+    const ahead = await addLead(s.workspaceId, 'ahead@fixture.example', { timezone: 'UTC' });
+    await db().leadListMember.create({ data: { workspaceId: s.workspaceId, listId: list.id, leadId: behind.id, addedAt: new Date(cursorMember.addedAt.getTime() - 60_000) } });
+    await db().leadListMember.create({ data: { workspaceId: s.workspaceId, listId: list.id, leadId: ahead.id, addedAt: new Date(cursorMember.addedAt.getTime() + 60_000) } });
+    // enrolledAt defaults to the database clock; align it with the simulated day so the daily limit sees a new day.
+    await db().sequenceEnrollment.updateMany({ where: { campaignId }, data: { enrolledAt: MONDAY_10_UTC } });
+    await engine.tick(new Date(MONDAY_10_UTC.getTime() + 86_400_000));
+    await db().sequenceEnrollment.updateMany({ where: { campaignId }, data: { enrolledAt: MONDAY_10_UTC } });
+    await engine.tick(new Date(MONDAY_10_UTC.getTime() + 2 * 86_400_000));
+    const enrolled = (await db().sequenceEnrollment.findMany({ where: { campaignId }, select: { leadId: true } })).map(e => e.leadId).sort();
+    expect(enrolled).toEqual([leads[0].id, behind.id, ahead.id].sort());
+  });
+
+  it('does not process a campaign that is paused after the scheduler listed it', async () => {
+    const s = await createUserSession('listed-then-paused@fixture.example');
+    const { campaignId } = await setupCampaign(s);
+    await approveAndStart(s, campaignId);
+    const original = db().campaign.findMany.bind(db().campaign);
+    const spy = vi.spyOn(db().campaign, 'findMany').mockImplementationOnce((async (args: never) => {
+      const rows = await original(args);
+      await engine.pauseCampaign(s.workspaceId, campaignId, 'Paused by user', { type: 'SYSTEM' });
+      return rows;
+    }) as never);
+    try { await engine.tick(MONDAY_10_UTC); } finally { spy.mockRestore(); }
+    expect(await db().sequenceEnrollment.count({ where: { campaignId } })).toBe(0);
+    expect(await db().campaign.findUniqueOrThrow({ where: { id: campaignId } })).toMatchObject({ status: 'PAUSED', pauseReason: 'Paused by user' });
+  });
+
+  it('holds enrollment and sending while the workspace emergency stop is active', async () => {
+    const s = await createUserSession('estop@fixture.example');
+    const { campaignId } = await setupCampaign(s, { leads: 2 });
+    await approveAndStart(s, campaignId);
+    await engine.tick(MONDAY_10_UTC);
+    for (const o of await db().outboundEmail.findMany({ where: { campaignId } })) await engine.prepareOutbound(s.workspaceId, o.id);
+    const ws = await db().workspace.findUniqueOrThrow({ where: { id: s.workspaceId } });
+    await db().workspace.update({ where: { id: s.workspaceId }, data: { settings: { ...(ws.settings as object), emergencyPause: true } } });
+    const queued = await db().outboundEmail.findMany({ where: { campaignId, status: 'QUEUED' } });
+    expect(queued).toHaveLength(2);
+    for (const o of queued) expect((await engine.sendOutbound(s.workspaceId, o.id, MONDAY_10_UTC)).outcome).toBe('deferred');
+    await engine.tick(new Date(MONDAY_10_UTC.getTime() + 60_000));
+    expect(fakes.gmail.sent).toHaveLength(0);
+    expect(await db().campaign.findUniqueOrThrow({ where: { id: campaignId } })).toMatchObject({ status: 'RUNNING', schedulerState: { outcome: 'blocked', reason: 'Workspace emergency pause is active.' } });
+  });
+
+  it('refuses to enroll through a mailbox whose domain fails authentication and says why', async () => {
+    const s = await createUserSession('dmarc@fixture.example');
+    const { campaignId } = await setupCampaign(s);
+    await approveAndStart(s, campaignId);
+    await db().domain.update({ where: { workspaceId_name: { workspaceId: s.workspaceId, name: 'ourco.com' } }, data: { dmarcStatus: 'FAIL' } });
+    await engine.tick(MONDAY_10_UTC);
+    expect(await db().sequenceEnrollment.count({ where: { campaignId } })).toBe(0);
+    expect((await db().campaign.findUniqueOrThrow({ where: { id: campaignId } })).schedulerState).toMatchObject({ outcome: 'blocked', reason: expect.stringMatching(/domain authentication/i) });
+  });
+
+  it('does not submit when the campaign is paused after the send gates but before the claim', async () => {
+    const s = await createUserSession('pause-race@fixture.example');
+    const { campaignId } = await setupCampaign(s);
+    await approveAndStart(s, campaignId);
+    await engine.tick(MONDAY_10_UTC);
+    const o = await db().outboundEmail.findFirstOrThrow({ where: { campaignId } });
+    await engine.prepareOutbound(s.workspaceId, o.id);
+    const original = db().emailAccount.findFirst.bind(db().emailAccount);
+    const spy = vi.spyOn(db().emailAccount, 'findFirst').mockImplementation((async (args: { select?: { lastSentAt?: boolean } }) => {
+      // First query inside the quota lock: every gate has already passed for this attempt.
+      if (args?.select?.lastSentAt) await db().campaign.update({ where: { id: campaignId }, data: { status: 'PAUSED', pausedAt: new Date(), pauseReason: 'Paused by user' } });
+      return original(args as never);
+    }) as never);
+    try {
+      expect(await engine.sendOutbound(s.workspaceId, o.id, MONDAY_10_UTC)).toMatchObject({ outcome: 'skipped' });
+    } finally { spy.mockRestore(); }
+    expect(fakes.gmail.sent).toHaveLength(0);
+    expect(await db().outboundEmail.findUniqueOrThrow({ where: { id: o.id } })).toMatchObject({ status: 'QUEUED', attempts: 0 });
+  });
+
+  it('exposes pipeline counts and refuses diagnostics across workspaces', async () => {
+    const s = await createUserSession('diag@fixture.example');
+    const other = await createUserSession('other-tenant@fixture.example');
+    const { campaignId } = await setupCampaign(s);
+    await approveAndStart(s, campaignId);
+    await runPipeline(MONDAY_10_UTC);
+    const own = await s.agent.get(`/api/v1/w/${s.workspaceId}/campaigns/${campaignId}/diagnostics`);
+    expect(own.status).toBe(200);
+    expect(own.body).toMatchObject({ status: 'RUNNING', enrollments: { ACTIVE: 1 }, outbound: { SENT: 1, retrying: 0 }, lastSentAt: MONDAY_10_UTC.toISOString(),
+      scheduler: { outcome: 'processing', checkedAt: MONDAY_10_UTC.toISOString() }, mailboxes: [{ emailAddress: 'sender@ourco.com', status: 'CONNECTED' }] });
+    expect(JSON.stringify(own.body)).not.toMatch(/encrypted|accessToken|bodyText/);
+    expect((await other.agent.get(`/api/v1/w/${other.workspaceId}/campaigns/${campaignId}/diagnostics`)).status).toBe(404);
+    expect((await other.agent.get(`/api/v1/w/${s.workspaceId}/campaigns/${campaignId}/diagnostics`)).status).toBe(404);
   });
 });
 
@@ -268,6 +557,8 @@ describe('duplicate-send prevention & crash recovery', () => {
     const final = await db().outboundEmail.findUniqueOrThrow({ where: { id: p.id } });
     expect(final.status).toBe('SENT');
     expect(await db().emailEvent.count({ where: { type: 'SENT', outboundEmailId: p.id } })).toBe(1);
+    // The uncertain hold had halted the sequence; proving the send resumes it so the follow-up is not silently lost.
+    expect(await db().sequenceEnrollment.findUniqueOrThrow({ where: { id: p.enrollmentId } })).toMatchObject({ status: 'ACTIVE', stopReason: null, currentStepOrder: 1, nextActionAt: expect.any(Date) });
   });
 
   it('fails safe (no resend) when an interrupted SMTP send cannot be found in Sent', async () => {
@@ -335,6 +626,9 @@ describe('duplicate-send prevention & crash recovery', () => {
     ]);
     expect(concurrent.map(result => result.status).sort()).toEqual([200, 409]);
     expect((await s.agent.get(`${path}?resolved=true`)).body.data[0].reconciliation).toMatchObject({ reviewedBy: s.userId, decision: 'CONFIRMED_NOT_SUBMITTED' });
+    // Every accepted decision is audited with its reviewer; the losing concurrent request (409) writes nothing.
+    expect(await db().auditLog.findMany({ where: { workspaceId: s.workspaceId, action: 'outbound.reconciliation_reviewed' }, orderBy: { createdAt: 'asc' }, select: { actorUserId: true, entityType: true, entityId: true, metadata: true } }))
+      .toEqual(['STILL_UNCERTAIN', 'CONFIRMED_NOT_SUBMITTED'].map(decision => expect.objectContaining({ actorUserId: s.userId, entityType: 'outbound_email', entityId: attempt.id, metadata: expect.objectContaining({ decision, retryDecision: 'BLOCKED' }) })));
     expect((await engine.sendOutbound(s.workspaceId, attempt.id)).outcome).toBe('skipped');
     expect((await db().sequenceEnrollment.findUniqueOrThrow({ where: { id: attempt.enrollmentId } })).status).toBe('FAILED');
     expect(await db().emailEvent.count({ where: { outboundEmailId: attempt.id, type: 'SENT' } })).toBe(0);
@@ -392,7 +686,11 @@ describe('duplicate-send prevention & crash recovery', () => {
     expect(decision.metadata).toMatchObject({ provider: 'GMAIL', campaignId, attempt: 1, submission: 'PROVIDER_REJECTED', retryDecision: 'SAME_MAILBOX', failoverDecision: 'DISABLED' });
     expect((await engine.sendOutbound(s.workspaceId, outbound.id, new Date(MONDAY_10_UTC.getTime() + 60_000))).outcome).toBe('deferred');
     expect(fakes.gmail.sent).toHaveLength(0);
-    expect((await engine.sendOutbound(s.workspaceId, outbound.id, new Date(MONDAY_10_UTC.getTime() + 120_000))).outcome).toBe('sent');
+    const retryAt = new Date(MONDAY_10_UTC.getTime() + 120_000);
+    expect((await engine.sendOutbound(s.workspaceId, outbound.id, retryAt)).outcome).toBe('sent');
+    expect(await db().outboundEmail.findUniqueOrThrow({ where: { id: outbound.id } })).toMatchObject({
+      status: 'SENT', sentAt: retryAt, attempts: 2, providerMessageId: expect.any(String),
+    });
   });
 
   it('resends after a failure that never reached the provider, and fails permanently on 4xx', async () => {

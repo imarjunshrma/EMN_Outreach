@@ -64,3 +64,17 @@ export async function closeQueues() {
 }
 
 export const ALL_QUEUE_NAMES = Object.values(QUEUES);
+
+// Per-queue processing heartbeats written by the worker. They reflect jobs actually processed, not API availability.
+const healthKey = (name: string) => `${process.env.QUEUE_PREFIX ?? 'emn'}:health:${name}`;
+
+export async function recordQueueOutcome(name: QueueName, outcome: 'completed' | 'failed', at = new Date()) {
+  const { redis } = await import('./redis.js');
+  await redis().hset(healthKey(name), outcome === 'completed' ? 'lastCompletedAt' : 'lastFailedAt', at.toISOString());
+}
+
+export async function queueHeartbeat(name: QueueName): Promise<{ lastCompletedAt: string | null; lastFailedAt: string | null }> {
+  const { redis } = await import('./redis.js');
+  const h = await redis().hgetall(healthKey(name));
+  return { lastCompletedAt: h.lastCompletedAt ?? null, lastFailedAt: h.lastFailedAt ?? null };
+}

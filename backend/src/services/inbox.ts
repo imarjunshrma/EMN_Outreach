@@ -10,6 +10,7 @@ import { audit, notifyWorkspace, publish, WORKER_ACTOR, type Actor } from '../co
 import { enqueue, QUEUES } from '../core/queues.js';
 import { assertKeyBelongsTo, store } from '../core/storage.js';
 import { logger } from '../core/logger.js';
+import { redis } from '../core/redis.js';
 import type { NormalizedMessage } from '../../../integrations/src/email/types.js';
 import { OUTBOUND_HEADER } from '../../../integrations/src/email/types.js';
 import { neutralizeTags, wrapUntrusted } from '../../../integrations/src/ai/guard.js';
@@ -29,13 +30,47 @@ const SANITIZE: sanitizeHtml.IOptions = {
   transformTags: { a: sanitizeHtml.simpleTransform('a', { rel: 'noopener noreferrer nofollow', target: '_blank' }) },
 };
 
+// The same MIME header namespace also contains reply, forward and warm-up markers.
+const internalOutboundId = z.uuid();
+
+/** Consecutive sync attempts a single message may fail before it is quarantined so the cursor can advance. */
+export const INGEST_QUARANTINE_AFTER = 3;
+const ingestFailureKey = (accountId: string, providerMessageId: string) => `inbox-ingest-failures:${accountId}:${providerMessageId}`;
+
+/**
+ * Counts a persistent failure for one provider message. Transient failures keep the cursor in place (the sync retries);
+ * a message that keeps failing is recorded durably in the audit log and skipped, so one malformed message cannot
+ * block every later reply in the mailbox.
+ */
+// Only failures caused by the message's own data are counted. PostgreSQL SQLSTATE class 22 is "data exception"
+// (invalid byte sequence, invalid UUID text, value too long, ...). Connection, pool, deadlock, serialization and
+// application errors are transient or systemic: they keep the cursor in place and are never quarantined.
+const DETERMINISTIC_PRISMA_CODES = new Set(['P2000', 'P2005', 'P2006', 'P2007', 'P2011', 'P2012', 'P2019', 'P2020', 'P2023']);
+export function isMessageDataError(error: unknown) {
+  const e = error as { code?: unknown; meta?: { driverAdapterError?: { cause?: { originalCode?: unknown } } } } | null;
+  const sqlState = e?.meta?.driverAdapterError?.cause?.originalCode;
+  if (typeof sqlState === 'string') return sqlState.startsWith('22');
+  return typeof e?.code === 'string' && DETERMINISTIC_PRISMA_CODES.has(e.code);
+}
+
+async function quarantineAfterRepeatedFailure(workspaceId: string, accountId: string, providerMessageId: string, errorCode: string | undefined) {
+  const key = ingestFailureKey(accountId, providerMessageId);
+  const attempts = await redis().incr(key).catch(() => 0);
+  if (attempts === 1) await redis().expire(key, 7 * 86_400).catch(() => undefined);
+  if (attempts < INGEST_QUARANTINE_AFTER) return false;
+  await audit(workspaceId, WORKER_ACTOR, 'mailbox.message_quarantined', { type: 'email_account', id: accountId }, { providerMessageId, attempts, errorCode: errorCode ?? null });
+  await redis().del(key).catch(() => undefined);
+  logger.error({ workspaceId, accountId, providerMessageId, attempts, errorCode, outcome: 'quarantined' }, 'mailbox message quarantined after repeated ingest failures');
+  return true;
+}
+
 export const sanitizeEmailHtml = (html: string) => sanitizeHtml(html, SANITIZE);
 
 /** Ingest messages from a mailbox sync. Idempotent per (account, providerMessageId). */
 export async function ingestMessages(workspaceId: string, accountId: string, messages: NormalizedMessage[]) {
   const account = await db().emailAccount.findFirst({ where: { id: accountId, workspaceId } });
   if (!account) throw NotFound('Email account');
-  const stats = { inbound: 0, outbound: 0, bounces: 0, replies: 0, skipped: 0 };
+  const stats = { inbound: 0, outbound: 0, bounces: 0, replies: 0, skipped: 0, quarantined: 0 };
   let failed = 0;
   const sorted = [...messages].sort((a, b) => a.date.getTime() - b.date.getTime());
   for (const m of sorted) {
@@ -45,12 +80,23 @@ export async function ingestMessages(workspaceId: string, accountId: string, mes
       const outbound = m.from.address === account.emailAddress;
       if (await (await import('./warmup.js')).ingestWarmup(workspaceId, accountId, m, outbound)) { stats.skipped++; continue; }
 
-      // Our own campaign email seen in the Sent folder: link provider ids, don't duplicate.
-      if (!exists && outbound && m.outboundId) {
-        const ob = await db().outboundEmail.findFirst({ where: { id: m.outboundId, workspaceId, emailAccountId: accountId } });
-        if (ob?.emailMessageId) {
-          await db().emailMessage.update({ where: { id: ob.emailMessageId }, data: { providerMessageId: m.providerMessageId, internetMessageId: m.internetMessageId ?? undefined } }).catch(() => undefined);
-          if (!ob.providerMessageId) await db().outboundEmail.update({ where: { id: ob.id }, data: { providerMessageId: m.providerMessageId, providerThreadId: m.providerThreadId } });
+      const mailbox = { workspaceId, emailAccountId: accountId };
+      // Sent copies can have a provider-assigned ID that was unavailable at submission.
+      if (!exists && outbound) {
+        const campaignCopy = internalOutboundId.safeParse(m.outboundId);
+        const ob = campaignCopy.success ? await db().outboundEmail.findFirst({
+          where: { ...mailbox, id: campaignCopy.data },
+        }) : null;
+        const sentCopy = m.internetMessageId ? await db().emailMessage.findFirst({
+          where: { ...mailbox, direction: 'OUTBOUND', internetMessageId: m.internetMessageId },
+          select: { id: true },
+        }) : null;
+        const messageId = ob?.emailMessageId ?? sentCopy?.id;
+        if (messageId) {
+          await db().$transaction(async tx => {
+            await tx.emailMessage.update({ where: { id: messageId }, data: { providerMessageId: m.providerMessageId, internetMessageId: m.internetMessageId ?? undefined } });
+            if (ob) await tx.outboundEmail.update({ where: { id: ob.id }, data: { providerMessageId: m.providerMessageId, providerThreadId: m.providerThreadId } });
+          });
           stats.skipped++;
           continue;
         }
@@ -62,21 +108,39 @@ export async function ingestMessages(workspaceId: string, accountId: string, mes
       const conversationId = exists?.conversationId ?? parent?.conversationId;
       let conversation = conversationId ? await db().conversation.findUnique({ where: { id: conversationId } }) : null;
       conversation ??= await db().conversation.findUnique({ where: { emailAccountId_providerThreadId: { emailAccountId: accountId, providerThreadId: m.providerThreadId } } });
+      if (!conversation && !outbound) {
+        // Graph can assign a thread ID only when the sent copy becomes visible.
+        const sent = await db().outboundEmail.findFirst({
+          where: { ...mailbox, providerThreadId: m.providerThreadId, emailMessageId: { not: null } },
+          orderBy: { sentAt: 'desc' },
+          select: { emailMessage: { select: { conversation: true } } },
+        });
+        conversation = sent?.emailMessage?.conversation ?? null;
+      }
       const counterpart = outbound ? m.to[0] : m.from.address;
       const lead = counterpart ? await db().lead.findUnique({ where: { workspaceId_emailNormalized: { workspaceId, emailNormalized: counterpart } } }) : null;
-      if (!conversation) {
-        conversation = await db().conversation.create({ data: { workspaceId, emailAccountId: accountId, leadId: lead?.id, providerThreadId: m.providerThreadId, subject: m.subject, lastMessageAt: m.date, isUnread: !outbound } });
-      }
-
-      const message = exists ?? await db().emailMessage.create({
-        data: {
-          workspaceId, conversationId: conversation.id, emailAccountId: accountId, direction: outbound ? 'OUTBOUND' : 'INBOUND',
-          providerMessageId: m.providerMessageId, internetMessageId: m.internetMessageId, inReplyTo: m.inReplyTo, references: m.references.slice(0, 50),
-          fromAddress: m.from.address, fromName: m.from.name, toAddresses: m.to, ccAddresses: m.cc, subject: m.subject,
-          snippet: (m.text ?? '').replace(/\s+/g, ' ').slice(0, 200), bodyText: m.text?.slice(0, 100_000), bodyHtmlSanitized: m.html ? sanitizeEmailHtml(m.html).slice(0, 200_000) : null,
-          isAutoReply: m.isAutoReply, isBounce: !!m.bounce, sentAt: m.date, ingestPending: true,
-        },
+      const messageData = (conversationId: string) => ({
+        workspaceId, conversationId, emailAccountId: accountId, direction: outbound ? 'OUTBOUND' as const : 'INBOUND' as const,
+        providerMessageId: m.providerMessageId, internetMessageId: m.internetMessageId, inReplyTo: m.inReplyTo, references: m.references.slice(0, 50),
+        fromAddress: m.from.address, fromName: m.from.name, toAddresses: m.to, ccAddresses: m.cc, subject: m.subject,
+        snippet: (m.text ?? '').replace(/\s+/g, ' ').slice(0, 200), bodyText: m.text?.slice(0, 100_000), bodyHtmlSanitized: m.html ? sanitizeEmailHtml(m.html).slice(0, 200_000) : null,
+        isAutoReply: m.isAutoReply, isBounce: !!m.bounce, sentAt: m.date, ingestPending: true,
       });
+      let message = exists;
+      if (!conversation) {
+        // A new thread and its first message are stored together, so a message that cannot be stored never leaves an empty conversation.
+        const created = await db().$transaction(async tx => {
+          const conv = await tx.conversation.upsert({
+            where: { emailAccountId_providerThreadId: { emailAccountId: accountId, providerThreadId: m.providerThreadId } },
+            update: {},
+            create: { ...mailbox, leadId: lead?.id, providerThreadId: m.providerThreadId, subject: m.subject, lastMessageAt: m.date, isUnread: !outbound },
+          });
+          return { conv, msg: message ?? await tx.emailMessage.create({ data: messageData(conv.id) }) };
+        });
+        conversation = created.conv;
+        message = created.msg;
+      }
+      message ??= await db().emailMessage.create({ data: messageData(conversation.id) });
       for (const [index, att] of m.attachments.slice(0, 20).entries()) {
         const providerAttachmentId = `ingest:${index}`;
         if (exists && await db().emailAttachment.findFirst({ where: { workspaceId, messageId: message.id, providerAttachmentId }, select: { id: true } })) continue;
@@ -99,9 +163,13 @@ export async function ingestMessages(workspaceId: string, accountId: string, mes
         }
       }
       await db().emailMessage.update({ where: { id: message.id }, data: { ingestPending: false } });
+      // Failures must be consecutive: a message that eventually stores resets its count.
+      await redis().del(ingestFailureKey(accountId, m.providerMessageId)).catch(() => undefined);
     } catch (e) {
-      failed++;
-      logger.error({ err: e, providerMessageId: m.providerMessageId }, 'ingest failed for message');
+      const errorCode = (e as { code?: string }).code;
+      logger.error({ workspaceId, accountId, providerMessageId: m.providerMessageId, errorCode }, 'ingest failed for message');
+      if (isMessageDataError(e) && await quarantineAfterRepeatedFailure(workspaceId, accountId, m.providerMessageId, errorCode).catch(() => false)) stats.quarantined++;
+      else failed++;
     }
   }
   // Do not let the provider cursor advance past messages that failed local
@@ -112,7 +180,8 @@ export async function ingestMessages(workspaceId: string, accountId: string, mes
 
 async function handleBounce(workspaceId: string, accountId: string, messageId: string, m: NormalizedMessage) {
   const b = m.bounce!;
-  let ob = b.outboundId ? await db().outboundEmail.findFirst({ where: { id: b.outboundId, workspaceId, emailAccountId: accountId } }) : null;
+  const marker = internalOutboundId.safeParse(b.outboundId);
+  let ob = marker.success ? await db().outboundEmail.findFirst({ where: { id: marker.data, workspaceId, emailAccountId: accountId } }) : null;
   ob ??= b.originalMessageId ? await db().outboundEmail.findFirst({ where: { workspaceId, emailAccountId: accountId, internetMessageId: b.originalMessageId } }) : null;
   const recipient = b.recipient ?? ob?.toAddress ?? null;
   const lead = recipient ? await db().lead.findUnique({ where: { workspaceId_emailNormalized: { workspaceId, emailNormalized: recipient } } }) : null;

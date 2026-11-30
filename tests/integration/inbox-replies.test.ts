@@ -1,11 +1,12 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
 import { db } from '../../backend/src/core/db.js';
 import { campaignPerformance, stepPerformance } from '../../backend/src/services/analytics.js';
 import { getLead } from '../../backend/src/services/leads.js';
 import * as engine from '../../backend/src/services/engine.js';
 import { syncAccount } from '../../backend/src/services/accounts.js';
-import { classifyMessage, heuristicClassify, sendReply } from '../../backend/src/services/inbox.js';
+import { classifyMessage, heuristicClassify, INGEST_QUARANTINE_AFTER, isMessageDataError, sendReply } from '../../backend/src/services/inbox.js';
+import { redis } from '../../backend/src/core/redis.js';
 import { unsubscribeToken } from '../../backend/src/services/workspace.js';
 import { parseRawMessage } from '../../integrations/src/email/mime.js';
 import { getApp, resetDb, installFakes, createUserSession, addMailbox, addLead, addAiProvider, MONDAY_10_UTC } from '../helpers/harness.js';
@@ -103,6 +104,56 @@ describe('reply synchronization & stop rules', () => {
     expect(await stepPerformance(s.workspaceId, campaignId)).toMatchObject([{ step: 1, sent: 1, replied: 2 }]);
   });
 
+  it('reconciles an outbound manual reply with a synthetic header and ingests unmatched inbound mail once', async () => {
+    const { s, mailbox, campaignId, sentMsg } = await sentCampaign();
+    const conversation = await db().conversation.findFirstOrThrow({ where: { campaignId } });
+    await sendReply(s.workspaceId, conversation.id, 'A manual reply', null);
+    const manual = fakes.gmail.sent.at(-1)!;
+    const marker = 'reply-22130f59-8ad1-4aa1-ad59-57cbc2131075';
+    const copy = await parseRawMessage(raw([
+      'From: sender@ourco.com', 'To: jane@acme.io', 'Subject: Re: Hello',
+      `Message-ID: ${manual.messageId}`, `In-Reply-To: ${sentMsg.messageId}`,
+      `X-EMN-Outbound-Id: ${marker}`, '', 'A manual reply',
+    ]), { providerMessageId: 'provider-sent-copy', providerThreadId: 'provider-native-thread' });
+    const unmatched = await parseRawMessage(raw([
+      'From: stranger@elsewhere.example', 'To: sender@ourco.com', 'Subject: Unmatched',
+      'Message-ID: <unmatched@elsewhere.example>', `X-EMN-Outbound-Id: ${marker}`, '', 'An external message',
+    ]), { providerMessageId: marker, providerThreadId: 'unmatched-thread' });
+    fakes.gmail.inbox.push(copy, unmatched, copy, unmatched);
+    expect(await syncAccount(mailbox.id)).toMatchObject({ skipped: 3, inbound: 1 });
+    expect(await db().emailMessage.findUniqueOrThrow({
+      where: { emailAccountId_providerMessageId: { emailAccountId: mailbox.id, providerMessageId: 'provider-sent-copy' } },
+    })).toMatchObject({ conversationId: conversation.id, direction: 'OUTBOUND' });
+    expect(await db().emailMessage.findMany({
+      where: { emailAccountId: mailbox.id, providerMessageId: marker }, include: { conversation: true },
+    })).toMatchObject([{ direction: 'INBOUND', ingestPending: false, conversation: { campaignId: null } }]);
+    expect(await db().emailMessage.count({ where: { emailAccountId: mailbox.id } })).toBe(3);
+    expect(await db().emailEvent.count({ where: { campaignId, type: 'REPLIED' } })).toBe(0);
+  });
+
+  it('uses the provider-native thread in the original mailbox after reconciling the sent copy', async () => {
+    const { s, mailbox, campaignId, sentMsg } = await sentCampaign();
+    const otherMailbox = await addMailbox(s.workspaceId, 'other@ourco.com');
+    const threadId = 'native-provider-thread';
+    const copy = await parseRawMessage(raw([
+      'From: sender@ourco.com', 'To: jane@acme.io', 'Subject: Hello',
+      `Message-ID: ${sentMsg.messageId}`, `X-EMN-Outbound-Id: ${sentMsg.headers?.['X-EMN-Outbound-Id']}`,
+      'Date: Mon, 23 Nov 2026 10:00:00 +0000', '', 'Sent copy',
+    ]), { providerMessageId: 'provider-copy', providerThreadId: threadId });
+    const reply = await parseRawMessage(raw([
+      'From: jane@acme.io', 'To: sender@ourco.com', 'Subject: Re: Hello',
+      'Message-ID: <provider-thread-reply@acme.io>',
+      'Date: Mon, 23 Nov 2026 11:00:00 +0000', '', 'Thanks',
+    ]), { providerMessageId: 'provider-reply', providerThreadId: threadId });
+    fakes.gmail.inbox.push(reply);
+    await syncAccount(otherMailbox.id);
+    expect(await db().emailEvent.count({ where: { campaignId, type: 'REPLIED' } })).toBe(0);
+    fakes.gmail.inbox.splice(0, 1, copy, reply);
+    await syncAccount(mailbox.id);
+    expect(await db().emailEvent.count({ where: { campaignId, type: 'REPLIED', emailAccountId: mailbox.id } })).toBe(1);
+    expect(await db().sequenceEnrollment.findFirstOrThrow({ where: { campaignId } })).toMatchObject({ status: 'STOPPED_REPLIED' });
+  });
+
   it('threads a reply to the original email, stops the sequence and classifies it (AI)', async () => {
     const { s, mailbox, lead, campaignId, sentMsg } = await sentCampaign();
     await addAiProvider(s.workspaceId);
@@ -193,6 +244,164 @@ describe('reply synchronization & stop rules', () => {
     expect(out.to).toBe('jane@acme.io');
     expect(out.inReplyTo).toBe('<q@acme.io>');
     expect(out.references).toEqual([sentMsg.messageId, '<q@acme.io>']);
+  });
+});
+
+describe('follow-up cancellation races & mailbox resilience', () => {
+  const FOLLOW_UP_DUE = new Date('2026-11-26T10:00:00Z');
+
+  async function queuedFollowUp() {
+    const ctx = await sentCampaign();
+    await engine.tick(FOLLOW_UP_DUE);
+    const followUp = await db().outboundEmail.findFirstOrThrow({ where: { campaignId: ctx.campaignId, status: 'PENDING' } });
+    return { ...ctx, followUp };
+  }
+
+  it('a reply that arrives while the follow-up is queued cancels it before submission', async () => {
+    const { mailbox, campaignId, sentMsg, followUp, s } = await queuedFollowUp();
+    await engine.prepareOutbound(s.workspaceId, followUp.id);
+    expect((await db().outboundEmail.findUniqueOrThrow({ where: { id: followUp.id } })).status).toBe('QUEUED');
+    fakes.gmail.inbox.push(await parseRawMessage(raw(['From: jane@acme.io', 'To: sender@ourco.com', 'Subject: Re: Hello', 'Message-ID: <race-reply@acme.io>', `In-Reply-To: ${sentMsg.messageId}`, '', 'Interested, call me.', '']), { providerMessageId: 'race-reply' }));
+    await syncAccount(mailbox.id);
+    expect(await engine.sendOutbound(s.workspaceId, followUp.id, FOLLOW_UP_DUE)).toMatchObject({ outcome: 'skipped' });
+    expect(fakes.gmail.sent).toHaveLength(1);
+    expect(await db().outboundEmail.findUniqueOrThrow({ where: { id: followUp.id } })).toMatchObject({ status: 'CANCELLED' });
+    expect(await db().sequenceEnrollment.findFirstOrThrow({ where: { campaignId } })).toMatchObject({ status: 'STOPPED_REPLIED' });
+  });
+
+  it('an unsubscribe that arrives while the follow-up is queued cancels it before submission', async () => {
+    const { s, lead, followUp } = await queuedFollowUp();
+    await engine.prepareOutbound(s.workspaceId, followUp.id);
+    const token = unsubscribeToken(s.workspaceId, lead.emailNormalized, lead.id);
+    expect((await request(getApp()).post(`/api/v1/public/unsubscribe/${token}`).type('form').send('List-Unsubscribe=One-Click')).status).toBe(200);
+    await engine.sendOutbound(s.workspaceId, followUp.id, FOLLOW_UP_DUE);
+    expect(fakes.gmail.sent).toHaveLength(1);
+    expect((await db().outboundEmail.findUniqueOrThrow({ where: { id: followUp.id } })).status).toBe('CANCELLED');
+  });
+
+  it('preparation never revives a follow-up that a reply cancelled concurrently', async () => {
+    const { s, lead, campaignId, followUp } = await queuedFollowUp();
+    // Deterministic interleaving: the stop lands after preparation has loaded the PENDING email.
+    const original = db().workspace.findUniqueOrThrow.bind(db().workspace);
+    const spy = vi.spyOn(db().workspace, 'findUniqueOrThrow').mockImplementationOnce((async (args: never) => {
+      await engine.stopEnrollmentsForLead(s.workspaceId, lead.id, 'STOPPED_REPLIED', 'prospect replied');
+      return original(args);
+    }) as never);
+    try {
+      expect(await engine.prepareOutbound(s.workspaceId, followUp.id)).toEqual({ skipped: true });
+    } finally { spy.mockRestore(); }
+    expect((await db().outboundEmail.findUniqueOrThrow({ where: { id: followUp.id } })).status).toBe('CANCELLED');
+    expect((await db().sequenceEnrollment.findFirstOrThrow({ where: { campaignId } })).status).toBe('STOPPED_REPLIED');
+  });
+
+  it('does not resume follow-ups when the prospect replied while the first send was uncertain', async () => {
+    const s = await createUserSession('uncertain-reply@fixture.example');
+    const mailbox = await addMailbox(s.workspaceId);
+    const lead = await addLead(s.workspaceId, 'jane@acme.io');
+    const list = await db().leadList.create({ data: { workspaceId: s.workspaceId, name: 'L', members: { create: { workspaceId: s.workspaceId, leadId: lead.id } } } });
+    const c = await engine.createCampaign(s.workspaceId, engine.CampaignSettingsSchema.parse({ name: 'C', sendingWindow: { days: [1, 2, 3, 4, 5, 6, 7], start: '00:00', end: '23:59' }, reviewMode: 'NONE' }), { type: 'SYSTEM' });
+    await engine.saveSequence(s.workspaceId, c.id, { steps: [
+      { delayDays: 0, threadMode: 'NEW_THREAD', personalizationMode: 'TEMPLATE_ONLY', condition: 'ALWAYS', variants: [{ label: 'A', subject: 'Hello {{firstName}}', body: 'Hi {{firstName}}, a quick question about your site.', weight: 1 }] },
+      { delayDays: 2, threadMode: 'REPLY_IN_THREAD', personalizationMode: 'TEMPLATE_ONLY', condition: 'ALWAYS', variants: [{ label: 'A', subject: '', body: 'Bump', weight: 1 }] },
+    ] }, { type: 'SYSTEM' });
+    await engine.setCampaignLists(s.workspaceId, c.id, [list.id], { type: 'SYSTEM' });
+    await engine.setCampaignAccounts(s.workspaceId, c.id, [mailbox.id], { type: 'SYSTEM' });
+    await engine.submitCampaign(s.workspaceId, c.id, { type: 'SYSTEM' });
+    await engine.approveCampaign(s.workspaceId, c.id, { type: 'SYSTEM' });
+    await engine.startCampaign(s.workspaceId, c.id, { type: 'SYSTEM' });
+    await engine.tick(MONDAY_10_UTC);
+    const o = await db().outboundEmail.findFirstOrThrow({ where: { campaignId: c.id } });
+    await engine.prepareOutbound(s.workspaceId, o.id);
+    fakes.gmail.failAfterAccept = true;
+    await expect(engine.sendOutbound(s.workspaceId, o.id, MONDAY_10_UTC)).rejects.toThrow(/network/);
+    expect(await db().outboundEmail.findUniqueOrThrow({ where: { id: o.id } })).toMatchObject({ status: 'UNCERTAIN' });
+    const accepted = fakes.gmail.sent[0];
+    fakes.gmail.inbox.push(await parseRawMessage(raw(['From: jane@acme.io', 'To: sender@ourco.com', 'Subject: Re: Hello', 'Message-ID: <during-uncertain@acme.io>',
+      `In-Reply-To: ${accepted.messageId}`, `References: ${accepted.messageId}`, 'Date: Mon, 23 Nov 2026 10:30:00 +0000', '', 'Not interested, thanks.', '']), { providerMessageId: 'during-uncertain' }));
+    await syncAccount(mailbox.id);
+    expect((await engine.sendOutbound(s.workspaceId, o.id, new Date(MONDAY_10_UTC.getTime() + 3_600_000))).outcome).toBe('reconciled');
+    expect(await db().outboundEmail.findUniqueOrThrow({ where: { id: o.id } })).toMatchObject({ status: 'SENT' });
+    expect(await db().sequenceEnrollment.findFirstOrThrow({ where: { campaignId: c.id } })).toMatchObject({ status: 'STOPPED_REPLIED', nextActionAt: null });
+    await engine.tick(new Date('2026-11-26T10:00:00Z'));
+    expect(await db().outboundEmail.count({ where: { campaignId: c.id } })).toBe(1);
+    expect(fakes.gmail.sent).toHaveLength(1);
+  });
+
+  it('quarantines a message that cannot be stored so later replies are still ingested', async () => {
+    const { s, mailbox, campaignId, sentMsg } = await sentCampaign();
+    const malformed = await parseRawMessage(raw(['From: stranger@elsewhere.example', 'To: sender@ourco.com', 'Subject: Broken', 'Message-ID: <broken@elsewhere.example>', '', 'body']), { providerMessageId: 'malformed-1' });
+    malformed.subject = 'Broken\u0000subject'; // PostgreSQL text cannot store NUL bytes: a deterministic persistence failure
+    fakes.gmail.inbox.push(malformed);
+    for (let attempt = 1; attempt < 3; attempt++) await expect(syncAccount(mailbox.id)).rejects.toThrow(/could not be stored/);
+    expect((await db().emailAccount.findUniqueOrThrow({ where: { id: mailbox.id } })).syncCursor).toBeNull();
+    expect(await syncAccount(mailbox.id)).toMatchObject({ quarantined: 1 });
+    expect(await db().auditLog.count({ where: { workspaceId: s.workspaceId, action: 'mailbox.message_quarantined', entityId: mailbox.id } })).toBe(1);
+    fakes.gmail.inbox.push(await parseRawMessage(raw(['From: jane@acme.io', 'To: sender@ourco.com', 'Subject: Re: Hello', 'Message-ID: <after-poison@acme.io>', `In-Reply-To: ${sentMsg.messageId}`, '', 'Sounds good', '']), { providerMessageId: 'after-poison' }));
+    expect(await syncAccount(mailbox.id)).toMatchObject({ inbound: 1, replies: 1, quarantined: 0 });
+    expect(await db().sequenceEnrollment.findFirstOrThrow({ where: { campaignId } })).toMatchObject({ status: 'STOPPED_REPLIED' });
+  });
+});
+
+describe('mailbox quarantine safety', () => {
+  const dataError = () => Object.assign(new Error('Database error'), { code: 'P2039', meta: { driverAdapterError: { cause: { originalCode: '22021' } } } });
+  const connectionError = () => Object.assign(new Error("Can't reach database server"), { code: 'P1001' });
+  // An existing thread routes the insert through db().emailMessage.create, where a spy can inject failures.
+  const existingThread = (workspaceId: string, emailAccountId: string, id: string) => db().conversation.create({ data: { workspaceId, emailAccountId, providerThreadId: `thread-${id}`, lastMessageAt: MONDAY_10_UTC } });
+  const stranger = (id: string) => parseRawMessage(raw(['From: stranger@elsewhere.example', 'To: sender@ourco.com', `Subject: ${id}`, `Message-ID: <${id}@elsewhere.example>`, '', 'body']), { providerMessageId: id, providerThreadId: `thread-${id}` });
+
+  it('classifies only message data errors as quarantinable', () => {
+    expect(isMessageDataError(dataError())).toBe(true);
+    expect(isMessageDataError(Object.assign(new Error('x'), { code: 'P2007' }))).toBe(true);
+    for (const e of [connectionError(), Object.assign(new Error('x'), { code: 'P2024' }), Object.assign(new Error('x'), { code: 'P2034' }),
+      Object.assign(new Error('x'), { code: 'P2039', meta: { driverAdapterError: { cause: { originalCode: '40P01' } } } }), new TypeError('bug'), null]) {
+      expect(isMessageDataError(e)).toBe(false);
+    }
+  });
+
+  it('never quarantines transient failures however often they repeat, and ingests once the database recovers', async () => {
+    const { s, mailbox } = await sentCampaign();
+    await existingThread(s.workspaceId, mailbox.id, 'transient-1');
+    fakes.gmail.inbox.push(await stranger('transient-1'));
+    const spy = vi.spyOn(db().emailMessage, 'create').mockRejectedValue(connectionError());
+    try {
+      for (let i = 0; i < INGEST_QUARANTINE_AFTER + 2; i++) await expect(syncAccount(mailbox.id)).rejects.toThrow();
+    } finally { spy.mockRestore(); }
+    expect(await db().auditLog.count({ where: { workspaceId: s.workspaceId, action: 'mailbox.message_quarantined' } })).toBe(0);
+    expect((await db().emailAccount.findUniqueOrThrow({ where: { id: mailbox.id } })).syncCursor).toBeNull();
+    expect(await syncAccount(mailbox.id)).toMatchObject({ inbound: 1, quarantined: 0 });
+    expect(await db().emailMessage.count({ where: { providerMessageId: 'transient-1' } })).toBe(1);
+  });
+
+  it('counts only consecutive data failures', async () => {
+    const { s, mailbox } = await sentCampaign();
+    await existingThread(s.workspaceId, mailbox.id, 'flaky-1');
+    fakes.gmail.inbox.push(await stranger('flaky-1'));
+    const original = db().emailMessage.create.bind(db().emailMessage);
+    const spy = vi.spyOn(db().emailMessage, 'create').mockRejectedValueOnce(dataError()).mockRejectedValueOnce(dataError()).mockImplementation(original as never);
+    try {
+      for (let i = 0; i < 2; i++) await expect(syncAccount(mailbox.id)).rejects.toThrow();
+      expect(await syncAccount(mailbox.id)).toMatchObject({ inbound: 1, quarantined: 0 });
+    } finally { spy.mockRestore(); }
+    expect(await redis().exists(`inbox-ingest-failures:${mailbox.id}:flaky-1`)).toBe(0);
+    expect(await db().auditLog.count({ where: { workspaceId: s.workspaceId, action: 'mailbox.message_quarantined' } })).toBe(0);
+  });
+
+  it('quarantines a bad body without an empty conversation, advances the cursor once and does not re-audit', async () => {
+    const { s, mailbox } = await sentCampaign();
+    const bad = await stranger('bad-body');
+    bad.text = 'line one\u0000line two';
+    fakes.gmail.inbox.push(bad);
+    for (let i = 1; i < INGEST_QUARANTINE_AFTER; i++) await expect(syncAccount(mailbox.id)).rejects.toThrow(/could not be stored/);
+    expect(await db().conversation.count({ where: { emailAccountId: mailbox.id, providerThreadId: 'thread-bad-body' } })).toBe(0);
+    expect(await syncAccount(mailbox.id)).toMatchObject({ quarantined: 1 });
+    const cursor = (await db().emailAccount.findUniqueOrThrow({ where: { id: mailbox.id } })).syncCursor;
+    expect(cursor).toBe(String(fakes.gmail.inbox.length));
+    expect(await syncAccount(mailbox.id)).toMatchObject({ quarantined: 0, inbound: 0 });
+    expect((await db().emailAccount.findUniqueOrThrow({ where: { id: mailbox.id } })).syncCursor).toBe(cursor);
+    const audits = await db().auditLog.findMany({ where: { workspaceId: s.workspaceId, action: 'mailbox.message_quarantined' }, select: { entityType: true, entityId: true, metadata: true } });
+    expect(audits).toEqual([{ entityType: 'email_account', entityId: mailbox.id, metadata: { providerMessageId: 'bad-body', attempts: INGEST_QUARANTINE_AFTER, errorCode: 'P2039' } }]);
+    expect(JSON.stringify(audits)).not.toMatch(/line one|stranger@/);
+    expect(await db().conversation.count({ where: { emailAccountId: mailbox.id, providerThreadId: 'thread-bad-body' } })).toBe(0);
   });
 });
 

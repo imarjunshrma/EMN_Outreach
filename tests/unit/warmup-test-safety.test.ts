@@ -34,3 +34,8 @@ it('rejects the retired mock mode on the shared development database', () => {
     DATABASE_URL: 'postgresql://fixture@127.0.0.1:5432/emn_dev',
   })).toThrow();
 });
+
+it('refuses to start a production process with mock email, which would otherwise skip the campaign scheduler', () => {
+  expect(() => assertWarmupTestSafety({ NODE_ENV: 'production', OUTVEXA_EMAIL_MODE: 'mock',
+    DATABASE_URL: 'postgresql://emn@db.internal:5432/emn', REDIS_URL: 'redis://127.0.0.1:6379/0' })).toThrow(/mock email/);
+});
