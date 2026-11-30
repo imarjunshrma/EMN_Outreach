@@ -1,6 +1,6 @@
 import { matchingUploadedLeadIds, uploadedMessages } from './uploaded-email-sequences.js';
 import { blockBrowserE2eDelivery } from '../core/browser-e2e-safety.js';
-import { CampaignSendingPolicy, domainAuthenticationReason, mailboxSendingPolicy, providerFailureClass } from './deliverability.js';
+import { CampaignSendingPolicy, mailboxAuthenticationReason, mailboxSendingPolicy, providerFailureClass } from './deliverability.js';
 import { z } from 'zod';
 import { randomUUID } from 'node:crypto';
 import { db, Prisma } from '../core/db.js';
@@ -209,7 +209,7 @@ export async function getCampaign(workspaceId: string, id: string) {
     include: {
       sequence: { include: { steps: { orderBy: { order: 'asc' }, include: { variants: { orderBy: { label: 'asc' } } } } } },
       lists: { include: { list: { select: { id: true, name: true, _count: { select: { members: true } } } } } },
-      accounts: { include: { emailAccount: { select: { id: true, emailAddress: true, status: true, provider: true, operatorPaused: true, sendingWindow: true } } } },
+      accounts: { include: { emailAccount: { select: { id: true, emailAddress: true, status: true, provider: true, sendingProvider: true, operatorPaused: true, sendingWindow: true } } } },
       serviceSelections: { include: { serviceVersion: { include: { service: { select: { id: true, name: true } } } } } },
     },
   });
@@ -271,6 +271,15 @@ export async function validateCampaign(workspaceId: string, id: string) {
     && (emailAccount.sendingWindow as { participateInRotation?: boolean })?.participateInRotation !== false);
   if (!connected.length) blocking.push('Select at least one connected sending mailbox');
   if (c.accounts.length > connected.length) warnings.push(`${c.accounts.length - connected.length} selected mailbox(es) are not connected and will not send`);
+  if (connected.length) {
+    // Same authoritative verdict as enrollment and send time: a campaign is blocked only if no selected mailbox can send.
+    const domainRows = await db().domain.findMany({ where: { workspaceId }, select: { name: true, spfStatus: true, dkimStatus: true, dmarcStatus: true, lastCheckedAt: true, sendingHoldReason: true, authSummary: true } });
+    const byName = new Map(domainRows.map(d => [d.name.toLowerCase(), d]));
+    const unauthenticated = connected.map(({ emailAccount }) => ({ email: emailAccount.emailAddress,
+      reason: mailboxAuthenticationReason(byName.get(emailAccount.emailAddress.split('@').at(-1)?.toLowerCase() ?? '') ?? null, emailAccount) })).filter(m => m.reason);
+    if (unauthenticated.length === connected.length) blocking.push(`No selected mailbox passes domain authentication. ${unauthenticated.map(m => `${m.email}: ${m.reason}`).join(' ')}`.slice(0, 2000));
+    else if (unauthenticated.length) warnings.push(`${unauthenticated.length} selected mailbox(es) will not send until domain authentication passes: ${unauthenticated.map(m => `${m.email}: ${m.reason}`).join(' ')}`.slice(0, 2000));
+  }
   if (!ws.postalAddress?.trim()) blocking.push('Set the sender postal address in Settings → Compliance (required in the email footer)');
   if (steps.some((s) => s.personalizationMode !== 'TEMPLATE_ONLY')) {
     // Counts API keys or the selected Claude/Codex subscription (workspace AI source or this campaign's own choice).
@@ -730,9 +739,10 @@ export async function tick(now = new Date(), onlyCampaignId?: string, workspaceI
 async function eligibleCampaignMailboxes(c: FullCampaign) {
   const connected = c.accounts.filter(({ emailAccount }) => emailAccount.status === 'CONNECTED' && !emailAccount.operatorPaused
     && (emailAccount.sendingWindow as { participateInRotation?: boolean })?.participateInRotation !== false);
-  const domainRows = await db().domain.findMany({ where: { workspaceId: c.workspaceId }, select: { name: true, spfStatus: true, dkimStatus: true, dmarcStatus: true, lastCheckedAt: true, sendingHoldReason: true } });
+  const domainRows = await db().domain.findMany({ where: { workspaceId: c.workspaceId }, select: { name: true, spfStatus: true, dkimStatus: true, dmarcStatus: true, lastCheckedAt: true, sendingHoldReason: true, authSummary: true } });
   const domains = new Map(domainRows.map(domain => [domain.name.toLowerCase(), domain]));
-  return connected.filter(({ emailAccount }) => !domainAuthenticationReason(domains.get(emailAccount.emailAddress.split('@').at(-1)?.toLowerCase() ?? '') ?? null));
+  // Per mailbox: on a domain shared by several providers, only mailboxes whose own provider verifies may enroll.
+  return connected.filter(({ emailAccount }) => !mailboxAuthenticationReason(domains.get(emailAccount.emailAddress.split('@').at(-1)?.toLowerCase() ?? '') ?? null, emailAccount));
 }
 
 type EnrollResult = { created: number; reason: string | null; scanned: number; skipped: Record<string, number>; cursor: EnrollCursor | null };

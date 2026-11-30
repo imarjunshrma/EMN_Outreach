@@ -67,7 +67,7 @@ export async function warmupOverview(workspaceId: string) {
 export async function warmupDetail(workspaceId: string, id: string) {
   const program = await db().warmupProgram.findFirst({ where: { workspaceId, id }, include: {
     emailAccount: { select: { ...mailboxView, operatorPaused: true, domain: { select: {
-      id: true, name: true, lastCheckedAt: true, spfStatus: true, dkimStatus: true, dmarcStatus: true, healthStatus: true,
+      id: true, name: true, lastCheckedAt: true, spfStatus: true, dkimStatus: true, dmarcStatus: true, healthStatus: true, sendingHoldReason: true, authSummary: true,
     } } } }, recipients: { orderBy: { authorizedAt: 'desc' } },
   } });
   if (!program) throw NotFound('Warm-up program');
@@ -155,9 +155,9 @@ async function healthIssue(workspaceId: string, mailboxId: string, now: Date) {
   if (!domain.lastCheckedAt || now.getTime() - domain.lastCheckedAt.getTime() > 3 * DAY) {
     return hold(`Run Check now for ${domain.name}. Warm-up requires a domain check from the past three days.`);
   }
-  const checks = [['SPF', domain.spfStatus], ['DKIM', domain.dkimStatus], ['DMARC', domain.dmarcStatus]];
-  const issues = checks.filter(([, status]) => status !== 'PASS');
-  if (issues.length) return hold(`${domain.name}: ${issues.map(([name, status]) => `${name} ${status}`).join(', ')}. Correct the DNS records or DKIM selector, then run Check now.`);
+  // The same authoritative verdict as campaign enrollment and send time (services/domain-auth.ts).
+  const authReason = (await import('./deliverability.js')).mailboxAuthenticationReason(domain, account, now);
+  if (authReason) return hold(`${authReason} Correct the DNS records or provider configuration, then run Check now.`);
   const workspace = await db().workspace.findUniqueOrThrow({ where: { id: workspaceId }, select: { settings: true } });
   if (readSettings(workspace.settings).emergencyPause || await mailboxBounceRisk(workspaceId, mailboxId, account.sendingWindow, workspace.settings)) {
     return { status: 'HEALTH_HOLD' as const, reason: 'Workspace emergency pause or mailbox bounce safety threshold.' };

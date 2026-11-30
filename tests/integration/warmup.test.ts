@@ -2,7 +2,7 @@ import { beforeEach, expect, it } from 'vitest';
 import { db } from '../../backend/src/core/db.js';
 import { processWarmup, tickWarmup, countWarmupReservations, ingestWarmup } from '../../backend/src/services/warmup.js';
 import { parseRawMessage } from '../../integrations/src/email/mime.js';
-import { addLead, addMailbox, createUserSession, installFakes, resetDb } from '../helpers/harness.js';
+import { addLead, addMailbox, createUserSession, installFakes, resetDb, setProviderVerdict } from '../helpers/harness.js';
 
 let fakes: ReturnType<typeof installFakes>;
 beforeEach(async () => { await resetDb(); fakes = installFakes(); });
@@ -33,11 +33,12 @@ it('requires explicit admin enrollment and consent, shares quota and holds inter
   const authorize = (email: string) => post(`/${id}/recipients`).send({ recipients: [{ email, evidence: 'Explicit written authorization', dailyLimit: 1, authorized: true }] });
   expect((await authorize(prospect.email)).status).toBe(409);
   expect((await authorize('controlled@example.test')).status).toBe(201);
-  await db().domain.update({ where: { id: domain.id }, data: { dkimStatus: 'FAIL' } });
+  await setProviderVerdict(domain.id, 'google_workspace', false, 'Google Workspace DKIM google._domainkey.warmup.example.test: record missing');
   const blocked = await start();
   expect(blocked.status).toBe(409);
-  expect(blocked.body.error.message).toContain('DKIM FAIL');
-  await db().domain.update({ where: { id: domain.id }, data: { dkimStatus: 'PASS' } });
+  // Warm-up uses the same per-mailbox domain-authentication verdict as campaign sending.
+  expect(blocked.body.error.message).toContain('Google Workspace DKIM google._domainkey.warmup.example.test');
+  await setProviderVerdict(domain.id, 'google_workspace', true);
   expect((await start()).status).toBe(201);
   const now = new Date(Date.now() + 1000);
   await Promise.all([processWarmup(owner.workspaceId, id, now), processWarmup(owner.workspaceId, id, now)]);

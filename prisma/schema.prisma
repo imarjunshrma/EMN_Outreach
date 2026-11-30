@@ -482,6 +482,7 @@ model Workspace {
   apiKeys                     ApiKey[]
   domains                     Domain[]
   domainChecks                DomainHealthCheck[]
+  domainDnsRequirements       DomainDnsRequirement[]
   emailAccounts               EmailAccount[]
   credentials                 ProviderCredential[]
   aiProviders                 AiProvider[]
@@ -648,6 +649,8 @@ model Domain {
   dkimStatus    DnsCheckStatus @default(UNKNOWN)
   dmarcStatus   DnsCheckStatus @default(UNKNOWN)
   mxStatus      DnsCheckStatus @default(UNKNOWN)
+  // Legacy selector guesses. Kept for backward compatibility and migrated into DomainDnsRequirement rows; verification
+  // no longer reads this list.
   dkimSelectors String[]       @default(["google", "selector1", "selector2", "default"])
   lastCheckedAt DateTime?      @db.Timestamptz(3)
   sendingHoldReason String?
@@ -657,6 +660,9 @@ model Domain {
   workspace     Workspace           @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   checks        DomainHealthCheck[]
   emailAccounts EmailAccount[]
+  dnsRequirements DomainDnsRequirement[]
+  // Latest authoritative authentication verdict (per provider, per record), written only by the domain check.
+  authSummary   Json?
 
   verificationToken String?
   verifiedAt        DateTime? @db.Timestamptz(3)
@@ -669,6 +675,65 @@ model Domain {
   renewalNotifiedAt DateTime? @db.Timestamptz(3)
 
   @@unique([workspaceId, name])
+  @@unique([workspaceId, id])
+}
+
+enum DnsRequirementPurpose {
+  DKIM
+  SPF_INCLUDE
+}
+
+enum DnsRequirementRecordType {
+  TXT
+  CNAME
+}
+
+enum DnsRequirementSource {
+  PROVIDER_API
+  ADMIN
+  PROVIDER_DEFAULT
+  LEGACY_SELECTOR
+}
+
+enum DnsRequirementStatus {
+  PENDING
+  VERIFIED
+  PROPAGATION_PENDING
+  RECORD_MISSING
+  INVALID_RECORD
+  MISMATCH
+  LOOKUP_FAILED
+}
+
+/// One DNS record a sending provider requires for one domain. Public DNS data only: never private keys.
+model DomainDnsRequirement {
+  id             String                   @id @default(uuid()) @db.Uuid
+  workspaceId    String                   @db.Uuid
+  domainId       String                   @db.Uuid
+  provider       String // provider id from shared/src/provider-registry.ts (e.g. mailpool, google_workspace)
+  purpose        DnsRequirementPurpose
+  recordType     DnsRequirementRecordType @default(TXT)
+  hostname       String // fully qualified, lower case, no trailing dot
+  matchKey       String // DKIM selector or SPF mechanism, lower case; part of the identity
+  selector       String?
+  expectedValue  String? // DKIM public key (p=), CNAME target, or SPF mechanism
+  required       Boolean                  @default(true)
+  source         DnsRequirementSource
+  sourceVersion  String?
+  status         DnsRequirementStatus     @default(PENDING)
+  observedValue  String?
+  lastError      String?
+  lastCheckedAt  DateTime?                @db.Timestamptz(3)
+  verifiedAt     DateTime?                @db.Timestamptz(3)
+  configuredAt   DateTime                 @default(now()) @db.Timestamptz(3)
+  createdAt      DateTime                 @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime                 @updatedAt @db.Timestamptz(3)
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  domain    Domain    @relation(fields: [workspaceId, domainId], references: [workspaceId, id], onDelete: Cascade)
+
+  @@unique([domainId, provider, purpose, matchKey])
+  @@index([workspaceId, domainId])
 }
 
 model DomainHealthCheck {
@@ -725,6 +790,9 @@ model EmailAccount {
 
   workspace        Workspace              @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   domain           Domain?                @relation(fields: [domainId], references: [id], onDelete: SetNull)
+  /// Sending provider profile for SMTP/IMAP mailboxes (e.g. mailpool, custom_smtp). Gmail and Microsoft map implicitly.
+  /// Never inferred from host names: an unidentified SMTP mailbox cannot pass domain authentication.
+  sendingProvider  String?
   credential       ProviderCredential?
   campaignAccounts CampaignEmailAccount[]
   enrollments      SequenceEnrollment[]

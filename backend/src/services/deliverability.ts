@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { DateTime } from 'luxon';
 import { db, Prisma } from '../core/db.js';
+import { AUTH_SUMMARY_VERSION, mailboxProviderId, providerLabel } from '../../../shared/src/provider-registry.js';
 
 export const CampaignSendingPolicy = z.discriminatedUnion('mode', [
   z.object({ mode: z.literal('MANUAL'), maximum: z.number().int().min(1).max(2000) }),
@@ -17,34 +18,69 @@ export function policyTarget(policy: Policy, healthyDays: number, canIncrease: b
   return Math.min(policy.maximum, policy.starting + (canIncrease ? Math.floor(healthyDays / policy.qualifyingDays) * policy.increase : 0));
 }
 
-const AUTH_FRESH_MS = 3 * 86_400_000;
+export const AUTH_FRESH_MS = 3 * 86_400_000;
 
-export function domainAuthenticationReason(domain: { spfStatus?: string | null; dkimStatus?: string | null; dmarcStatus?: string | null; lastCheckedAt?: Date | null; sendingHoldReason?: string | null } | null, now = new Date()) {
-  if (!domain) return 'Domain authentication has not been configured';
-  if (domain.sendingHoldReason) return domain.sendingHoldReason;
-  const missing = (['SPF', 'DKIM', 'DMARC'] as const).filter(k => !domain[`${k.toLowerCase()}Status` as 'spfStatus' | 'dkimStatus' | 'dmarcStatus']);
-  if (missing.length) return `Missing domain authentication result: ${missing.join(', ')}`;
-  const failed = (['SPF', 'DKIM', 'DMARC'] as const).filter(k => domain[`${k.toLowerCase()}Status` as 'spfStatus' | 'dkimStatus' | 'dmarcStatus'] !== 'PASS');
-  if (failed.length) return `Domain authentication failed: ${failed.join(', ')}`;
-  if (!domain.lastCheckedAt || +now - +domain.lastCheckedAt > AUTH_FRESH_MS) return 'Domain authentication checks are stale; refresh SPF, DKIM and DMARC';
+type AuthDomain = { name?: string; spfStatus?: string | null; dkimStatus?: string | null; dmarcStatus?: string | null; lastCheckedAt?: Date | null; sendingHoldReason?: string | null; authSummary?: unknown } | null;
+type ProviderVerdictView = { ok?: boolean; reason?: string | null; label?: string };
+type SummaryView = { version?: number; ok?: boolean; reason?: string | null; domainWide?: { ok?: boolean; reason?: string | null }; providers?: Record<string, ProviderVerdictView> };
+
+/** Checks shared by every mailbox on a domain: a current verdict from this checker version, fresh, with SPF and DMARC passing. */
+function sharedAuthenticationReason(domain: AuthDomain, now: Date): { reason: string | null; summary: SummaryView | null } {
+  if (!domain) return { reason: 'Domain authentication has not been configured', summary: null };
+  if (!domain.lastCheckedAt || +now - +domain.lastCheckedAt > AUTH_FRESH_MS) return { reason: 'Domain authentication checks are stale; refresh SPF, DKIM and DMARC', summary: null };
+  const summary = (domain.authSummary ?? null) as SummaryView | null;
+  // Results written before provider-aware verification (or by any other version) are never trusted.
+  if (summary?.version !== AUTH_SUMMARY_VERSION) return { reason: `Domain authentication for ${domain.name ?? 'this domain'} has not been verified by the current checker. Run Check now.`, summary: null };
+  const missing = (['SPF', 'DMARC'] as const).filter(k => !domain[`${k.toLowerCase()}Status` as 'spfStatus' | 'dmarcStatus']);
+  if (missing.length) return { reason: `Missing domain authentication result: ${missing.join(', ')}`, summary };
+  const failed = (['SPF', 'DMARC'] as const).filter(k => domain[`${k.toLowerCase()}Status` as 'spfStatus' | 'dmarcStatus'] !== 'PASS');
+  if (failed.length || summary.domainWide?.ok === false) {
+    return { reason: summary.domainWide?.reason ? `Domain authentication failed: ${summary.domainWide.reason}` : `Domain authentication failed: ${failed.join(', ')}`, summary };
+  }
+  return { reason: null, summary };
+}
+
+/**
+ * Domain-level verdict: every mailbox provider on the domain must pass. Used for domain-wide views and notifications;
+ * sending decisions use mailboxAuthenticationReason so one provider's failure never blocks another provider's mailbox.
+ */
+export function domainAuthenticationReason(domain: AuthDomain, now = new Date()) {
+  const shared = sharedAuthenticationReason(domain, now);
+  if (shared.reason) return shared.reason;
+  if (shared.summary?.ok === false || domain?.dkimStatus !== 'PASS') return domain?.sendingHoldReason ?? shared.summary?.reason ?? 'Domain authentication failed: DKIM';
   return null;
+}
+
+/**
+ * The sending gate for one mailbox (campaign validation, enrollment, send time, warm-up, Mailbox Health): the domain's
+ * shared records plus the DKIM and SPF records of the provider this mailbox actually sends through.
+ */
+export function mailboxAuthenticationReason(domain: AuthDomain, account: { provider: string; sendingProvider?: string | null; emailAddress?: string }, now = new Date()) {
+  const shared = sharedAuthenticationReason(domain, now);
+  if (shared.reason) return shared.reason;
+  const providerId = mailboxProviderId(account);
+  if (!providerId) return `${account.emailAddress ?? 'This SMTP mailbox'} has no sending provider selected. Choose its provider (for example Mailpool) under Domains → ${domain?.name ?? 'its domain'} → Provider DNS records.`;
+  const verdict = shared.summary?.providers?.[providerId];
+  if (!verdict) return `Domain authentication for ${domain?.name ?? 'this domain'} has not been verified for ${providerLabel(providerId)}. Run Check now.`;
+  return verdict.ok ? null : `Domain authentication failed for ${domain?.name ?? 'this domain'}. ${verdict.reason ?? `${providerLabel(providerId)} is not verified.`}`;
 }
 
 export async function mailboxSendingPolicy(workspaceId: string, mailboxId: string, address: string, timezone: string, now: Date) {
   const name = address.split('@').at(-1)?.toLowerCase() ?? '';
-  const [domain, allocations] = await Promise.all([
-    db().domain.findUnique({ where: { workspaceId_name: { workspaceId, name } }, select: { spfStatus: true, dkimStatus: true, dmarcStatus: true, lastCheckedAt: true, sendingHoldReason: true } }),
+  const [domain, account, allocations] = await Promise.all([
+    db().domain.findUnique({ where: { workspaceId_name: { workspaceId, name } }, select: { name: true, spfStatus: true, dkimStatus: true, dmarcStatus: true, lastCheckedAt: true, sendingHoldReason: true, authSummary: true } }),
+    db().emailAccount.findFirst({ where: { id: mailboxId, workspaceId }, select: { provider: true, sendingProvider: true, emailAddress: true } }),
     db().campaignEmailAccount.findMany({ where: { workspaceId, emailAccountId: mailboxId, campaign: { workspaceId, status: 'RUNNING', sendingPolicy: { not: Prisma.DbNull } } },
       select: { campaign: { select: { sendingPolicy: true } } } }),
   ]);
-  const checks = Object.entries({ SPF: domain?.spfStatus, DKIM: domain?.dkimStatus, DMARC: domain?.dmarcStatus });
-  const authReason = domainAuthenticationReason(domain, now);
+  if (!account) return { target: null, blocked: true, reason: 'Mailbox not found in this workspace' };
+  const authReason = mailboxAuthenticationReason(domain, account, now);
   if (authReason) return { target: null, blocked: true, reason: authReason };
   const parsed = allocations.map(a => CampaignSendingPolicy.safeParse(a.campaign.sendingPolicy));
   if (parsed.some(p => !p.success)) return { target: null, blocked: true, reason: 'Mailbox has an invalid campaign sending policy' };
   const policies = parsed.flatMap(p => p.success ? [p.data] : []);
   if (!policies.length) return { target: null, blocked: false, reason: null };
-  const domainFresh = !authReason && Boolean(domain?.lastCheckedAt && +now - +domain.lastCheckedAt <= AUTH_FRESH_MS && checks.every(([, v]) => v === 'PASS'));
+  const domainFresh = !authReason; // the mailbox gate above already requires a fresh, passing verdict
   const today = DateTime.fromJSDate(now).setZone(timezone).startOf('day');
   const from = today.minus({ days: 30 }).toJSDate();
   const history = domainFresh && policies.some(p => p.mode === 'GRADUAL') ? await db().$queryRaw<{ sent: number; adverse: number }[]>`

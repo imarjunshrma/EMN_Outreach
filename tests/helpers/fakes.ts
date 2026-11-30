@@ -104,11 +104,17 @@ export class FakeSearch implements WebSearchProvider {
   async search() { return []; }
 }
 
+const dnsError = (code: string, name: string) => Object.assign(new Error(`${code} ${name}`), { code });
 export const fakeDns = {
   records: new Map<string, string[][]>(),
   mx: new Map<string, Array<{ exchange: string; priority: number }>>(),
-  async resolveTxt(name: string) { const r = fakeDns.records.get(name); if (!r) throw Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' }); return r; },
-  async resolveMx(name: string) { const r = fakeDns.mx.get(name); if (!r) throw new Error('ENOTFOUND'); return r; },
+  cname: new Map<string, string[]>(),
+  /** Names whose lookups fail with this resolver error code (e.g. ETIMEOUT, ESERVFAIL). */
+  failures: new Map<string, string>(),
+  async resolveTxt(name: string) { const f = fakeDns.failures.get(name); if (f) throw dnsError(f, name); const target = fakeDns.cname.get(name)?.[0]; const r = fakeDns.records.get(name) ?? (target ? fakeDns.records.get(target) : undefined); if (!r) throw dnsError('ENOTFOUND', name); return r; },
+  async resolveMx(name: string) { const f = fakeDns.failures.get(name); if (f) throw dnsError(f, name); const r = fakeDns.mx.get(name); if (!r) throw dnsError('ENOTFOUND', name); return r; },
+  async resolveCname(name: string) { const f = fakeDns.failures.get(name); if (f) throw dnsError(f, name); const r = fakeDns.cname.get(name); if (!r) throw dnsError(fakeDns.records.has(name) ? 'ENODATA' : 'ENOTFOUND', name); return r; },
+  reset() { fakeDns.records.clear(); fakeDns.mx.clear(); fakeDns.cname.clear(); fakeDns.failures.clear(); },
 };
 
 export class FakeFinder {

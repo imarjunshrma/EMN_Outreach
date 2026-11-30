@@ -1,7 +1,7 @@
 import { beforeEach, expect, it } from 'vitest';
 import { db } from '../../backend/src/core/db.js';
 import { domainAuthenticationReason, mailboxSendingPolicy } from '../../backend/src/services/deliverability.js';
-import { addMailbox, createUserSession, installFakes, resetDb } from '../helpers/harness.js';
+import { addMailbox, createUserSession, installFakes, resetDb, setProviderVerdict, verifiedAuthSummary } from '../helpers/harness.js';
 
 beforeEach(async () => { await resetDb(); installFakes(); });
 
@@ -25,7 +25,7 @@ it('shares the most restrictive policy, preserves mailbox evidence, and holds on
   expect(await policy()).toMatchObject({ target: 4 });
   await addPolicy(s.workspaceId, mailbox.id, { mode: 'MANUAL', maximum: 3 });
   expect(await policy()).toMatchObject({ target: 3 });
-  await db().domain.update({ where: { id: domain.id }, data: { dkimStatus: 'FAIL' } });
+  await setProviderVerdict(domain.id, 'google_workspace', false, 'Google Workspace DKIM google._domainkey.checks.example.test: record missing');
   expect(await policy()).toMatchObject({ blocked: true, reason: expect.stringContaining('DKIM') });
   expect(await mailboxSendingPolicy(s.workspaceId, alternate.id, alternate.emailAddress, 'UTC', now)).toMatchObject({ blocked: false });
   expect(await mailboxSendingPolicy(other.workspaceId, mailbox.id, mailbox.emailAddress, 'UTC', now)).toMatchObject({ target: null, blocked: true });
@@ -34,7 +34,9 @@ it('shares the most restrictive policy, preserves mailbox evidence, and holds on
 it('blocks missing, incomplete and stale domain authentication, but permits fresh triple PASS', () => {
   const now = new Date('2026-11-26T12:00:00Z');
   expect(domainAuthenticationReason(null, now)).toMatch(/not been configured/);
-  expect(domainAuthenticationReason({ spfStatus: 'PASS', dkimStatus: null, dmarcStatus: 'PASS', lastCheckedAt: now }, now)).toMatch(/DKIM/);
+  expect(domainAuthenticationReason({ spfStatus: 'PASS', dkimStatus: null, dmarcStatus: 'PASS', lastCheckedAt: now, authSummary: verifiedAuthSummary() }, now)).toMatch(/DKIM/);
   expect(domainAuthenticationReason({ spfStatus: 'PASS', dkimStatus: 'PASS', dmarcStatus: 'PASS', lastCheckedAt: new Date(+now - 3 * 86_400_001) }, now)).toMatch(/stale/);
-  expect(domainAuthenticationReason({ spfStatus: 'PASS', dkimStatus: 'PASS', dmarcStatus: 'PASS', lastCheckedAt: now }, now)).toBeNull();
+  // Statuses alone (for example written by the previous checker) are not trusted: a current verdict is required.
+  expect(domainAuthenticationReason({ spfStatus: 'PASS', dkimStatus: 'PASS', dmarcStatus: 'PASS', lastCheckedAt: now }, now)).toMatch(/current checker/);
+  expect(domainAuthenticationReason({ spfStatus: 'PASS', dkimStatus: 'PASS', dmarcStatus: 'PASS', lastCheckedAt: now, authSummary: verifiedAuthSummary() }, now)).toBeNull();
 });

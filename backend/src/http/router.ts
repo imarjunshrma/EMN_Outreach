@@ -88,7 +88,7 @@ export function validationError(err: z.ZodError) {
 }
 
 /** Path parameters that always name a database record (every model key is a UUID). */
-const UUID_PARAMS = new Set(['id', 'batchId', 'leadId', 'memberId', 'organizationId', 'pid', 'userId', 'versionId', 'workspaceId']);
+const UUID_PARAMS = new Set(['id', 'batchId', 'leadId', 'memberId', 'organizationId', 'pid', 'requirementId', 'userId', 'versionId', 'workspaceId']);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** A malformed record ID can never match a record: answer 404 instead of letting the database reject it (500). */
 export function assertRecordParams(params: Record<string, string>) {

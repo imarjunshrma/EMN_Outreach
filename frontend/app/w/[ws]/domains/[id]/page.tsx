@@ -2,6 +2,7 @@
 
 import { useParams } from 'next/navigation';
 import { DomainManager } from '@/components/domain-manager';
+import { DomainAuthentication } from '@/components/domain-authentication';
 import { useWsMutation, useWsQuery } from '@/lib/hooks';
 import { fmtDate } from '@/lib/format';
 import { Badge, Button, Card, Notice, PageHeader, QueryView, Table } from '@/components/ui';
@@ -18,6 +19,7 @@ export default function DomainDetail() {
         return (
           <>
             <PageHeader title={d.name} subtitle={<>Health <Badge>{d.healthStatus}</Badge> · last checked {fmtDate(d.lastCheckedAt)}</>} actions={<Button loading={check.isPending} onClick={() => check.mutate()}>Check now</Button>} />
+            <DomainAuthentication domainId={d.id} />
             <DomainManager domain={d} />
             {last ? (
               <div className="grid gap-4 lg:grid-cols-2">
@@ -26,14 +28,14 @@ export default function DomainDetail() {
                   <dl className="space-y-2 text-sm">
                     <div><dt className="label">SPF <Badge>{last.spfStatus}</Badge></dt><dd className="break-all font-mono text-xs">{last.spfRecord ?? 'none'}</dd></div>
                     <div><dt className="label">DMARC <Badge>{last.dmarcStatus}</Badge></dt><dd className="break-all font-mono text-xs">{last.dmarcRecord ?? 'none'}</dd></div>
-                    <div><dt className="label">DKIM <Badge>{last.dkimStatus}</Badge></dt><dd className="text-xs">{(last.dkimResults as any[]).map((r) => `${r.selector}: ${r.found ? 'found' : 'not found'}`).join(' · ')}</dd></div>
+                    <div><dt className="label">DKIM <Badge>{last.dkimStatus}</Badge></dt><dd className="text-xs">{(last.dkimResults as any[]).length === 0 ? 'No DKIM requirements recorded' : (last.dkimResults as any[]).map((r) => 'hostname' in r ? `${r.hostname}: ${r.status}` : `${r.selector}: ${r.found ? 'found' : 'not found'} (earlier check)`).join(' · ')}</dd></div>
                     <div><dt className="label">MX <Badge>{last.mxStatus}</Badge></dt><dd className="text-xs">{(last.mxRecords as any[]).map((r) => `${r.priority} ${r.exchange}`).join(' · ') || 'none'}</dd></div>
                   </dl>
                 </Card>
                 <Card title="Setup reference" className="lg:col-span-2">
                   <ul className="list-disc space-y-1 pl-5 text-sm">
                     <li><b>SPF</b> (TXT on {d.name}): Google — <code>v=spf1 include:_spf.google.com ~all</code>; Microsoft — <code>v=spf1 include:spf.protection.outlook.com ~all</code>. Only one SPF record per domain.</li>
-                    <li><b>DKIM</b>: enable signing in Google Admin (Apps → Gmail → Authenticate email) or Microsoft Defender (Email authentication → DKIM), publish the record they give you, then add the selector above.</li>
+                    <li><b>DKIM</b>: enable signing at your email provider (Google Admin → Gmail → Authenticate email, Microsoft Defender → DKIM, or your provider's DNS page for Mailpool and other SMTP services), publish the record they give you, then record its selector under Provider DNS records.</li>
                     <li><b>DMARC</b> (TXT on _dmarc.{d.name}): start with <code>v=DMARC1; p=none; rua=mailto:dmarc@{d.name}</code>, then move to quarantine/reject when aligned.</li>
                     <li>Consider sending cold outreach from a separate domain so your primary domain’s reputation is protected.</li>
                   </ul>

@@ -70,6 +70,7 @@ export async function oauthCallback(provider: OAuthProvider, code: string, state
   const email = t.profile.email;
   const domainName = email.split('@')[1];
   const domain = await db().domain.upsert({ where: { workspaceId_name: { workspaceId: ws.id, name: domainName } }, update: {}, create: { workspaceId: ws.id, name: domainName } });
+  await (await import('./domain-auth.js')).ensureProviderDefaults(ws.id, domain, provider);
   const account = await db().$transaction(async tx => {
     const account = await tx.emailAccount.upsert({
       where: { workspaceId_emailAddress: { workspaceId: ws.id, emailAddress: email } },
@@ -143,6 +144,7 @@ export async function connectSmtp(workspaceId: string, input: z.infer<typeof Smt
   const persistedConfig = { ...config, username: encryptSecret(smtpUsername), smtpUsername: encryptSecret(smtpUsername), imapUsername: encryptSecret(imapUsername), usernameEncrypted: true, smtpUsernameEncrypted: true, imapUsernameEncrypted: true, smtpPasswordEncrypted: encryptSecret(smtpPassword), imapPasswordEncrypted: encryptSecret(imapPassword), connectionHealth: { ...verifiedHealth, checkedAt: new Date().toISOString() }, ...(priorReadiness ? { readiness: priorReadiness } : {}) } as unknown as Prisma.InputJsonValue;
   const domainName = email.split('@')[1];
   const domain = await db().domain.upsert({ where: { workspaceId_name: { workspaceId, name: domainName } }, update: {}, create: { workspaceId, name: domainName } });
+  await (await import('./domain-auth.js')).ensureProviderDefaults(workspaceId, domain, 'SMTP_IMAP');
   const account = await db().$transaction(async tx => {
     const account = await tx.emailAccount.upsert({
       where: { workspaceId_emailAddress: { workspaceId, emailAddress: email } },

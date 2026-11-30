@@ -2,15 +2,13 @@ import { once } from 'node:events';
 import type { Response } from 'express';
 import { Queue } from 'bullmq';
 import { db, Prisma } from '../core/db.js';
-import { adapters } from '../core/container.js';
 import { createHmac } from 'node:crypto';
 import { safeEqual } from '../core/crypto.js';
 import { AppError, NotFound } from '../core/errors.js';
-import { audit, publish, notifyWorkspace, WORKER_ACTOR, type Actor } from '../core/audit.js';
+import { audit, publish, type Actor } from '../core/audit.js';
 import { ALL_QUEUE_NAMES, enqueue, queue, queueHeartbeat, QUEUES, type QueueName } from '../core/queues.js';
 import { assertKeyBelongsTo, store } from '../core/storage.js';
 import { startOfDayIn } from '../../../shared/src/schedule.js';
-import { checkDomain } from '../../../integrations/src/research/dns.js';
 import { readSettings } from './workspace.js';
 import { getSecret } from './integrations.js';
 import { emitEvent } from './automation.js';
@@ -51,6 +49,14 @@ export async function addDomain(workspaceId: string, name: string, selectors: st
   const clean = name.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '').replace(/\.$/, '');
   if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(clean)) throw new AppError('VALIDATION_FAILED', 'Invalid domain name', 400);
   const d = await db().domain.upsert({ where: { workspaceId_name: { workspaceId, name: clean } }, update: selectors ? { dkimSelectors: selectors } : {}, create: { workspaceId, name: clean, ...(selectors ? { dkimSelectors: selectors } : {}) } });
+  // Explicitly supplied selectors keep their historical meaning: candidates of unknown provider, any one may verify.
+  for (const selector of selectors ?? []) {
+    await db().domainDnsRequirement.upsert({
+      where: { domainId_provider_purpose_matchKey: { domainId: d.id, provider: 'legacy', purpose: 'DKIM', matchKey: selector.toLowerCase() } },
+      update: {},
+      create: { workspaceId, domainId: d.id, provider: 'legacy', purpose: 'DKIM', recordType: 'TXT', hostname: `${selector.toLowerCase()}._domainkey.${clean}`, matchKey: selector.toLowerCase(), selector: selector.toLowerCase(), required: false, source: 'LEGACY_SELECTOR', sourceVersion: 'POST /domains dkimSelectors' },
+    });
+  }
   await enqueue(QUEUES.domain, 'domain.check', { workspaceId, domainId: d.id });
   await audit(workspaceId, actor, 'domain.added', { type: 'domain', id: d.id });
   return d;
@@ -62,40 +68,13 @@ export async function deleteDomain(workspaceId: string, id: string, actor: Actor
   await audit(workspaceId, actor, 'domain.deleted', { type: 'domain', id });
 }
 
+/** Runs the authoritative provider-aware domain verification (see services/domain-auth.ts). */
 export async function runDomainCheck(workspaceId: string, domainId: string) {
-  const d = await db().domain.findFirst({ where: { id: domainId, workspaceId } });
-  if (!d) return null;
-  const r = await checkDomain(d.name, d.dkimSelectors, adapters().dns);
-  const critical = r.issues.some((i) => i.severity === 'critical');
-  const health = critical ? 'CRITICAL' : r.issues.length ? 'WARNING' : 'HEALTHY';
-  const authentication = { SPF: r.spf.status, DKIM: r.dkim.status, DMARC: r.dmarc.status };
-  const failures = Object.keys(authentication).filter(key => authentication[key as keyof typeof authentication] === 'FAIL');
-  const healthy = Object.values(authentication).every(status => status === 'PASS');
-  const sendingHoldReason = failures.length ? `Domain authentication failed: ${failures.join(', ')}` : healthy ? null : d.sendingHoldReason;
-  const changed = await db().$transaction(async tx => {
-    const updated = await tx.domain.updateMany({ where: { id: domainId, workspaceId, lastCheckedAt: d.lastCheckedAt }, data: {
-      spfStatus: r.spf.status, dkimStatus: r.dkim.status, dmarcStatus: r.dmarc.status,
-      mxStatus: r.mx.status, healthStatus: health, lastCheckedAt: new Date(), sendingHoldReason,
-    } });
-    if (!updated.count) return false;
-    await tx.domainHealthCheck.create({ data: { workspaceId, domainId, spfStatus: r.spf.status, spfRecord: r.spf.record, dkimStatus: r.dkim.status, dkimResults: r.dkim.results as Prisma.InputJsonValue, dmarcStatus: r.dmarc.status, dmarcRecord: r.dmarc.record, mxStatus: r.mx.status, mxRecords: r.mx.records as Prisma.InputJsonValue, issues: r.issues as Prisma.InputJsonValue } });
-    return true;
-  });
-  if (changed && sendingHoldReason !== d.sendingHoldReason) {
-    await audit(workspaceId, WORKER_ACTOR, sendingHoldReason ? 'domain.sending_held' : 'domain.sending_recovered',
-      { type: 'domain', id: domainId }, { authentication, reason: sendingHoldReason });
-    await notifyWorkspace(workspaceId, 'ADMIN', {
-      type: sendingHoldReason ? 'domain.sending_held' : 'domain.sending_recovered',
-      title: sendingHoldReason ? `Sending held for ${d.name}` : `Authentication recovered for ${d.name}`,
-      body: sendingHoldReason ?? 'A fresh DNS check passed SPF, DKIM and DMARC.', link: `/domains/${domainId}`,
-    });
-  }
-  await publish(workspaceId, 'domain.checked', { domainId, health });
-  return r;
+  return (await import('./domain-auth.js')).verifyDomain(workspaceId, domainId);
 }
 
 export async function getDomain(workspaceId: string, id: string) {
-  const d = await db().domain.findFirst({ where: { id, workspaceId }, include: { checks: { orderBy: { checkedAt: 'desc' }, take: 20 }, emailAccounts: { select: { id: true, emailAddress: true, provider: true } } } });
+  const d = await db().domain.findFirst({ where: { id, workspaceId }, include: { checks: { orderBy: { checkedAt: 'desc' }, take: 20 }, emailAccounts: { select: { id: true, emailAddress: true, provider: true } }, dnsRequirements: { orderBy: [{ purpose: 'asc' }, { provider: 'asc' }, { hostname: 'asc' }] } } });
   if (!d) throw NotFound('Domain');
   return d;
 }

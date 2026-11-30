@@ -16,7 +16,7 @@ import {
   type EmailVerifier, type LeadDataProvider, type WebSearchProvider,
 } from '../../../integrations/src/providers/index.js';
 import { SafeFetcher } from '../../../integrations/src/research/fetcher.js';
-import type { DnsLike } from '../../../integrations/src/research/dns.js';
+import type { DnsLike, DnsRequirementDiscovery } from '../../../integrations/src/research/dns.js';
 import { promises as dnsPromises } from 'node:dns';
 import { logger } from './logger.js';
 
@@ -34,6 +34,8 @@ export interface Adapters {
   search: Record<string, WebSearchProvider>;
   fetcher: Pick<SafeFetcher, 'fetchPage'>;
   dns: DnsLike;
+  /** Provider APIs that report a domain's expected DNS records. Empty until a provider API has been reviewed. */
+  dnsRequirementDiscovery: Record<string, DnsRequirementDiscovery>;
   smartlead: SmartleadAdapter;
 }
 
@@ -64,6 +66,7 @@ function build(): Adapters {
     search: { brave: new BraveSearchProvider(), serper: new SerperSearchProvider() },
     fetcher: browserE2e() ? browserE2eFetcher : new SafeFetcher(undefined, undefined, undefined, (entry) => logger.warn(entry, 'public website fetch rejected')),
     dns: dnsPromises,
+    dnsRequirementDiscovery: {},
     smartlead: new SmartleadAdapter(),
   };
 }

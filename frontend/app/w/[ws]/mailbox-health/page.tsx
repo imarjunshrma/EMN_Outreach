@@ -6,6 +6,7 @@ import Link from 'next/link';
 import { useWs, useWsMutation, useWsQuery } from '@/lib/hooks';
 import { fmtDate } from '@/lib/format';
 import { Badge, Button, Empty, Notice, PageHeader, QueryView, Table } from '@/components/ui';
+import { AuthCodeBadge } from '@/components/domain-authentication';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 export default function MailboxHealth() {
@@ -46,7 +47,7 @@ export default function MailboxHealth() {
                 <td className="td">{a.bounceRatePct === null ? '—' : <Badge color={a.bounceRatePct >= 5 ? 'red' : a.bounceRatePct >= 2 ? 'yellow' : 'green'}>{`${a.bounceRatePct}%`}</Badge>}</td>
                 <td className="td">{a.complaints30d > 0 ? <Badge color="red">{String(a.complaints30d)}</Badge> : '0'}</td>
                 <td className="td"><TrackingTotals totals={a.lifetimeTracking} /></td>
-                <td className="td text-xs">{a.domain ? <>{a.domain.name} <Badge>{a.domain.healthStatus}</Badge></> : '—'}</td>
+                <td className="td text-xs">{a.domain ? <>{a.domain.name} <Badge>{a.domain.healthStatus}</Badge>{a.domainAuthentication && <div className="mt-1"><AuthCodeBadge code={a.domainAuthentication.ok ? 'VERIFIED' : a.domainAuthentication.dkimCode && a.domainAuthentication.dkimCode !== 'VERIFIED' ? a.domainAuthentication.dkimCode : null} />{!a.domainAuthentication.ok && !a.policy?.blocked && <div className="text-red-700">{a.domainAuthentication.reason}</div>}</div>}</> : '—'}</td>
                 <td className="td max-w-xs text-xs">
                   {a.lastError && <div className="text-red-700">{a.lastError} ({fmtDate(a.lastErrorAt)})</div>}
                   <div>{a.failed30d} failed sends · {a.softBounces30d} soft bounces in 30 days</div>

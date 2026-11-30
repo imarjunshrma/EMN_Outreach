@@ -7,6 +7,7 @@ import { redis } from '../../backend/src/core/redis.js';
 import { setAdapters, resetAdapters } from '../../backend/src/core/container.js';
 import { encryptSecret, initWorkspaceDefaults } from '../../backend/src/services/workspace.js';
 import { hashPassword } from '../../backend/src/services/auth.js';
+import { AUTH_SUMMARY_VERSION, DOMAIN_AUTH_PROFILES } from '../../shared/src/provider-registry.js';
 import { FakeFinder, FakeCloudflare, FakeAi, FakeEmailProvider, FakeFetcher, FakeLeadData, FakeOAuth, FakeSearch, FakeVerifier, fakeDns } from './fakes.js';
 
 let app: Express | null = null;
@@ -42,6 +43,7 @@ export function installFakes() {
     leadData: { apollo: fakes.leadData },
     search: { brave: fakes.search, serper: fakes.search },
     dns: fakeDns,
+    dnsRequirementDiscovery: {},
   });
   return fakes;
 }
@@ -75,17 +77,36 @@ export async function createUserSession(email: string, role: 'OWNER' | 'ADMIN' |
   return { agent, csrf: res.body.csrfToken, userId: user.id, workspaceId: wsId, organizationId: orgId };
 }
 
+/** A verdict as the current domain checker writes it, with every provider (or only `providers`) verified. */
+export function verifiedAuthSummary(providers = DOMAIN_AUTH_PROFILES.map(p => p.providerId)) {
+  const now = new Date().toISOString();
+  return { version: AUTH_SUMMARY_VERSION, checkedAt: now, ok: true, reason: null, domainWide: { ok: true, reason: null },
+    spf: { status: 'PASS', record: null, observedAt: now }, dmarc: { status: 'PASS', record: null, policy: 'quarantine', observedAt: now },
+    dkim: { ok: true, code: 'VERIFIED', reason: null, legacyOnly: false, providers: [] },
+    providers: Object.fromEntries(providers.map(id => [id, { provider: id, label: id, ok: true, code: 'VERIFIED', reason: null, mode: 'all_required' }])) };
+}
+
+/** Marks one provider's verdict on a fixture domain as failing (or passing again), as a domain check would. */
+export async function setProviderVerdict(domainId: string, providerId: string, ok: boolean, reason = `${providerId} DKIM record missing`) {
+  const d = await db().domain.findUniqueOrThrow({ where: { id: domainId } });
+  const summary = (d.authSummary ?? verifiedAuthSummary()) as ReturnType<typeof verifiedAuthSummary>;
+  (summary.providers as Record<string, unknown>)[providerId] = { provider: providerId, label: providerId, ok, code: ok ? 'VERIFIED' : 'DNS_RECORD_MISSING', reason: ok ? null : reason, mode: 'all_required' };
+  await db().domain.update({ where: { id: domainId }, data: { authSummary: summary } });
+}
+
 export async function addMailbox(workspaceId: string, email = 'sender@ourco.com', provider: 'GMAIL' | 'MICROSOFT' = 'GMAIL', overrides: Record<string, unknown> = {}) {
+  // SMTP fixtures send through an identified provider unless a test sets sendingProvider explicitly (null = unidentified).
+  const smtpDefaults = overrides.provider === 'SMTP_IMAP' && !('sendingProvider' in overrides) ? { sendingProvider: 'custom_smtp' } : {};
   const account = await db().emailAccount.create({
     data: {
-      workspaceId, provider, emailAddress: email, displayName: 'Arjun', dailySendLimit: 50, minSecondsBetweenSends: 0,
+      workspaceId, provider, emailAddress: email, ...smtpDefaults, displayName: 'Arjun', dailySendLimit: 50, minSecondsBetweenSends: 0,
       sendingWindow: { enabled: false, days: [1, 2, 3, 4, 5, 6, 7], start: '00:00', end: '23:59', timezone: 'UTC' },
       credential: { create: { workspaceId, encryptedAccessToken: encryptSecret('at'), encryptedRefreshToken: encryptSecret('rt'), accessTokenExpiresAt: new Date(Date.now() + 3600_000), scopes: [] } },
       ...overrides,
     },
   });
   const domain = email.split('@').at(-1)?.toLowerCase();
-  if (domain) await db().domain.upsert({ where: { workspaceId_name: { workspaceId, name: domain } }, update: {}, create: { workspaceId, name: domain, spfStatus: 'PASS', dkimStatus: 'PASS', dmarcStatus: 'PASS', lastCheckedAt: new Date() } });
+  if (domain) await db().domain.upsert({ where: { workspaceId_name: { workspaceId, name: domain } }, update: {}, create: { workspaceId, name: domain, spfStatus: 'PASS', dkimStatus: 'PASS', dmarcStatus: 'PASS', lastCheckedAt: new Date(), authSummary: verifiedAuthSummary() } });
   return account;
 }
 

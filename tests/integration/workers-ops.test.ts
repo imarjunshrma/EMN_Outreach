@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from 'node:crypto';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { Worker, type Job } from 'bullmq';
 import { newRedis, redis } from '../../backend/src/core/redis.js';
@@ -6,7 +7,7 @@ import { processorFor } from '../../worker/src/processors.js';
 import { dispatch, createRule } from '../../backend/src/services/automation.js';
 import { deliver, signWebhook } from '../../backend/src/services/webhooks.js';
 import { encryptSecret } from '../../backend/src/services/workspace.js';
-import { runDomainCheck, runRetention, processPrivacyRequest, createPrivacyRequest, handleBookingWebhook, queueOverview } from '../../backend/src/services/ops.js';
+import { addDomain, runDomainCheck, runRetention, processPrivacyRequest, createPrivacyRequest, handleBookingWebhook, queueOverview } from '../../backend/src/services/ops.js';
 import { buildOpenApi } from '../../backend/src/http/openapi.js';
 import { routes } from '../../backend/src/http/router.js';
 import { hmac } from '../../backend/src/core/crypto.js';
@@ -31,10 +32,13 @@ describe('background workers', () => {
 
   it('records successful and failed job runs and error logs', async () => {
     const s = await createUserSession('o@x.com');
-    const domain = await db().domain.create({ data: { workspaceId: s.workspaceId, name: 'ourco.com', dkimSelectors: ['google'] } });
+    // Selectors supplied when adding a domain are recorded as DKIM requirements (the add-domain API path).
+    const domain = await addDomain(s.workspaceId, 'ourco.com', ['google'], { type: 'SYSTEM' });
     fakeDns.records.set('ourco.com', [['v=spf1 include:_spf.google.com ~all']]);
     fakeDns.records.set('_dmarc.ourco.com', [['v=DMARC1; p=quarantine']]);
-    fakeDns.records.set('google._domainkey.ourco.com', [['v=DKIM1; k=rsa; p=abc']]);
+    // A real public key: placeholder values such as p=abc are no longer accepted as DKIM.
+    const publicKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+    fakeDns.records.set('google._domainkey.ourco.com', [[`v=DKIM1; k=rsa; p=${publicKey}`]]);
     fakeDns.mx.set('ourco.com', [{ exchange: 'aspmx.l.google.com', priority: 1 }]);
     await processorFor('domain-health')(job('domain.check', { workspaceId: s.workspaceId, domainId: domain.id }));
     expect((await db().domain.findUniqueOrThrow({ where: { id: domain.id } })).healthStatus).toBe('HEALTHY');

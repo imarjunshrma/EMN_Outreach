@@ -12,7 +12,7 @@ import { DEFAULT_PROMPTS } from '../../shared/src/prompts.js';
 import { DEFAULT_OUTPUT_FORMAT, OUTPUT_JSON_SCHEMAS, SAFETY_RULES, TASK_INSTRUCTIONS, TASK_TYPES } from '../../shared/src/ai-workflows.js';
 import { z } from 'zod';
 import { ApolloProvider, MillionVerifierProvider } from '../../integrations/src/providers/index.js';
-import { checkDomain } from '../../integrations/src/research/dns.js';
+import { checkDmarc, checkMx, checkSpf } from '../../integrations/src/research/dns.js';
 import { httpRequest, ProviderError } from '../../integrations/src/http.js';
 import { smtpError } from '../../integrations/src/email/smtp-imap.js';
 import { aiProviderFailure } from '../../backend/src/services/ai.js';
@@ -487,13 +487,14 @@ describe('data providers (mocked HTTP — requires live verification)', () => {
 
 describe('domain authentication checks', () => {
   it('reports missing DMARC and weak SPF', async () => {
-    const r = await checkDomain('ourco.com', ['google'], {
-      resolveTxt: async (n) => { if (n === 'ourco.com') return [['v=spf1 include:_spf.google.com ?all']]; if (n === 'google._domainkey.ourco.com') return [['v=DKIM1; k=rsa; p=MIIB']]; throw new Error('ENOTFOUND'); },
+    const resolver = {
+      resolveTxt: async (n: string) => { if (n === 'ourco.com') return [['v=spf1 include:_spf.google.com ?all']]; throw Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' }); },
       resolveMx: async () => [{ exchange: 'aspmx.l.google.com', priority: 1 }],
-    });
-    expect(r.spf.status).toBe('WARN');
-    expect(r.dkim.status).toBe('PASS');
-    expect(r.dmarc.status).toBe('FAIL');
-    expect(r.issues.map((i) => i.code)).toEqual(expect.arrayContaining(['SPF_WEAK', 'DMARC_MISSING']));
+    };
+    const [spf, dmarc, mx] = await Promise.all([checkSpf('ourco.com', resolver), checkDmarc('ourco.com', resolver), checkMx('ourco.com', resolver)]);
+    expect(spf.status).toBe('WARN');
+    expect(dmarc.status).toBe('FAIL');
+    expect(mx.status).toBe('PASS');
+    expect([...spf.issues, ...dmarc.issues].map((i) => i.code)).toEqual(expect.arrayContaining(['SPF_WEAK', 'DMARC_MISSING']));
   });
 });
