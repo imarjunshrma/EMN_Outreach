@@ -4,6 +4,7 @@ import { useState } from 'react';
 import { api, describeError } from '@/lib/api';
 import { useWs, useWsMutation, useWsQuery } from '@/lib/hooks';
 import { Button, Card, Field, Input, Notice, Pagination, QueryView, Select } from '@/components/ui';
+import { TestEmailSender, type TestCampaign } from '@/components/test-email-sender';
 import { EMAIL_SEQUENCE_COLUMNS, type UploadedMessage } from '../../shared/src/uploaded-email-sequences';
 
 type Summary = { total: number; matched: number; invalid: number; unknown: number; duplicates: number; incompleteInitial: number; followups: number[] };
@@ -91,15 +92,17 @@ export function EmailSheetPicker({ uploadId, onChange }: { uploadId: string; onC
 
 type Recipient = { leadId: string; email: string; lead: { firstName: string | null; lastName: string | null; emailNormalized: string }; messages?: UploadedMessage[] };
 
-export function EmailSheetPreview({ campaignId }: { campaignId: string }) {
+export function EmailSheetPreview({ campaign }: { campaign: TestCampaign }) {
+  const campaignId = campaign.id;
   const [page, setPage] = useState(1);
   const [leadId, setLeadId] = useState('');
+  const [testStep, setTestStep] = useState(1);
   const base = `/campaigns/${campaignId}/uploaded-sequences`;
   const recipients = useWsQuery<{ items: Recipient[]; total: number }>(`${base}?page=${page}&pageSize=50`);
   const sequence = useWsQuery<{ items: Recipient[] }>(leadId ? `${base}?leadId=${leadId}` : null);
   return <Card title="Uploaded sequence preview">
     <QueryView q={recipients}>{data => <>
-      <Field label="Uploaded recipient"><Select value={leadId} onChange={event => setLeadId(event.target.value)} options={[
+      <Field label="Uploaded recipient"><Select value={leadId} onChange={event => { setLeadId(event.target.value); setTestStep(1); }} options={[
         { value: '', label: 'Select a recipient' },
         ...data.items.map(row => ({ value: row.leadId, label: `${[row.lead.firstName, row.lead.lastName].filter(Boolean).join(' ')} · ${row.email}` })),
       ]} /></Field>
@@ -108,6 +111,10 @@ export function EmailSheetPreview({ campaignId }: { campaignId: string }) {
     {leadId && <QueryView q={sequence}>{data => data.items.map(row => <div key={row.leadId} className="mt-4 space-y-4">
       <div className="text-sm">{row.email}</div>
       {row.email !== row.lead.emailNormalized && <Notice kind="warning">The lead’s email has changed. This sequence is ineligible for delivery.</Notice>}
+      {!!row.messages?.length && <div className="space-y-2">
+        <Field label="Email to test"><Select value={String(testStep)} onChange={event => setTestStep(Number(event.target.value))} options={row.messages.map((_, index) => ({ value: String(index + 1), label: index === 0 ? 'Initial email' : `Follow-up ${index}` }))} /></Field>
+        <TestEmailSender campaign={campaign} leadId={row.leadId} stepOrder={Math.min(testStep, row.messages.length)} />
+      </div>}
       {row.messages?.map((message, index) => <section className="rounded border p-3" key={index}>
         <h3 className="font-semibold">{index === 0 ? 'Initial email' : `Follow-up ${index}`}</h3>
         <div className="whitespace-pre-wrap break-words text-sm font-medium">{message.subject}</div>

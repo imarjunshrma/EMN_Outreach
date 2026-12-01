@@ -301,7 +301,7 @@ export async function validateCampaign(workspaceId: string, id: string) {
     if (unauthenticated.length === connected.length) blocking.push(`No selected mailbox passes domain authentication. ${unauthenticated.map(m => `${m.email}: ${m.reason}`).join(' ')}`.slice(0, 2000));
     else if (unauthenticated.length) warnings.push(`${unauthenticated.length} selected mailbox(es) will not send until domain authentication passes: ${unauthenticated.map(m => `${m.email}: ${m.reason}`).join(' ')}`.slice(0, 2000));
   }
-  if (!ws.postalAddress?.trim()) blocking.push('Set the sender postal address in Settings → Compliance (required in the email footer)');
+  if (!ws.postalAddress?.trim() && readSettings(ws.settings).emailFooterEnabled) blocking.push('Set the sender postal address in Settings → Compliance (required in the email footer)');
   if (steps.some((s) => s.personalizationMode !== 'TEMPLATE_ONLY')) {
     // Counts API keys or the selected Claude/Codex subscription (workspace AI source or this campaign's own choice).
     const avail = await (await import('./ai-source.js')).aiAvailability(workspaceId, id);
@@ -964,7 +964,9 @@ async function sweepQueued(now: Date) {
 // Prepare: render → personalize → fact-check → review gate
 // =====================================================================================
 
-export function buildFooter(ws: { senderLegalName: string | null; name: string; postalAddress: string | null }, unsubscribeUrl: string) {
+export function buildFooter(ws: { senderLegalName: string | null; name: string; postalAddress: string | null; settings?: unknown }, unsubscribeUrl: string) {
+  // Workspaces may turn the visible footer off; recipients can still unsubscribe through the List-Unsubscribe header.
+  if (ws.settings !== undefined && !readSettings(ws.settings).emailFooterEnabled) return '';
   return `\n\n--\n${ws.senderLegalName ?? ws.name}${ws.postalAddress ? `, ${ws.postalAddress.replace(/\n/g, ', ')}` : ''}\nIf you'd prefer not to hear from me again, unsubscribe here: ${unsubscribeUrl}`;
 }
 

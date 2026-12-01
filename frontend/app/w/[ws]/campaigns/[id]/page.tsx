@@ -83,7 +83,7 @@ export default function CampaignDetail() {
           {tab === 'sequence' && (c.emailSequenceUploadId ? <EmailSheetSchedule campaignId={c.id} steps={c.sequence?.steps ?? []} /> : <SequenceBuilder campaign={c} />)}
           {tab === 'ai' && !c.emailSequenceUploadId && <CampaignAiPanel campaign={c} />}
           {tab === 'mygen' && !c.emailSequenceUploadId && owner.allowed && <MyAiGenerate campaignId={c.id} />}
-          {tab === 'preview' && (c.emailSequenceUploadId ? <EmailSheetPreview campaignId={c.id} /> : <PreviewPanel campaign={c} />)}
+          {tab === 'preview' && (c.emailSequenceUploadId ? <EmailSheetPreview campaign={c} /> : <PreviewPanel campaign={c} />)}
           {tab === 'versions' && <VersionsPanel campaign={c} />}
           {tab === 'settings' && <>
             <Card title="Preparation and delivery" className="mb-4">

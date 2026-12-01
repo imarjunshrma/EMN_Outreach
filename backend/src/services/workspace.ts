@@ -13,6 +13,8 @@ export const WorkspaceSettingsSchema = z.object({
   aiOutputMode: OutputLimitModeSchema.default('auto'),
   aiOutputCustomTokens: z.number().int().min(100).max(1_000_000).default(3200),
   bookingLink: z.string().url().nullable().default(null),
+  /** Adds the legal name, postal address and unsubscribe link below every campaign email. The List-Unsubscribe header is always sent. */
+  emailFooterEnabled: z.boolean().default(true),
   offerFacts: z.string().max(4000).default(''), // trusted facts about OUR offer, used by the AI writer
   retentionDays: z.object({
     aiOutputs: z.number().int().min(7).max(3650).default(90),

@@ -3,8 +3,8 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { api, qs, type Paged } from '@/lib/api';
+import { qs, type Paged } from '@/lib/api';
+import { TestEmailSender } from '@/components/test-email-sender';
 import { useWs, useWsMutation, useWsQuery } from '@/lib/hooks';
 import { fmtDate, fullName } from '@/lib/format';
 import { Badge, Button, Card, Checkbox, ConfirmButton, Empty, Field, Input, Modal, Notice, Pagination, QueryView, Select, Table, Textarea } from '@/components/ui';
@@ -424,20 +424,17 @@ function RevisionCompare({ revisions }: { revisions: any[] }) {
 
 export function PreviewPanel({ campaign }: { campaign: any }) {
   const listId = campaign.lists?.[0]?.listId;
-  const leads = useWsQuery<Paged<any>>(listId ? `/leads${qs({ listId, pageSize: 100 })}` : null);
-  const me = useQuery({ queryKey: ['me'], queryFn: () => api<any>('/auth/me') });
+  const [search, setSearch] = useState('');
+  const leads = useWsQuery<Paged<any>>(listId ? `/leads${qs({ listId, q: search.trim() || undefined, pageSize: 100 })}` : null);
   const [leadId, setLeadId] = useState('');
   const [stepOrder, setStepOrder] = useState(1);
-  const [to, setTo] = useState('');
   const [review, setReview] = useState(false);
-  useEffect(() => { if (me.data?.user?.email && !to) setTo(me.data.user.email); }, [me.data]); // eslint-disable-line react-hooks/exhaustive-deps
   const pv = useWsQuery<any>(leadId ? `/campaigns/${campaign.id}/preview${qs({ leadId, stepOrder })}` : null);
-  const accounts = campaign.accounts?.filter((a: any) => a.emailAccount.status === 'CONNECTED') ?? [];
-  const send = useWsMutation(() => ({ path: `/campaigns/${campaign.id}/test-email`, body: { leadId, stepOrder, to } }), { invalidate: false, success: (r: any) => `Test sent to ${r.to}` });
   if (!listId) return <Notice>Select a lead list in “Lists & mailboxes” first.</Notice>;
   return (
     <Card title="Preview any recipient & send a test">
-      <div className="grid gap-3 md:grid-cols-3">
+      <div className="grid gap-3 md:grid-cols-4">
+        <Field label="Find a lead"><Input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Name or email" /></Field>
         <Field label="Lead"><Select value={leadId} onChange={(e) => setLeadId(e.target.value)} options={[{ value: '', label: 'Choose a lead…' }, ...(leads.data?.data ?? []).map((l: any) => ({ value: l.id, label: `${fullName(l) || l.email} (${l.email})` }))]} /></Field>
         <Field label="Step"><Select value={String(stepOrder)} onChange={(e) => setStepOrder(Number(e.target.value))} options={(campaign.sequence?.steps ?? []).map((s: any) => ({ value: String(s.order), label: `Step ${s.order}` }))} /></Field>
         <div className="flex items-end"><Button variant="secondary" disabled={!leadId} onClick={() => setReview(true)}>Open full recipient review</Button></div>
@@ -448,11 +445,7 @@ export function PreviewPanel({ campaign }: { campaign: any }) {
           {pv.data.missingVariables.length > 0 && <Notice kind="danger">Missing variables for this lead: {pv.data.missingVariables.join(', ')}</Notice>}
           <div><span className="label">Subject (variant {pv.data.variant})</span>{pv.data.subject || <i>reply in thread</i>}</div>
           <pre className="whitespace-pre-wrap rounded border border-slate-200 bg-white p-3 font-sans">{pv.data.body}</pre>
-          <div className="flex flex-wrap items-end gap-2">
-            <Field label="Send test to (must be a workspace member's address)"><Input value={to} onChange={(e) => setTo(e.target.value)} className="w-72" /></Field>
-            <Button disabled={!accounts.length || !to || campaign.status === 'PREPARING' || (campaign.status === 'DRAFT' && campaign.pauseReason === 'AI preparation paused') || !campaign.workspaceDeliveryEnabled} loading={send.isPending} onClick={() => send.mutate()}>Send test email</Button>
-            {!accounts.length && <span className="text-xs text-slate-500">Connect a mailbox to this campaign first.</span>}
-          </div>
+          <TestEmailSender campaign={campaign} leadId={leadId} stepOrder={stepOrder} />
         </div>
       )}
       {review && leadId && <LeadReviewModal campaignId={campaign.id} leadId={leadId} onClose={() => setReview(false)} />}
