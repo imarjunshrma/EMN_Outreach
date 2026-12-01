@@ -1793,6 +1793,10 @@ model OutboundEmail {
   reconciliation    Json?
   pixelRequestCount Int             @default(0)
   automatedPixelRequestCount Int    @default(0)
+  /// Pixel requests from Apple Mail Privacy Protection (pre-fetched on delivery; excluded from opens and included in automatedPixelRequestCount).
+  privacyProxyPixelRequestCount Int @default(0)
+  /// Pixel requests through an on-open image proxy such as Gmail's (counted as estimated opens, never as confirmed human opens).
+  imageProxyPixelRequestCount Int   @default(0)
   lastError         String?
   sentAt            DateTime?       @db.Timestamptz(3)
   providerMessageId String?

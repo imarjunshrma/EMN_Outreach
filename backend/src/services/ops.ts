@@ -296,21 +296,68 @@ export function isAutomatedTrackingRequest(headers: Record<string, string | stri
     || /bot\b|crawler|spider|scanner|proofpoint|mimecast|barracuda|safelinks|googleimageproxy/i.test(agent);
 }
 
-export async function recordOpen(outboundId: string, automated = false) {
+/**
+ * How a tracking-pixel request reached us. None of these classes proves that a person read the email:
+ *  - direct:              fetched by a mail client with no known automation signal; counted as an estimated open.
+ *  - image_proxy:         fetched through an on-open image proxy (Gmail, Yahoo). These proxies fetch when the message
+ *                         is opened and then cache the image, so later opens are invisible. Counted as an estimated open.
+ *  - apple_privacy_proxy: Apple Mail Privacy Protection pre-fetches images on delivery whether or not the email is
+ *                         read. Excluded from opens.
+ *  - scanner:             security gateways, link/attachment scanners, prefetch/prerender, HEAD probes, HTTP
+ *                         libraries, requests without a user agent, and fetches within seconds of sending. Excluded.
+ */
+export type PixelRequestClass = 'direct' | 'image_proxy' | 'apple_privacy_proxy' | 'scanner';
+
+/** A fetch this soon after the provider accepted the message is treated as a delivery-time scan, not a read. */
+export const SCANNER_WINDOW_MS = 15_000;
+
+const SCANNER_AGENT = /bot\b|crawler|spider|scanner|preview|proofpoint|mimecast|barracuda|safelinks|symantec|messagelabs|trend ?micro|fireeye|forcepoint|sophos|zscaler|ironport|cisco|fortinet|fortiguard|avanan|checkpoint|abnormal|outlook-safelinks|headlesschrome|phantomjs|curl\/|wget\/|python-|python\/|go-http-client|java\/|okhttp|axios\/|node-fetch|libwww|httpclient|postman/i;
+const IMAGE_PROXY_AGENT = /googleimageproxy|ggpht\.com|yahoomailproxy/i;
+
+/** Apple owns 17.0.0.0/8; Mail Privacy Protection fetches from Apple-operated addresses. */
+function isAppleAddress(ip: string | undefined) {
+  const v4 = (ip ?? '').replace(/^::ffff:/i, '');
+  return /^17\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(v4);
+}
+
+export function classifyPixelRequest(input: {
+  headers: Record<string, string | string[] | undefined>; ip?: string; method?: string; sentAt?: Date | null; now?: Date;
+}): PixelRequestClass {
+  const header = (name: string) => { const v = input.headers[name]; return Array.isArray(v) ? v.join(' ') : String(v ?? ''); };
+  const agent = header('user-agent').trim();
+  const purpose = [header('sec-purpose'), header('purpose'), header('x-purpose'), header('x-moz')].join(' ');
+  if (input.method === 'HEAD' || /\b(prefetch|prerender|preview)\b/i.test(purpose)) return 'scanner';
+  // Gmail/Yahoo proxies are checked before the scanner list: their agents contain words like "proxy" but they fetch on open.
+  if (IMAGE_PROXY_AGENT.test(agent)) return 'image_proxy';
+  // Apple Mail Privacy Protection sends a bare "Mozilla/5.0" agent from Apple-operated addresses.
+  if (agent === 'Mozilla/5.0' || isAppleAddress(input.ip)) return 'apple_privacy_proxy';
+  if (!agent || SCANNER_AGENT.test(agent)) return 'scanner';
+  const now = input.now ?? new Date();
+  if (input.sentAt && now.getTime() - input.sentAt.getTime() < SCANNER_WINDOW_MS) return 'scanner';
+  return 'direct';
+}
+
+export async function recordOpen(outboundId: string, request: { headers: Record<string, string | string[] | undefined>; ip?: string; method?: string }, now = new Date()) {
   if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(outboundId)) return;
   const o = await db().outboundEmail.findUnique({ where: { id: outboundId }, include: { campaign: true, enrollment: { select: { leadId: true } }, workspace: { select: { settings: true } } } });
   if (!o || o.status !== 'SENT' || !o.campaign.trackOpens || !readSettings(o.workspace.settings).trackingEnabled) return;
-  const attribution = { leadId: o.enrollment.leadId, emailAccountId: o.emailAccountId };
+  const via = classifyPixelRequest({ ...request, sentAt: o.sentAt, now });
+  const excluded = via === 'scanner' || via === 'apple_privacy_proxy';
   await db().$transaction(async tx => {
     await tx.outboundEmail.update({ where: { id: o.id }, data: {
       pixelRequestCount: { increment: 1 },
-      automatedPixelRequestCount: { increment: automated ? 1 : 0 },
+      automatedPixelRequestCount: { increment: excluded ? 1 : 0 },
+      privacyProxyPixelRequestCount: { increment: via === 'apple_privacy_proxy' ? 1 : 0 },
+      imageProxyPixelRequestCount: { increment: via === 'image_proxy' ? 1 : 0 },
     } });
-    if (automated) return;
-    await tx.emailEvent.upsert({ where: { dedupeKey: `OPENED:${o.id}` }, update: attribution, create: {
+    if (excluded) return;
+    // One estimated open per email. skipDuplicates keeps a concurrent duplicate from rolling back the counters above.
+    await tx.emailEvent.createMany({ skipDuplicates: true, data: [{
       workspaceId: o.workspaceId, type: 'OPENED', campaignId: o.campaignId, enrollmentId: o.enrollmentId,
-      outboundEmailId: o.id, ...attribution, dedupeKey: `OPENED:${o.id}`, metadata: { estimate: true },
-    } });
+      outboundEmailId: o.id, leadId: o.enrollment.leadId, emailAccountId: o.emailAccountId, dedupeKey: `OPENED:${o.id}`,
+      metadata: { estimate: true, via, occurredAfterSendMs: o.sentAt ? now.getTime() - o.sentAt.getTime() : null },
+      occurredAt: now,
+    }] });
   });
 }
 

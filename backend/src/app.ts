@@ -124,7 +124,7 @@ export function createApp(): Express {
 
   // ---------------- Optional tracking endpoints (only record when the campaign enabled tracking)
   app.get('/api/v1/public/t/o/:id.gif', async (req, res) => {
-    await ops.recordOpen(String(req.params.id), req.method === 'HEAD' || ops.isAutomatedTrackingRequest(req.headers)).catch(() => undefined);
+    await ops.recordOpen(String(req.params.id), { headers: req.headers, ip: req.ip, method: req.method }).catch(() => undefined);
     res.setHeader('cache-control', 'no-store, private');
     res.type('image/gif').send(ops.PIXEL);
   });

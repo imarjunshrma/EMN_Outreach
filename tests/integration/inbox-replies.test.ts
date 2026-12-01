@@ -51,13 +51,14 @@ describe('reply synchronization & stop rules', () => {
     expect((await agent.get(click).set('User-Agent', 'SecurityScanner')).headers.location).toBe(link.url);
     expect(await db().emailEvent.count({ where: { type: { in: ['OPENED', 'CLICKED'] } } })).toBe(0);
     for (let i = 0; i < 2; i++) {
-      expect((await agent.get(pixel)).status).toBe(200);
+      // A real mail client: requests without a user agent are now classified as automated.
+      expect((await agent.get(pixel).set('User-Agent', 'Thunderbird/115.0')).status).toBe(200);
       expect((await agent.get(click)).status).toBe(302);
     }
     const events = await db().emailEvent.findMany({ where: { type: { in: ['OPENED', 'CLICKED'] } } });
     expect(events).toHaveLength(2);
     for (const event of events) expect(event).toMatchObject({ workspaceId: s.workspaceId, campaignId, leadId: lead.id, emailAccountId: mailbox.id, outboundEmailId: outbound.id });
-    const totals = { rawPixels: 3, uniquePixels: 1, automatedPixels: 1, estimatedOpens: 1, rawClicks: 3, uniqueLinks: 1, automatedClicks: 1, estimatedClicks: 1 };
+    const totals = { rawPixels: 3, uniquePixels: 1, automatedPixels: 1, privacyProxyPixels: 0, scannerPixels: 1, imageProxyPixels: 0, filteredOpens: 2, estimatedOpens: 1, rawClicks: 3, uniqueLinks: 1, automatedClicks: 1, estimatedClicks: 1 };
     expect((await getLead(s.workspaceId, lead.id)).lifetimeTracking).toEqual(totals);
     expect((await getLead(s.workspaceId, lead.id)).events.filter(e => ['OPENED', 'CLICKED'].includes(e.type))).toHaveLength(2);
     expect((await campaignPerformance(s.workspaceId)).find(c => c.id === campaignId)).toMatchObject({ estimatedOpens: 1, estimatedClicks: 1, lifetimeTracking: totals });

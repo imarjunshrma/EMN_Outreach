@@ -1,9 +1,18 @@
 import { db, Prisma } from '../core/db.js';
 
+/**
+ * Open counts are estimates. rawPixels = every pixel request; automatedPixels = requests excluded as automated
+ * (scanners, prefetch and Apple privacy-proxy pre-fetches); filteredOpens = rawPixels - automatedPixels;
+ * estimatedOpens = unique emails with at least one non-excluded request (the "unique opens" figure).
+ */
 export interface TrackingTotals {
   rawPixels: number;
   uniquePixels: number;
   automatedPixels: number;
+  privacyProxyPixels: number;
+  scannerPixels: number;
+  imageProxyPixels: number;
+  filteredOpens: number;
   estimatedOpens: number;
   rawClicks: number;
   uniqueLinks: number;
@@ -12,7 +21,7 @@ export interface TrackingTotals {
 }
 
 export const emptyTracking: TrackingTotals = {
-  rawPixels: 0, uniquePixels: 0, automatedPixels: 0, estimatedOpens: 0,
+  rawPixels: 0, uniquePixels: 0, automatedPixels: 0, privacyProxyPixels: 0, scannerPixels: 0, imageProxyPixels: 0, filteredOpens: 0, estimatedOpens: 0,
   rawClicks: 0, uniqueLinks: 0, automatedClicks: 0, estimatedClicks: 0,
 };
 
@@ -32,6 +41,10 @@ export async function trackingTotals(workspaceId: string, scope: 'workspace' | '
       sum(o."pixelRequestCount") AS "rawPixels",
       count(*) FILTER (WHERE o."pixelRequestCount" > 0) AS "uniquePixels",
       sum(o."automatedPixelRequestCount") AS "automatedPixels",
+      sum(o."privacyProxyPixelRequestCount") AS "privacyProxyPixels",
+      sum(o."automatedPixelRequestCount" - o."privacyProxyPixelRequestCount") AS "scannerPixels",
+      sum(o."imageProxyPixelRequestCount") AS "imageProxyPixels",
+      sum(o."pixelRequestCount" - o."automatedPixelRequestCount") AS "filteredOpens",
       sum(engagement.opens) AS "estimatedOpens",
       sum(links.hits) AS "rawClicks",
       sum(links.unique_links) AS "uniqueLinks",

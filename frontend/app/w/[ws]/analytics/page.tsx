@@ -195,7 +195,7 @@ function SentList({ query }: { query: Record<string, string> }) {
               <td className="td whitespace-nowrap text-xs">{fmtDate(e.sentAt)}</td><td className="td text-sm">{e.toAddress}</td>
               <td className="td max-w-[18rem] truncate text-sm" title={e.subject ?? ''}>{e.subject || '(reply in thread)'}</td>
               <td className="td text-sm"><div className="max-w-[12rem] truncate" title={e.campaign}>{e.campaign}</div><div className="text-xs text-slate-500">Step {e.step}{e.variant ? ` · ${e.variant}` : ''} · {e.mailbox}</div></td>
-              <td className="td">{e.bounced ? <Badge color="red">bounced</Badge> : e.replied ? <Badge color="green">replied</Badge> : e.opened ? <Badge>opened</Badge> : <span className="text-xs text-slate-500">no reply yet</span>}</td>
+              <td className="td">{e.bounced ? <Badge color="red">bounced</Badge> : e.replied ? <Badge color="green">replied</Badge> : e.opened ? <Badge>estimated open</Badge> : <span className="text-xs text-slate-500">no reply yet</span>}</td>
               <td className="td whitespace-nowrap"><Button variant="secondary" size="sm" onClick={() => setOpen(e.id)}>View email</Button></td>
             </tr>)}
           </Table>
