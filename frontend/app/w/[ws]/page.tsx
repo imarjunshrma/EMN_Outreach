@@ -2,10 +2,13 @@
 
 import Link from 'next/link';
 import { AlertTriangle, ArrowRight, Plus, CheckCircle2, Circle, ClipboardCheck, Inbox, ListTodo, MailWarning, MessageSquareReply, Send, Sparkles } from 'lucide-react';
-import { Badge, Card, QueryView } from '@/components/ui';
+import { Suspense } from 'react';
+import { Badge, Card, Field, Input, Notice, QueryView, Select } from '@/components/ui';
 import { useWs, useWsQuery } from '@/lib/hooks';
-import { DailyChart } from '@/components/charts';
+import { qs } from '@/lib/api';
+import { Kpi, MultiPick, PRESETS, Trend, filterQs, isoDay, useReportFilters } from '@/components/report-filters';
 
+/* eslint-disable @typescript-eslint/no-explicit-any */
 interface Dash {
   sentToday: number; repliesToday: number; positiveOpen: number; reviewQueue: number; tasksDue: number; failedJobs24h: number; unreadConversations: number;
   accountsAttention: Array<{ id: string; emailAddress: string; status: string; statusReason: string | null }>;
@@ -15,10 +18,13 @@ interface Dash {
 
 function greeting() { const h = new Date().getHours(); return h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening'; }
 
-export default function Dashboard() {
+export default function DashboardPage() {
+  return <Suspense fallback={null}><Dashboard /></Suspense>;
+}
+
+function Dashboard() {
   const ws = useWs();
   const q = useWsQuery<Dash>('/dashboard', { refetchInterval: 60_000 });
-  const daily = useWsQuery<Array<{ day: string; sent: number; replied: number; bounced: number; leads: number }>>('/analytics/daily?days=14');
   const b = `/w/${ws}`;
   return (
     <QueryView q={q}>
@@ -73,6 +79,8 @@ export default function Dashboard() {
               </ol>
             </section>
 
+            <Performance />
+
             <div className="grid gap-6 lg:grid-cols-3">
               <div className="space-y-6 lg:col-span-2">
                 <Card title="Needs attention">
@@ -89,9 +97,6 @@ export default function Dashboard() {
                       ))}
                     </ul>
                   )}
-                </Card>
-                <Card title="Last 14 days" actions={<Link className="text-sm font-semibold text-brand-700 hover:underline" href={`${b}/analytics`}>Analytics</Link>}>
-                  <QueryView q={daily}>{(rows) => <DailyChart rows={rows} />}</QueryView>
                 </Card>
               </div>
               <div className="space-y-6">
@@ -122,5 +127,46 @@ export default function Dashboard() {
         );
       }}
     </QueryView>
+  );
+}
+
+/** Results for a chosen period, campaigns and mailboxes. Filters live in the URL, so a filtered dashboard can be bookmarked. */
+function Performance() {
+  const ws = useWs();
+  const { f, set, from, to, query } = useReportFilters('14');
+  const report = useWsQuery<any>(`/analytics/report${qs(query)}`);
+  const options = report.data?.options;
+  const active = f.campaignIds.length + f.mailboxIds.length;
+  const days = Math.round((to.getTime() - from.getTime()) / 86_400_000);
+  return (
+    <Card title="Performance" actions={<Link className="text-sm font-semibold text-brand-700 hover:underline" href={`/w/${ws}/analytics${filterQs(f)}`}>Full analytics with these filters</Link>}>
+      <div className="grid gap-3 md:grid-cols-3" data-testid="dashboard-filters">
+        <Field label="Period"><Select aria-label="Period" value={f.range} onChange={(e) => set({ range: e.target.value, ...(e.target.value === 'custom' && !f.from ? { from: isoDay(from), to: isoDay(new Date(to.getTime() - 1)) } : {}) })} options={PRESETS} /></Field>
+        <Field label="Campaigns"><MultiPick label="campaigns" all="All campaigns" options={(options?.campaigns ?? []).map((c: any) => ({ value: c.id, label: c.name }))} value={f.campaignIds} onChange={(v) => set({ campaignIds: v })} /></Field>
+        <Field label="Mailboxes"><MultiPick label="mailboxes" all="All mailboxes" options={(options?.mailboxes ?? []).map((m: any) => ({ value: m.id, label: m.emailAddress }))} value={f.mailboxIds} onChange={(v) => set({ mailboxIds: v })} /></Field>
+        {f.range === 'custom' && <>
+          <Field label="From"><Input type="date" value={f.from} max={f.to || undefined} onChange={(e) => set({ from: e.target.value })} /></Field>
+          <Field label="To"><Input type="date" value={f.to} min={f.from || undefined} onChange={(e) => set({ to: e.target.value })} /></Field>
+        </>}
+      </div>
+      <div className="mt-2 flex flex-wrap items-center gap-3 text-xs text-slate-500">
+        <span>{from.toLocaleDateString()}{days > 1 ? ` – ${new Date(to.getTime() - 1).toLocaleDateString()}` : ''}, compared with the previous {days === 1 ? 'day' : `${days} days`}</span>
+        {active > 0 && <button type="button" className="font-semibold text-brand-700 hover:underline" onClick={() => set({ campaignIds: [], mailboxIds: [] })}>Clear {active} filter{active > 1 ? 's' : ''}</button>}
+      </div>
+      <QueryView q={report}>
+        {(r) => (
+          <div className="mt-4 space-y-4">
+            <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+              <Kpi label="Emails sent" c={r.comparison.sent} />
+              <Kpi label="Replies" c={r.comparison.replies} rate={r.summary.replyRatePct} ratePts={r.comparison.replyRatePts} />
+              <Kpi label="Positive replies" c={r.comparison.positiveReplies} rate={r.summary.positiveReplyRatePct} />
+              <Kpi label="Hard bounces" c={r.comparison.bounces} rate={r.summary.bounceRatePct} ratePts={r.comparison.bounceRatePts} lowerIsBetter />
+            </div>
+            {r.summary.bounceRatePct !== null && r.summary.bounceRatePct > 3 && <Notice kind="warning">Bounce rate is {r.summary.bounceRatePct}%. Above about 3% puts your mailboxes at risk: verify emails before sending.</Notice>}
+            <Trend rows={r.series} />
+          </div>
+        )}
+      </QueryView>
+    </Card>
   );
 }

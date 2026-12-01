@@ -12,7 +12,7 @@ export function useWs(): string {
 }
 
 /** GET a workspace-relative path: useWsQuery('/leads?x=1') → /w/<ws>/leads?x=1 */
-export function useWsQuery<T>(path: string | null, opts: { refetchInterval?: number; enabled?: boolean } = {}) {
+export function useWsQuery<T>(path: string | null, opts: { refetchInterval?: number | false; enabled?: boolean } = {}) {
   const ws = useWs();
   return useQuery<T>({
     queryKey: ['ws', ws, path],

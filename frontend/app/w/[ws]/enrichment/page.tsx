@@ -22,7 +22,7 @@ export default function Enrichment() {
   const [csvFile, setCsvFile] = useState<File | null>(null);
   const [csvColumn, setCsvColumn] = useState('');
   const [csvHasHeader, setCsvHasHeader] = useState(true);
-  const batches = useWsQuery<any>('/email-verification/batches?page=1&pageSize=10');
+  const batches = useWsQuery<any>('/email-verification/batches?page=1&pageSize=10', { refetchInterval: 5000 });
   const datasets = useWsQuery<any>('/email-verification/datasets');
   const verificationResult = useWsQuery<any>(verification?.id ? `/email-verification/${verification.id}` : null, { refetchInterval: 2000 });
   const verify = useWsMutation(() => ({ path: '/email-verification/verify', body: { email: verifyEmail } }), { onSuccess: (r: any) => setVerification(r) });
@@ -82,8 +82,8 @@ export default function Enrichment() {
             </div>
             <h3 className="mb-2 text-sm font-semibold">Recent verification batches</h3>
             <QueryView q={batches} isEmpty={(d) => (d.data ?? []).length === 0} empty={<Empty title="No verification batches yet" />}>
-              {(result: any) => <Table head={['Created', 'Status', 'Progress', 'Batch']}>
-                {(result.data ?? []).map((b: any) => <tr key={b.id}><td className="td">{new Date(b.createdAt).toLocaleString()}</td><td className="td"><Badge>{b.status}</Badge></td><td className="td">{b.processed}/{b.total}</td><td className="td"><Link className="underline" href={`/w/${ws}/enrichment/batches/${b.id}`}>View</Link></td></tr>)}
+              {(result: any) => <Table head={['Created', 'Source', 'Status', 'Progress', 'Batch']}>
+                {(result.data ?? []).map((b: any) => <tr key={b.id}><td className="td">{new Date(b.createdAt).toLocaleString()}</td><td className="td text-xs">{b.fileName ?? 'Pasted list'}</td><td className="td"><Badge>{b.status}</Badge></td><td className="td"><div className="flex items-center gap-2"><div className="h-2 w-24 overflow-hidden rounded bg-slate-200"><div className="h-full bg-brand-600" style={{ width: `${b.total ? Math.min(100, Math.round((b.processed / b.total) * 100)) : 100}%` }} /></div><span className="text-xs">{b.processed}/{b.total}</span></div></td><td className="td"><Link className="underline" href={`/w/${ws}/enrichment/batches/${b.id}`}>View</Link></td></tr>)}
               </Table>}
             </QueryView>
           </div>

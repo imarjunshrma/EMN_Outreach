@@ -1,3 +1,4 @@
+import type { Response } from 'express';
 import { readFile } from './leads.js';
 import * as sheets from '../services/uploaded-email-sequences.js';
 import { blockBrowserE2eDelivery } from '../core/browser-e2e-safety.js';
@@ -10,6 +11,8 @@ import { db } from '../core/db.js';
 import { BadRequest, NotFound } from '../core/errors.js';
 import * as engine from '../services/engine.js';
 import * as accounts from '../services/accounts.js';
+import * as mailboxImport from '../services/mailbox-import.js';
+import * as domainImport from '../services/domain-import.js';
 import * as inbox from '../services/inbox.js';
 import * as analytics from '../services/analytics.js';
 import * as ops from '../services/ops.js';
@@ -106,6 +109,22 @@ route({ method: 'get', path: '/w/:workspaceId/email-accounts', tag: 'Mailboxes',
 route({ method: 'post', path: '/w/:workspaceId/email-accounts/oauth/:provider', tag: 'Mailboxes', summary: 'Start Google / Microsoft OAuth (returns the consent URL)', auth: 'workspace', role: 'ADMIN', status: 200, body: z.object({ loginHint: z.string().email().optional() }),
   handler: (c) => accounts.oauthStart(c.workspaceId, c.params.provider === 'google' ? 'GMAIL' : c.params.provider === 'microsoft' ? 'MICROSOFT' : (() => { throw NotFound('Provider'); })(), c.actor, c.body.loginHint) });
 route({ method: 'post', path: '/w/:workspaceId/email-accounts/smtp', tag: 'Mailboxes', summary: 'Connect an SMTP/IMAP mailbox (only where the provider permits it)', auth: 'workspace', role: 'ADMIN', body: accounts.SmtpConnectSchema, handler: (c) => accounts.connectSmtp(c.workspaceId, c.body, c.actor) });
+const PresetSchema = z.enum(['hostinger', 'custom']).default('hostinger');
+const FormatSchema = z.enum(['xlsx', 'csv']).default('xlsx');
+const sendSample = (res: Response, f: { filename: string; contentType: string; body: Buffer | string }) => {
+  res.setHeader('content-type', f.contentType); res.setHeader('content-disposition', `attachment; filename="${f.filename}"`); res.send(f.body);
+};
+route({ method: 'get', path: '/w/:workspaceId/email-accounts/import/template', tag: 'Mailboxes', summary: 'Sample sheet (Excel or CSV) for bulk mailbox import', auth: 'workspace', role: 'ADMIN', raw: true, query: z.object({ preset: PresetSchema, format: FormatSchema }),
+  handler: async (c) => sendSample(c.res, await mailboxImport.sampleSheet(c.query.preset, c.query.format)) });
+route({ method: 'post', path: '/w/:workspaceId/email-accounts/import', tag: 'Mailboxes', summary: 'Connect many SMTP/IMAP mailboxes from a CSV or Excel sheet', auth: 'workspace', role: 'ADMIN', status: 202, rateLimit: { limit: 20, windowSec: 3600, key: 'workspace' },
+  handler: async (c) => {
+    const file = await readFile(c.req, c.res);
+    const preset = PresetSchema.safeParse(c.req.body?.preset || undefined);
+    if (!preset.success) throw BadRequest('VALIDATION_FAILED', 'Choose Hostinger or Other provider.');
+    return mailboxImport.startMailboxImport(c.workspaceId, file, preset.data, c.actor);
+  } });
+route({ method: 'get', path: '/w/:workspaceId/email-accounts/import/:importId', tag: 'Mailboxes', summary: 'Progress and per-row results of a mailbox import', auth: 'workspace', role: 'ADMIN',
+  handler: (c) => mailboxImport.importStatus(c.workspaceId, c.params.importId) });
 route({ method: 'patch', path: '/w/:workspaceId/email-accounts/:id', tag: 'Mailboxes', summary: 'Sender identity, limits and sending window', auth: 'workspace', role: 'ADMIN', body: accounts.AccountUpdateSchema, handler: (c) => accounts.updateAccount(c.workspaceId, c.params.id, c.body, c.actor) });
 route({ method: 'post', path: '/w/:workspaceId/email-accounts/:id/test', tag: 'Mailboxes', summary: 'Test mailbox connection', auth: 'workspace', role: 'ADMIN', status: 200, handler: (c) => accounts.testAccount(c.workspaceId, c.params.id) });
 route({ method: 'post', path: '/w/:workspaceId/email-accounts/:id/delivery-diagnostic', tag: 'Mailboxes', summary: 'Send one clearly labeled diagnostic message from an authorized mailbox to itself', auth: 'workspace', role: 'ADMIN', status: 200, rateLimit: { limit: 1, windowSec: 900, key: 'workspace' }, handler: (c) => accounts.sendMailboxDiagnostic(c.workspaceId, c.params.id, c.actor) });
@@ -117,6 +136,10 @@ route({ method: 'delete', path: '/w/:workspaceId/email-accounts/:id', tag: 'Mail
 // ---------------------------------------------------------------- domains
 route({ method: 'get', path: '/w/:workspaceId/domains', tag: 'Deliverability', summary: 'Sending domains with latest SPF/DKIM/DMARC/MX status', auth: 'workspace', role: 'VIEWER', handler: (c) => ops.listDomains(c.workspaceId) });
 route({ method: 'post', path: '/w/:workspaceId/domains', tag: 'Deliverability', summary: 'Add a domain (queues a DNS check)', auth: 'workspace', role: 'ADMIN', body: z.object({ name: z.string().min(3).max(253), dkimSelectors: z.array(z.string().regex(/^[a-z0-9._-]+$/i)).max(10).optional() }), handler: (c) => ops.addDomain(c.workspaceId, c.body.name, c.body.dkimSelectors, c.actor) });
+route({ method: 'get', path: '/w/:workspaceId/domains/import/template', tag: 'Deliverability', summary: 'Sample sheet (Excel or CSV) for bulk domain import', auth: 'workspace', role: 'ADMIN', raw: true, query: z.object({ format: FormatSchema }),
+  handler: async (c) => sendSample(c.res, await domainImport.domainSampleSheet(c.query.format)) });
+route({ method: 'post', path: '/w/:workspaceId/domains/import', tag: 'Deliverability', summary: 'Add many domains from a CSV or Excel sheet (queues a DNS check for each)', auth: 'workspace', role: 'ADMIN', status: 200, rateLimit: { limit: 20, windowSec: 3600, key: 'workspace' },
+  handler: async (c) => domainImport.importDomains(c.workspaceId, await readFile(c.req, c.res), c.actor) });
 route({ method: 'get', path: '/w/:workspaceId/domains/:id', tag: 'Deliverability', summary: 'Domain check history and guidance', auth: 'workspace', role: 'VIEWER', handler: (c) => ops.getDomain(c.workspaceId, c.params.id) });
 route({ method: 'post', path: '/w/:workspaceId/domains/:id/check', tag: 'Deliverability', summary: 'Run a DNS check now', auth: 'workspace', role: 'MEMBER', status: 200, rateLimit: { limit: 30, windowSec: 600, key: 'workspace' }, handler: (c) => ops.runDomainCheck(c.workspaceId, c.params.id) });
 route({ method: 'delete', path: '/w/:workspaceId/domains/:id', tag: 'Deliverability', summary: 'Remove a domain', auth: 'workspace', role: 'ADMIN', handler: async (c) => { await ops.deleteDomain(c.workspaceId, c.params.id, c.actor); return { ok: true }; } });

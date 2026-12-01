@@ -13,6 +13,7 @@ import { useWs, useWsMutation, useWsQuery } from '@/lib/hooks';
 import { fmtDate, fullName } from '@/lib/format';
 import { Badge, Button, Card, Checkbox, ConfirmButton, Empty, Field, Input, Notice, PageHeader, Pagination, QueryView, Select, Table, Tabs, Textarea, TimezoneSelect } from '@/components/ui';
 import { ReviewPanel } from '@/components/review-panel';
+import { SentEmailModal } from '@/components/sent-email-modal';
 import { CampaignAiPanel, VersionsPanel, PreviewPanel } from '@/components/personalization';
 import { GeneratePanel } from '@/components/ai/generate-panel';
 import { useAiOwner } from '@/components/ai/hooks';
@@ -330,6 +331,7 @@ function MyAiGenerate({ campaignId }: { campaignId: string }) {
 function SendLog({ id }: { id: string }) {
   const [status, setStatus] = useState('');
   const [page, setPage] = useState(1);
+  const [open, setOpen] = useState<string | null>(null);
   const q = useWsQuery<Paged<any>>(`/outbound${qs({ campaignId: id, status, page, pageSize: 50 })}`, { refetchInterval: 20_000 });
   return (
     <>
@@ -337,13 +339,14 @@ function SendLog({ id }: { id: string }) {
       <QueryView q={q} isEmpty={(d) => d.total === 0} empty={<Empty title="Nothing sent yet" />}>
         {(d) => (
           <div className="card p-2">
-            <Table head={['To', 'Step / variant', 'Status', 'Subject', 'Scheduled', 'Sent', 'Attempts', 'Last error']}>
-              {d.data.map((o: any) => <tr key={o.id}><td className="td text-sm">{o.toAddress}</td><td className="td">{o.step.order} / {o.variant.label}</td><td className="td"><Badge>{o.status}</Badge>{o.factCheckStatus !== 'NOT_REQUIRED' && <div><Badge>{o.factCheckStatus}</Badge></div>}</td><td className="td max-w-xs truncate text-sm">{o.subject}</td><td className="td text-xs">{fmtDate(o.scheduledFor)}</td><td className="td text-xs">{fmtDate(o.sentAt)}</td><td className="td">{o.attempts}</td><td className="td max-w-xs text-xs text-red-700">{o.lastError}</td></tr>)}
+            <Table head={['To', 'Step / variant', 'Status', 'Subject', 'Scheduled', 'Sent', 'Attempts', 'Last error', '']}>
+              {d.data.map((o: any) => <tr key={o.id}><td className="td text-sm">{o.toAddress}</td><td className="td">{o.step.order} / {o.variant.label}</td><td className="td"><Badge>{o.status}</Badge>{o.factCheckStatus !== 'NOT_REQUIRED' && <div><Badge>{o.factCheckStatus}</Badge></div>}</td><td className="td max-w-xs truncate text-sm">{o.subject}</td><td className="td text-xs">{fmtDate(o.scheduledFor)}</td><td className="td text-xs">{fmtDate(o.sentAt)}</td><td className="td">{o.attempts}</td><td className="td max-w-xs text-xs text-red-700">{o.lastError}</td><td className="td"><Button variant="secondary" onClick={() => setOpen(o.id)}>View email</Button></td></tr>)}
             </Table>
             <Pagination page={d.page} totalPages={d.totalPages} total={d.total} onPage={setPage} />
           </div>
         )}
       </QueryView>
+      {open && <SentEmailModal id={open} onClose={() => setOpen(null)} />}
     </>
   );
 }

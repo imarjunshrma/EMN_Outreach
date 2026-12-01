@@ -51,26 +51,27 @@ route({ method: 'post', path: '/w/:workspaceId/enrichment/verify-bulk', tag: 'En
     ]);
     if (leads.length !== new Set(c.body.leadIds).size) throw NotFound('Lead');
     const settings = readSettings(ws.settings);
-    let queued = 0;
     if (settings.emailVerificationMode === 'external') {
       const providers = [...new Set([...settings.verifierOrder, ...(settings.verifierProvider === 'none' ? [] : [settings.verifierProvider])])];
       let configured = false;
       for (const provider of providers) if (await getSecret(c.workspaceId, provider)) { configured = true; break; }
       if (!configured) throw new AppError('PROVIDER_NOT_CONFIGURED', 'External mode is selected, but no verifier API key is configured. Add one under Settings → Integrations, or switch to Custom Verification.', 400);
-      queued = leads.length;
       for (const l of leads) await enqueue(QUEUES.verify, 'verify.lead', { workspaceId: c.workspaceId, leadId: l.id, force: c.body.force, freshDays: settings.verificationFreshnessDays }, { jobId: `verify-${l.id}-${c.body.force ? 'retry' : 'normal'}-${Math.floor(Date.now() / 600_000)}`, attempts: 3, backoff: { type: 'exponential', delay: 30_000 } });
-    } else {
-      for (let i = 0; i < leads.length; i += 20) {
-        await Promise.all(leads.slice(i, i + 20).map(async (l) => {
-          const v = await firstParty.createVerification(c.workspaceId, l.emailNormalized, { leadId: l.id, force: c.body.force });
-          if (!v.cached) {
-            await enqueue(QUEUES.verify, 'verify.address', { workspaceId: c.workspaceId, verificationId: v.id }, { jobId: `fpv-${v.id}`, attempts: 4, backoff: { type: 'emnVerify' } });
-            queued++;
-          }
-        }));
-      }
+      return { queued: leads.length, mode: 'external' as const };
     }
-    return { queued, mode: settings.emailVerificationMode === 'external' ? 'external' : 'custom' };
+    // Custom mode: group the selection into a batch so the user can follow progress on the batch page.
+    const batch = await db().emailVerificationBatch.create({ data: { workspaceId: c.workspaceId, createdBy: c.userId, total: leads.length, status: 'PROCESSING', fileName: `Leads selection (${leads.length})` } });
+    const rows: Awaited<ReturnType<typeof firstParty.createVerification>>[] = [];
+    for (let i = 0; i < leads.length; i += 20) {
+      rows.push(...await Promise.all(leads.slice(i, i + 20).map((l) => firstParty.createVerification(c.workspaceId, l.emailNormalized, { batchId: batch.id, leadId: l.id, force: c.body.force }))));
+    }
+    const cached = rows.filter((v) => v.cached).length;
+    const queued = rows.length - cached;
+    const done = cached >= leads.length;
+    await db().emailVerificationBatch.update({ where: { id: batch.id }, data: { processed: cached, status: done ? 'COMPLETED' : 'PROCESSING', ...(done ? { completedAt: new Date() } : {}) } });
+    for (const v of rows) if (!v.cached) await enqueue(QUEUES.verify, 'verify.address', { workspaceId: c.workspaceId, verificationId: v.id }, { jobId: `fpv-${v.id}`, attempts: 4, backoff: { type: 'emnVerify' } });
+    await audit(c.workspaceId, c.actor, 'email_verification.batch_queued', { type: 'verification_batch', id: batch.id }, { source: 'leads', total: leads.length, queued, cached });
+    return { queued, cached, total: leads.length, batchId: batch.id, mode: 'custom' as const };
   } });
 route({ method: 'post', path: '/w/:workspaceId/enrichment/find-email', tag: 'Enrichment', summary: 'Email discovery waterfall (name + company domain)', auth: 'workspace', role: 'MEMBER', status: 200, rateLimit: { limit: 300, windowSec: 3600, key: 'workspace' }, body: enrichment.FindSchema, handler: (c) => enrichment.findEmail(c.workspaceId, c.body, c.actor) });
 route({ method: 'get', path: '/w/:workspaceId/enrichment/stats', tag: 'Enrichment', summary: 'Provider comparison: checks, definitive rate, credits', auth: 'workspace', role: 'VIEWER', query: z.object({ days: z.coerce.number().int().min(1).max(365).default(90) }), handler: (c) => enrichment.enrichmentStats(c.workspaceId, c.query.days) });
@@ -127,8 +128,22 @@ route({ method: 'get', path: '/w/:workspaceId/email-verification/batches', tag: 
 route({ method: 'get', path: '/w/:workspaceId/email-verification/batches/:id', tag: 'Enrichment', summary: 'Get tenant-scoped paginated verification batch results', auth: 'workspace', role: 'VIEWER', query: z.object({ page: z.coerce.number().int().min(1).default(1), pageSize: z.coerce.number().int().min(1).max(500).default(100) }), handler: async (c) => {
   const batch = await db().emailVerificationBatch.findFirst({ where: { id: c.params.id, workspaceId: c.workspaceId }, select: { id: true, workspaceId: true, createdBy: true, status: true, total: true, processed: true, createdAt: true, completedAt: true, fileName: true, fileSizeBytes: true, emailColumn: true, hasHeader: true, csvHeaders: true, error: true } });
   if (!batch) throw NotFound('Verification batch');
-  const [verifications, total] = await Promise.all([db().emailVerification.findMany({ where: { batchId: batch.id, workspaceId: c.workspaceId }, orderBy: { email: 'asc' }, skip: (c.query.page - 1) * c.query.pageSize, take: c.query.pageSize }), db().emailVerification.count({ where: { batchId: batch.id, workspaceId: c.workspaceId } })]);
-  return { ...batch, fileSizeBytes: batch.fileSizeBytes == null ? null : Number(batch.fileSizeBytes), verifications, resultCount: total, page: c.query.page, pageSize: c.query.pageSize };
+  const scope = { batchId: batch.id, workspaceId: c.workspaceId };
+  const PENDING = ['queued', 'processing', 'failed', 'cancelled'];
+  const [verifications, total, byState, byResult, senderBlocked] = await Promise.all([
+    db().emailVerification.findMany({ where: scope, orderBy: { email: 'asc' }, skip: (c.query.page - 1) * c.query.pageSize, take: c.query.pageSize }),
+    db().emailVerification.count({ where: scope }),
+    db().emailVerification.groupBy({ by: ['rawResult'], where: { ...scope, rawResult: { in: PENDING } }, _count: { _all: true } }),
+    db().emailVerification.groupBy({ by: ['result'], where: { ...scope, rawResult: { notIn: PENDING } }, _count: { _all: true } }),
+    db().emailVerification.count({ where: { ...scope, details: { path: ['smtp', 'reason'], equals: firstParty.SENDER_IP_BLOCKED_REASON } } }),
+  ]);
+  const state = Object.fromEntries(byState.map((r) => [r.rawResult, r._count._all])) as Record<string, number>;
+  const summary = {
+    queued: state.queued ?? 0, processing: state.processing ?? 0, failed: state.failed ?? 0, cancelled: state.cancelled ?? 0,
+    results: Object.fromEntries(byResult.map((r) => [r.result, r._count._all])) as Record<string, number>,
+    senderBlocked,
+  };
+  return { ...batch, fileSizeBytes: batch.fileSizeBytes == null ? null : Number(batch.fileSizeBytes), verifications, resultCount: total, summary, page: c.query.page, pageSize: c.query.pageSize };
 } });
 
 route({ method: 'get', path: '/w/:workspaceId/email-verification/batches/:id/export.csv', tag: 'Enrichment', summary: 'Stream a tenant-scoped CSV export with verification columns and spreadsheet formula protection', auth: 'workspace', role: 'VIEWER', raw: true, handler: async (c) => verificationCsv.streamVerificationBatchCsv(c.workspaceId, c.params.id, c.res) });

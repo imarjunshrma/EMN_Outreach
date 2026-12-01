@@ -38,8 +38,9 @@ export async function createVerification(workspaceId: string, email: string, opt
     });
     const currentCached = cached && (cached.details as { datasetVersion?: string } | null)?.datasetVersion === dictionaries.datasetVersion ? cached : null;
     if (currentCached && !opts.batchId && !opts.force) return { id: currentCached.id, status: currentCached.result, cached: true, details: currentCached.details };
-    if (currentCached && opts.batchId) {
-      const copy = await tx.emailVerification.create({ data: { workspaceId, batchId: opts.batchId, email: normalized, provider: 'first-party-dns', result: currentCached.result, rawResult: currentCached.rawResult, details: currentCached.details as Prisma.InputJsonValue, expiresAt: currentCached.expiresAt } });
+    // A forced re-check ("Retry verification") must run a fresh probe, so it never copies a cached result into the batch.
+    if (currentCached && opts.batchId && !opts.force) {
+      const copy = await tx.emailVerification.create({ data: { workspaceId, batchId: opts.batchId, email: normalized, provider: 'first-party-dns', result: currentCached.result, rawResult: currentCached.rawResult, details: currentCached.details as Prisma.InputJsonValue, expiresAt: currentCached.expiresAt, ...(opts.leadId ? { leadId: opts.leadId } : {}) } });
       return { id: copy.id, status: copy.result, cached: true, details: copy.details };
     }
     const row = await tx.emailVerification.create({ data: {
@@ -49,6 +50,13 @@ export async function createVerification(workspaceId: string, email: string, opt
     } });
     return { id: row.id, status: row.result, cached: false, details: row.details };
   });
+}
+
+export const SENDER_IP_BLOCKED_REASON = 'The recipient server refused the verification server itself because its IP address is on a blocklist (for example Spamhaus PBL, which lists home and dynamic IPs). This says nothing about the mailbox. Run the worker from a server with a clean static IP, reverse DNS and outbound port 25.';
+
+/** True when a 5xx SMTP reply rejects the probing server's IP (blocklist/reputation), not the recipient address. */
+export function isSenderIpBlocked(response?: string): boolean {
+  return !!response && /spamhaus|blocked using|block ?list|black ?list|dynamic reputation|listed by pbl|client host .* (?:blocked|rejected)|poor reputation|sender ip|ip .*(?:blocked|listed)/i.test(response);
 }
 
 /** The uploaded CSV row kept with each result, so exports can return the customer's own columns. Never dropped. */
@@ -95,7 +103,9 @@ export async function processFirstPartyVerification(workspaceId: string, verific
       const controlAddress = env.EMAIL_VERIFY_CATCH_ALL_ENABLED ? `emn-control-${randomUUID().replace(/-/g, '').slice(0, 20)}@${result.domain}` : undefined;
       const probed = await probeRecipientSmtp({ email: result.normalizedEmail, domain: result.domain, mx }, { enabled: true, mailFrom, timeoutMs: env.EMAIL_VERIFY_SMTP_TIMEOUT_MS, controlEmail: controlAddress });
       const { control, ...target } = probed;
-      result.smtp = target;
+      result.smtp = target.classification === 'POLICY_REJECTION' && isSenderIpBlocked(target.response)
+        ? { ...target, reason: SENDER_IP_BLOCKED_REASON }
+        : target;
       if (controlAddress && target.classification === 'ACCEPTED_BUT_UNCONFIRMED') {
         controlResult = control ?? { classification: 'INCONCLUSIVE', durationMs: 0, reason: 'The server ended the session before the control recipient was checked' };
         const c = controlResult.classification;

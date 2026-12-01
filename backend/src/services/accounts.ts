@@ -28,10 +28,14 @@ export const AccountWindowSchema = SendingWindowSchema.extend({ enabled: z.boole
 // the service boundary; API callers receive only the mailbox's public metadata.
 function publicAccount<T extends { connectionConfig: unknown }>(account: T) {
   const { connectionConfig: _privateConfig, ...safe } = account;
-  const config = _privateConfig as { connectionHealth?: unknown; readiness?: unknown } | null;
+  const config = _privateConfig as { connectionHealth?: unknown; readiness?: unknown; appendToSent?: boolean; sentFolder?: string; sentCopyError?: unknown } | null;
   const connectionHealth = config?.connectionHealth ?? null;
   const readiness = config?.readiness ?? null;
-  return { ...safe, connectionHealth, readiness };
+  // SMTP/IMAP only: whether a copy of each sent email is saved to the mailbox's Sent folder.
+  const sentCopy = (safe as { provider?: string }).provider === 'SMTP_IMAP'
+    ? { enabled: config?.appendToSent === true, folder: config?.sentFolder && config.sentFolder !== 'Sent' ? config.sentFolder : null, lastError: config?.sentCopyError ?? null }
+    : null;
+  return { ...safe, connectionHealth, readiness, sentCopy };
 }
 
 function redirectUri(provider: OAuthProvider) {
@@ -101,7 +105,8 @@ export const SmtpConnectSchema = z.object({
   smtpUsername: z.string().min(1).optional(),
   imapUsername: z.string().min(1).optional(),
   sentFolder: z.string().default('Sent'),
-  appendToSent: z.boolean().default(false),
+  // Most SMTP servers do not keep sent mail; save a copy by default so users can see what went out.
+  appendToSent: z.boolean().default(true),
 }).refine((v) => (v.smtpUsername || v.username) && (v.imapUsername || v.username) && (v.smtpPassword || v.password) && (v.imapPassword || v.password), { message: 'SMTP and IMAP each require a username and password (or provide shared credentials)' });
 
 export async function connectSmtp(workspaceId: string, input: z.infer<typeof SmtpConnectSchema>, actor: Actor) {
@@ -259,6 +264,8 @@ export const AccountUpdateSchema = z.object({
   dailySendLimit: z.number().int().min(1).max(2000).optional(),
   minSecondsBetweenSends: z.number().int().min(30).max(3600).optional(),
   sendingWindow: AccountWindowSchema.optional(),
+  /** SMTP/IMAP: save a copy of each sent email to the Sent folder. Blank folder = detect it on the server. */
+  sentCopy: z.object({ enabled: z.boolean(), folder: z.string().trim().max(200).nullable().optional() }).optional(),
   readiness: z.object({ enabled: z.boolean(), initialDailyCap: z.number().int().min(1).max(500).default(5), dailyIncrease: z.number().int().min(1).max(500).default(5), reviewIntervalDays: z.number().int().min(3).max(30).default(7), approvedDailyCap: z.number().int().min(1).max(2000).optional() }).optional(),
 });
 
@@ -272,9 +279,16 @@ export async function updateAccount(workspaceId: string, id: string, input: z.in
   if (nextWindow?.maxSecondsBetweenSends != null && nextWindow.maxSecondsBetweenSends < (input.minSecondsBetweenSends ?? a.minSecondsBetweenSends)) {
     throw new AppError('VALIDATION_FAILED', 'Maximum send gap must be at least the minimum gap.', 400);
   }
-  const { readiness, ...fields } = input;
+  const { readiness, sentCopy, ...fields } = input;
   const config = (a.connectionConfig ?? {}) as Record<string, unknown>;
   let connectionConfig: Prisma.InputJsonValue | undefined;
+  if (sentCopy) {
+    if (a.provider !== 'SMTP_IMAP') throw new AppError('VALIDATION_FAILED', 'Gmail and Outlook save sent mail automatically.', 400);
+    config.appendToSent = sentCopy.enabled;
+    config.sentFolder = sentCopy.folder?.trim() || 'Sent';
+    delete config.sentCopyError;
+    connectionConfig = config as Prisma.InputJsonValue;
+  }
   if (readiness) {
     const previous = config.readiness as { enabled?: boolean; currentDailyCap?: number; startedAt?: string; lastProgressAt?: string | null; lastReviewedAt?: string | null } | undefined;
     const enabling = readiness.enabled && !previous?.enabled;

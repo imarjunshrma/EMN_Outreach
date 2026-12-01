@@ -1,6 +1,7 @@
 import { route } from '../http/router.js';
 import * as insights from '../services/insights.js';
 import * as inbox from '../services/inbox.js';
+import * as analyticsReport from '../services/analytics-report.js';
 
 const csv = (name: string, fn: (ws: string) => Promise<string>) => async (c: { workspaceId: string; res: import('express').Response }) => {
   const body = await fn(c.workspaceId);
@@ -10,6 +11,13 @@ const csv = (name: string, fn: (ws: string) => Promise<string>) => async (c: { w
 route({ method: 'get', path: '/w/:workspaceId/crm/forecast', tag: 'CRM', summary: 'Weighted pipeline forecast, expected close by month, won revenue by month, win rate', auth: 'workspace', role: 'VIEWER', handler: (c) => insights.forecast(c.workspaceId) });
 route({ method: 'get', path: '/w/:workspaceId/crm/opportunities/export', tag: 'CRM', summary: 'Export opportunities as CSV', auth: 'workspace', role: 'MEMBER', raw: true, handler: csv('opportunities', insights.exportOpportunitiesCsv) });
 route({ method: 'get', path: '/w/:workspaceId/analytics/campaigns/export', tag: 'Analytics', summary: 'Export campaign performance as CSV', auth: 'workspace', role: 'MEMBER', raw: true, handler: csv('campaign-performance', insights.exportCampaignsCsv) });
+
+route({ method: 'get', path: '/w/:workspaceId/analytics/report', tag: 'Analytics', summary: 'Filterable performance report with previous-period comparison and breakdowns', auth: 'workspace', role: 'VIEWER', query: analyticsReport.ReportQuerySchema, handler: (c) => analyticsReport.report(c.workspaceId, c.query) });
+route({ method: 'get', path: '/w/:workspaceId/analytics/sent', tag: 'Analytics', summary: 'Sent emails with outcomes, filterable and searchable', auth: 'workspace', role: 'VIEWER', query: analyticsReport.SentListQuerySchema, handler: (c) => analyticsReport.sentEmails(c.workspaceId, c.query) });
+route({ method: 'get', path: '/w/:workspaceId/analytics/sent/export', tag: 'Analytics', summary: 'Export filtered sent emails as CSV', auth: 'workspace', role: 'MEMBER', raw: true, query: analyticsReport.SentListQuerySchema, handler: async (c) => {
+  const body = await analyticsReport.sentEmailsCsv(c.workspaceId, c.query);
+  c.res.setHeader('content-type', 'text/csv; charset=utf-8'); c.res.setHeader('content-disposition', 'attachment; filename="sent-emails.csv"'); c.res.send(body);
+} });
 
 route({ method: 'get', path: '/w/:workspaceId/saved-filters', tag: 'Saved filters', summary: 'My saved filters plus shared ones', auth: 'workspace', role: 'VIEWER', handler: (c) => insights.listSavedFilters(c.workspaceId, c.userId, typeof c.req.query.entity === 'string' ? c.req.query.entity : undefined) });
 route({ method: 'post', path: '/w/:workspaceId/saved-filters', tag: 'Saved filters', summary: 'Save a filter (optionally shared with the workspace)', auth: 'workspace', role: 'VIEWER', body: insights.SavedFilterSchema, handler: (c) => insights.createSavedFilter(c.workspaceId, c.userId, c.body) });

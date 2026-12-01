@@ -4,7 +4,7 @@ import { TrackingTotals } from '@/components/tracking-totals';
 
 import Link from 'next/link';
 import { useParams, useSearchParams } from 'next/navigation';
-import { Suspense, useState } from 'react';
+import { Suspense, useEffect, useState } from 'react';
 import { GeneratePanel } from '@/components/ai/generate-panel';
 import { useAiOwner } from '@/components/ai/hooks';
 import { useWs, useWsMutation, useWsQuery } from '@/lib/hooks';
@@ -26,7 +26,14 @@ function LeadDetailInner() {
   const [note, setNote] = useState('');
   const research = useWsMutation<boolean>((refresh) => ({ path: `/leads/${id}/research`, body: { thenScore: true, refresh, campaignId: params.get('campaign') ?? undefined } }), { success: 'Research queued (results appear in a minute)' });
   const score = useWsMutation(() => ({ path: `/leads/${id}/score`, body: {} }), { success: (r: any) => `Score ${r.score} (${r.qualified ? 'qualified' : 'not qualified'})` });
-  const verify = useWsMutation(() => ({ path: `/leads/${id}/verify-waterfall`, body: { force: true } }), { success: (r: any) => r?.queued ? `Custom verification queued. The lead will refresh after processing.` : `Verification: ${r?.result ?? 'done'}${r?.steps?.length ? ` (${r.steps.map((s: any) => s.provider).join(' → ')})` : ''}`, onSuccess: (r: any) => { if (r?.queued) window.setTimeout(() => { void q.refetch(); }, 7000); } });
+  // Custom checks run in the worker: track the queued check until it finishes, then refresh the lead.
+  const [pendingCheck, setPendingCheck] = useState<string | null>(null);
+  const verify = useWsMutation(() => ({ path: `/leads/${id}/verify-waterfall`, body: { force: true } }), { success: (r: any) => r?.queued ? 'Verification started. Progress is shown next to the button.' : `Verification: ${r?.result ?? 'done'}${r?.steps?.length ? ` (${r.steps.map((s: any) => s.provider).join(' → ')})` : ''}`, onSuccess: (r: any) => { if (r?.queued && r.verificationId) setPendingCheck(r.verificationId); } });
+  const pending = useWsQuery<any>(pendingCheck ? `/email-verification/${pendingCheck}` : null, { refetchInterval: 2000 });
+  const pendingState: string | undefined = pending.data?.details?.state;
+  useEffect(() => {
+    if (pendingState === 'COMPLETE' || pendingState === 'FAILED' || pendingState === 'CANCELLED') { setPendingCheck(null); void q.refetch(); }
+  }, [pendingState]); // eslint-disable-line react-hooks/exhaustive-deps
   const status = useWsMutation<string>((s) => ({ path: `/leads/${id}`, method: 'PATCH', body: { status: s } }), { success: 'Status updated' });
   const [profileEdit, setProfileEdit] = useState<{ firstName: string; lastName: string; title: string; email: string; country: string } | null>(null);
   const saveProfile = useWsMutation(() => ({
@@ -47,7 +54,7 @@ function LeadDetailInner() {
           <PageHeader title={fullName(l)} subtitle={<>{l.email || 'Email missing'} · {l.title ?? 'No title'} {l.company && <>· <Link className="underline" href={`/w/${ws}/companies/${l.company.id}`}>{l.company.name}</Link></>}</>}
             actions={<>
               <Select value={l.status} onChange={(e) => status.mutate(e.target.value)} options={LEAD_STATUSES} className="w-44" />
-              <Button variant="secondary" loading={verify.isPending} disabled={!l.email} onClick={() => verify.mutate()}>Verify email</Button>
+              <Button variant="secondary" loading={verify.isPending || !!pendingCheck} disabled={!l.email} onClick={() => verify.mutate()}>{pendingCheck ? (pendingState === 'PROCESSING' ? 'Checking mailbox…' : pendingState === 'RETRYING' ? 'Server busy, retrying…' : 'Waiting in queue…') : 'Verify email'}</Button>
               <Button variant="secondary" loading={research.isPending} onClick={() => research.mutate(l.researchReports.some((report: { status: string }) => report.status === 'COMPLETED'))}>{l.researchReports.length ? 'Refresh research' : 'Research'}</Button>
               <Link className="text-sm underline" href={`/w/${ws}/copilot?leadId=${id}${params.get('campaign') ? `&campaignId=${encodeURIComponent(params.get('campaign')!)}` : ''}`}>Research with Copilot</Link>
               <Button loading={score.isPending} onClick={() => score.mutate()}>Score vs ICP</Button>

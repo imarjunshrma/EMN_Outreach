@@ -89,16 +89,22 @@ export class SmtpImapProvider implements EmailProvider {
     } catch (e) {
       throw smtpError(e as SmtpSubmissionError);
     }
+    let sentCopy: SentResult['sentCopy'];
     if (config.appendToSent) {
+      // Most SMTP servers (Hostinger, Zoho, cPanel hosts) do not keep a copy of submitted mail.
+      // Save one to the mailbox's real Sent folder so the user sees exactly what went out.
       const client = this.imap(auth);
       try {
         await client.connect();
-        await client.append(config.sentFolder ?? 'Sent', raw, ['\\Seen']);
-      } catch {
+        const folder = await resolveSentFolder(client, config.sentFolder);
+        await client.append(folder, raw, ['\\Seen']);
+        sentCopy = { saved: true, folder };
+      } catch (e) {
         // SMTP has already accepted the message. A failed Sent copy cannot undo submission.
+        sentCopy = { saved: false, error: imapError(e).message };
       } finally { await client.logout().catch(() => undefined); }
     }
-    return { providerMessageId: msg.messageId, providerThreadId: msg.references?.[0] ?? msg.inReplyTo ?? msg.messageId, internetMessageId: msg.messageId };
+    return { providerMessageId: msg.messageId, providerThreadId: msg.references?.[0] ?? msg.inReplyTo ?? msg.messageId, internetMessageId: msg.messageId, ...(sentCopy ? { sentCopy } : {}) };
   }
 
   async findSentByOutboundId(auth: AuthHandle, q: { outboundId: string; to: string; since: Date }): Promise<SentResult | null> {
@@ -158,4 +164,18 @@ export class SmtpImapProvider implements EmailProvider {
     finally { await client.logout().catch(() => undefined); }
     return { messages, nextCursor: JSON.stringify(cur) };
   }
+}
+
+/**
+ * The mailbox's Sent folder: a folder the user named explicitly, else the server's special-use \\Sent folder,
+ * else the common names ("Sent", "INBOX.Sent" on Dovecot/Hostinger, "Sent Items", "Sent Messages").
+ */
+export async function resolveSentFolder(client: Pick<ImapFlow, 'list'>, configured?: string | null) {
+  const folders = await client.list().catch(() => [] as Awaited<ReturnType<ImapFlow['list']>>);
+  const paths = new Set(folders.map((f) => f.path));
+  if (configured && configured !== 'Sent' && paths.has(configured)) return configured;
+  const special = folders.find((f) => f.specialUse === '\\Sent');
+  if (special) return special.path;
+  for (const name of [configured, 'Sent', 'INBOX.Sent', 'Sent Items', 'Sent Messages', 'INBOX/Sent']) if (name && paths.has(name)) return name;
+  return configured || 'Sent';
 }

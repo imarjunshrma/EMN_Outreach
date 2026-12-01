@@ -1402,6 +1402,11 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
     accepted = true;
     await recordSubmission('ACCEPTED', 'NO_RETRY');
     await finalizeSent(o.id, result, now, false);
+    if (result.sentCopy && !result.sentCopy.saved) {
+      // The email went out; only the mailbox copy is missing. Record it so the mailbox page can show it.
+      logger.warn({ workspaceId, outboundId: o.id, err: result.sentCopy.error }, 'sent copy was not saved to the mailbox Sent folder');
+      await recordSentCopyProblem(o.emailAccountId, result.sentCopy.error ?? 'unknown error').catch(() => undefined);
+    }
     return { outcome: 'sent' };
   } catch (e) {
     const err = e as ProviderError;
@@ -1707,4 +1712,11 @@ export async function sendTestEmail(workspaceId: string, id: string, input: z.in
   });
   await audit(workspaceId, actor, 'campaign.test_email_sent', { type: 'campaign', id }, { to, leadId: input.leadId, stepOrder: input.stepOrder, mailbox: account.emailAddress });
   return { sent: true, to, subject: `[TEST] ${pv.subject}` };
+}
+
+/** Remember the latest Sent-folder copy failure on the mailbox (connection settings, never shown with secrets). */
+async function recordSentCopyProblem(emailAccountId: string, error: string) {
+  // Merge in place so a concurrent credential or readiness update is never overwritten.
+  const value = JSON.stringify({ message: error.slice(0, 300), at: new Date().toISOString() });
+  await db().$executeRaw`UPDATE "EmailAccount" SET "connectionConfig" = jsonb_set(COALESCE("connectionConfig", '{}'::jsonb), '{sentCopyError}', ${value}::jsonb) WHERE id = ${emailAccountId}::uuid`;
 }

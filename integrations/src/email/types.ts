@@ -50,6 +50,8 @@ export interface SentResult {
   providerMessageId: string | null;
   providerThreadId: string | null;
   internetMessageId: string;
+  /** SMTP/IMAP only: whether a copy was saved to the mailbox's Sent folder. */
+  sentCopy?: { saved: boolean; folder?: string; error?: string };
 }
 
 export interface ParsedAttachment {

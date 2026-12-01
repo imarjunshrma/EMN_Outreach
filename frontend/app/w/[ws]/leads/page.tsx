@@ -8,6 +8,7 @@ import { qs, type Paged } from '@/lib/api';
 import { useWs, useWsMutation, useWsQuery } from '@/lib/hooks';
 import { fmtDay, fullName } from '@/lib/format';
 import { Badge, Button, Empty, Field, Input, Modal, PageHeader, Pagination, QueryView, Select, Table } from '@/components/ui';
+import { VerificationTracker } from '@/components/verification-tracker';
 
 import { LEAD_STATUSES, LAWFUL_BASES as BASES } from '@/lib/constants';
 
@@ -44,9 +45,22 @@ function LeadTable({ listId }: { listId: string }) {
   const run = useWsMutation<void, { affected?: number; queued?: number }>(() => ({ path: '/leads/bulk', body: { ids: selected, ...bulk, reviewReason: bulk.action === 'review_qualification' ? bulk.reviewReason : undefined, listId: bulk.listId || undefined, icpId: bulk.icpId || undefined } }), {
     success: (r) => (r.queued !== undefined ? `${r.queued} queued` : `${r.affected ?? 0} updated`), onSuccess: () => setSelected([]),
   });
-  const verify = useWsMutation<boolean, { queued: number }>((force) => ({
+  // The last custom-verification batch started here; kept per tab so the tracker survives navigation.
+  const trackerKey = `emn:verify-batch:${ws}`;
+  const [trackedBatch, setTrackedBatch] = useState<string | null>(null);
+  useEffect(() => { setTrackedBatch(window.sessionStorage.getItem(trackerKey)); }, [trackerKey]);
+  const trackBatch = (id: string | null) => {
+    setTrackedBatch(id);
+    if (id) window.sessionStorage.setItem(trackerKey, id); else window.sessionStorage.removeItem(trackerKey);
+  };
+  const verify = useWsMutation<boolean, { queued: number; cached?: number; batchId?: string; mode: 'custom' | 'external' }>((force) => ({
     path: '/enrichment/verify-bulk', body: { leadIds: selected, force },
-  }), { success: r => `${r.queued} verification request(s)`, onSuccess: () => setSelected([]) });
+  }), {
+    success: r => r.mode === 'custom'
+      ? `${r.queued} queued for verification${r.cached ? `, ${r.cached} already had a fresh result` : ''}. Progress is shown above the leads table.`
+      : `${r.queued} verification request(s) queued with the external provider`,
+    onSuccess: (r) => { setSelected([]); if (r.batchId) trackBatch(r.batchId); },
+  });
   const set = (k: keyof typeof f, v: string | number) => setF({ ...f, [k]: v, page: k === 'page' ? Number(v) : 1 });
 
   return (
@@ -72,6 +86,7 @@ function LeadTable({ listId }: { listId: string }) {
           setF({ q: '', status: '', qualificationReview: '', research: '', verification: '', minScore: '', country: '', sort: 'createdAt', ...q, page: 1 });
         }} /></div>
       </div>
+      {trackedBatch && <VerificationTracker key={trackedBatch} batchId={trackedBatch} onClose={() => trackBatch(null)} />}
       {selected.length > 0 && (
         <div className="card mb-4 flex flex-wrap items-end gap-3 p-3">
           <span className="text-sm font-medium">{selected.length} selected</span>
