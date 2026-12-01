@@ -13,7 +13,7 @@ import {
 import {
   AUTH_SUMMARY_VERSION, DOMAIN_AUTH_PROFILES, LEGACY_DKIM_PROVIDER, authProfile, mailboxProviderId, providerLabel, type MailboxConnection,
 } from '../../../shared/src/provider-registry.js';
-import { AUTH_FRESH_MS, mailboxAuthenticationReason } from './deliverability.js';
+import { AUTH_FRESH_MS, DMARC_SENDABLE, mailboxAuthenticationReason } from './deliverability.js';
 
 // The single authority for domain authentication. It owns:
 //   1. provider configuration  → DOMAIN_AUTH_PROFILES (shared/src/provider-registry.ts)
@@ -126,7 +126,9 @@ export function evaluateDkim(domain: string, requirements: Requirement[], mailbo
 export function domainWideVerdict(input: { spfStatus: string; spfIssue: string | null; dmarcStatus: string; dmarcIssue: string | null }) {
   const reasons: string[] = [];
   if (input.spfStatus !== 'PASS') reasons.push(`SPF: ${input.spfIssue ?? `status ${input.spfStatus}`}`);
-  if (input.dmarcStatus !== 'PASS') reasons.push(`DMARC: ${input.dmarcIssue ?? `status ${input.dmarcStatus}`}`);
+  // A published DMARC record with p=none (graded WARN) meets mailbox-provider sender requirements, and it is what this
+  // app recommends to start with, so it is advice only. A missing, invalid or unknown DMARC result still holds sending.
+  if (!DMARC_SENDABLE.has(input.dmarcStatus)) reasons.push(`DMARC: ${input.dmarcIssue ?? `status ${input.dmarcStatus}`}`);
   return { ok: !reasons.length, reason: reasons.join(' ') || null };
 }
 

@@ -25,6 +25,9 @@ type ProviderVerdictView = { ok?: boolean; reason?: string | null; label?: strin
 type SummaryView = { version?: number; ok?: boolean; reason?: string | null; domainWide?: { ok?: boolean; reason?: string | null }; providers?: Record<string, ProviderVerdictView> };
 
 /** Checks shared by every mailbox on a domain: a current verdict from this checker version, fresh, with SPF and DMARC passing. */
+/** DMARC results that allow sending: PASS, or WARN (a published p=none record, which providers accept). */
+export const DMARC_SENDABLE: ReadonlySet<string> = new Set(['PASS', 'WARN']);
+
 function sharedAuthenticationReason(domain: AuthDomain, now: Date): { reason: string | null; summary: SummaryView | null } {
   if (!domain) return { reason: 'Domain authentication has not been configured', summary: null };
   if (!domain.lastCheckedAt || +now - +domain.lastCheckedAt > AUTH_FRESH_MS) return { reason: 'Domain authentication checks are stale; refresh SPF, DKIM and DMARC', summary: null };
@@ -33,7 +36,7 @@ function sharedAuthenticationReason(domain: AuthDomain, now: Date): { reason: st
   if (summary?.version !== AUTH_SUMMARY_VERSION) return { reason: `Domain authentication for ${domain.name ?? 'this domain'} has not been verified by the current checker. Run Check now.`, summary: null };
   const missing = (['SPF', 'DMARC'] as const).filter(k => !domain[`${k.toLowerCase()}Status` as 'spfStatus' | 'dmarcStatus']);
   if (missing.length) return { reason: `Missing domain authentication result: ${missing.join(', ')}`, summary };
-  const failed = (['SPF', 'DMARC'] as const).filter(k => domain[`${k.toLowerCase()}Status` as 'spfStatus' | 'dmarcStatus'] !== 'PASS');
+  const failed = (['SPF', 'DMARC'] as const).filter(k => k === 'DMARC' ? !DMARC_SENDABLE.has(domain.dmarcStatus ?? '') : domain.spfStatus !== 'PASS');
   if (failed.length || summary.domainWide?.ok === false) {
     return { reason: summary.domainWide?.reason ? `Domain authentication failed: ${summary.domainWide.reason}` : `Domain authentication failed: ${failed.join(', ')}`, summary };
   }
