@@ -179,8 +179,14 @@ export async function canContact(workspaceId: string, lead: { id?: string; email
   const settings = readSettings(ws?.settings);
   const recentCheck = await db().emailVerification.findFirst({ where: { workspaceId, email: lead.emailNormalized, provider: { in: ['first-party-dns', 'offline-disposable-list'] }, expiresAt: { gt: new Date() } }, orderBy: { createdAt: 'desc' }, select: { details: true, rawResult: true } });
   const details = recentCheck?.details as { attributes?: { disposable?: boolean; roleBased?: boolean } } | null;
-  // Workspace-level verification is mandatory even when a campaign's legacy toggle is off.
-  reasons.push(...emailVerificationPolicyReasons({ status: lead.emailVerificationStatus, verifiedAt: lead.emailVerifiedAt, disposable: details?.attributes?.disposable, roleBased: details?.attributes?.roleBased, rawResult: recentCheck?.rawResult }, settings));
+  if (opts.requireVerified) {
+    // "Only verified addresses": the workspace verification policy decides eligibility.
+    reasons.push(...emailVerificationPolicyReasons({ status: lead.emailVerificationStatus, verifiedAt: lead.emailVerifiedAt, disposable: details?.attributes?.disposable, roleBased: details?.attributes?.roleBased, rawResult: recentCheck?.rawResult }, settings));
+  } else if (lead.emailVerificationStatus === 'INVALID') {
+    // "All addresses": unverified, unknown, risky and stale results may be sent, but an address
+    // confirmed not to exist would only bounce and damage the sending domain, so it stays blocked.
+    reasons.push('email verified as invalid');
+  }
   const rules = await db().complianceRule.findMany({ where: { workspaceId } });
   const decision = evaluateCompliance(rules, { country: lead.country, lawfulBasis: lead.lawfulBasis, workspaceHasPostalAddress: !!ws?.postalAddress?.trim() });
   reasons.push(...decision.reasons);

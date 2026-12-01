@@ -251,7 +251,7 @@ function SettingsForm({ campaign }: { campaign: any }) {
         <Checkbox label="Also stop on auto-replies (out of office)" checked={f.stopOnAutoReply} onChange={(v) => setF({ ...f, stopOnAutoReply: v })} />
         <Checkbox label="Mandatory fact-check for AI-generated emails" hint="Required evidence and quality protection; cannot be disabled for campaign AI content" checked disabled onChange={() => undefined} />
         <Checkbox label="Pre-generate AI personalization before sending" hint="Required so research, service-fit, quality and approval gates run before a message is queued" checked disabled onChange={() => undefined} />
-        <Checkbox label="Only email verified addresses (VALID / catch-all)" checked={f.requireVerifiedEmail} onChange={(v) => setF({ ...f, requireVerifiedEmail: v })} />
+        <Checkbox label="Only email verified addresses (VALID / catch-all)" hint={f.requireVerifiedEmail ? 'Unverified, unknown and stale addresses are held until a check passes your verification rules' : 'All addresses are sent, including unverified and UNKNOWN. Only addresses verified as INVALID are skipped. Expect more bounces.'} checked={f.requireVerifiedEmail} onChange={(v) => setF({ ...f, requireVerifiedEmail: v })} />
         <Checkbox label="Open tracking (optional)" hint="Adds a pixel; reduces deliverability; opens are estimates" checked={f.trackOpens} onChange={(v) => setF({ ...f, trackOpens: v })} />
         <Checkbox label="Click tracking (optional)" hint="Rewrites links through your server" checked={f.trackClicks} onChange={(v) => setF({ ...f, trackClicks: v })} />
       </div>

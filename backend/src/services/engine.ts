@@ -90,6 +90,23 @@ async function getCampaignOr404(workspaceId: string, id: string) {
   return c;
 }
 
+/**
+ * An existing list whose members are exactly `leadIds`, so a campaign built from an uploaded email sheet
+ * reuses it instead of copying the same leads into yet another list. User-made lists win over earlier
+ * "Email sheet" lists; the oldest match wins otherwise.
+ */
+async function findListWithExactLeads(tx: Prisma.TransactionClient, workspaceId: string, leadIds: string[]): Promise<string | undefined> {
+  if (!leadIds.length) return undefined;
+  const containing = await tx.leadListMember.groupBy({ by: ['listId'], where: { workspaceId, leadId: { in: leadIds } }, _count: { _all: true } });
+  const fullMatches = containing.filter((r) => r._count._all === leadIds.length).map((r) => r.listId);
+  if (!fullMatches.length) return undefined;
+  const sizes = await tx.leadListMember.groupBy({ by: ['listId'], where: { workspaceId, listId: { in: fullMatches } }, _count: { _all: true } });
+  const exact = new Set(sizes.filter((r) => r._count._all === leadIds.length).map((r) => r.listId));
+  if (!exact.size) return undefined;
+  const lists = await tx.leadList.findMany({ where: { workspaceId, id: { in: [...exact] } }, select: { id: true, name: true }, orderBy: { createdAt: 'asc' } });
+  return (lists.find((l) => !l.name.startsWith('Email sheet: ')) ?? lists[0])?.id;
+}
+
 export async function createCampaign(workspaceId: string, input: z.infer<typeof CampaignCreateSchema>, actor: Actor) {
   const defaultSteps: Array<{ order: number; delayDays: number; threadMode: 'NEW_THREAD' | 'REPLY_IN_THREAD'; subject: string; body: string }> = [
     { order: 1, delayDays: 0, threadMode: 'NEW_THREAD', subject: 'Quick question, {{firstName|there}}', body: 'Hi {{firstName|there}},\n\n[Write your message here]\n\nBest,\n{{sender.name}}' }, // a campaign cannot be approved until this is replaced
@@ -105,9 +122,13 @@ export async function createCampaign(workspaceId: string, input: z.infer<typeof 
       const leads = await tx.uploadedEmailSequence.findMany({ where: { workspaceId, uploadId: upload.id, lead: { workspaceId } }, select: { leadId: true, email: true, lead: { select: { emailNormalized: true } } } });
       const matched = leads.filter(row => row.email === row.lead.emailNormalized);
       if (!matched.length) throw BadRequest('VALIDATION_FAILED', 'This upload has no sequences matching current workspace recipients.');
-      const list = await tx.leadList.create({ data: { workspaceId, name: `Email sheet: ${input.name.slice(0, 65)} · ${randomUUID().slice(0, 8)}` } });
-      listId = list.id;
-      await tx.leadListMember.createMany({ data: matched.map(({ leadId }) => ({ workspaceId, listId: list.id, leadId })) });
+      const leadIds = [...new Set(matched.map(({ leadId }) => leadId))];
+      listId = await findListWithExactLeads(tx, workspaceId, leadIds);
+      if (!listId) {
+        const list = await tx.leadList.create({ data: { workspaceId, name: `Email sheet: ${input.name.slice(0, 65)} · ${randomUUID().slice(0, 8)}` } });
+        listId = list.id;
+        await tx.leadListMember.createMany({ data: leadIds.map((leadId) => ({ workspaceId, listId: list.id, leadId })) });
+      }
     }
     return tx.campaign.create({
       data: {

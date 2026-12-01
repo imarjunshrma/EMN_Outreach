@@ -78,3 +78,30 @@ it('delivers exactly the uploaded sequence in the fake adapter and ends before m
   expect(await db().sequenceEnrollment.count({ where: { campaignId: campaign.id } })).toBe(1);
   expect(await db().aiExecution.count({ where: { campaignId: campaign.id } })).toBe(0);
 });
+
+it('reuses an existing list with exactly the sheet recipients instead of creating a duplicate list', async () => {
+  const { workspaceId } = await createUserSession('sheet-list-reuse@example.test');
+  const a = await addLead(workspaceId, 'a@fixture.example');
+  const b = await addLead(workspaceId, 'b@fixture.example');
+  const c = await addLead(workspaceId, 'c@fixture.example');
+  const own = await db().leadList.create({ data: { workspaceId, name: 'My uploaded leads' } });
+  await db().leadListMember.createMany({ data: [a, b].map((l) => ({ workspaceId, listId: own.id, leadId: l.id })) });
+  // A larger list that merely contains the recipients must not be reused.
+  const bigger = await db().leadList.create({ data: { workspaceId, name: 'Everyone' } });
+  await db().leadListMember.createMany({ data: [a, b, c].map((l) => ({ workspaceId, listId: bigger.id, leadId: l.id })) });
+  const upload = await importSheet(workspaceId, sheet([[a.id, a.email, 'Hi A', 'Body A'], [b.id, b.email, 'Hi B', 'Body B']]), mapping, actor);
+  const listsBefore = await db().leadList.count({ where: { workspaceId } });
+  const first = await createCampaign(workspaceId, CampaignCreateSchema.parse({ name: 'Sheet one', emailSequenceUploadId: upload.id }), actor);
+  const second = await createCampaign(workspaceId, CampaignCreateSchema.parse({ name: 'Sheet two', emailSequenceUploadId: upload.id }), actor);
+  expect(await db().leadList.count({ where: { workspaceId } })).toBe(listsBefore);
+  for (const campaign of [first, second]) {
+    expect((await db().campaignList.findMany({ where: { campaignId: campaign.id } })).map((l) => l.listId)).toEqual([own.id]);
+  }
+  // With no exact match, one new list is created and later campaigns from the same sheet reuse it.
+  const onlyC = await importSheet(workspaceId, sheet([[c.id, c.email, 'Hi C', 'Body C']]), mapping, actor);
+  const third = await createCampaign(workspaceId, CampaignCreateSchema.parse({ name: 'Sheet three', emailSequenceUploadId: onlyC.id }), actor);
+  const fourth = await createCampaign(workspaceId, CampaignCreateSchema.parse({ name: 'Sheet four', emailSequenceUploadId: onlyC.id }), actor);
+  expect(await db().leadList.count({ where: { workspaceId } })).toBe(listsBefore + 1);
+  const [l3, l4] = await Promise.all([third, fourth].map((x) => db().campaignList.findFirstOrThrow({ where: { campaignId: x.id } })));
+  expect(l3.listId).toBe(l4.listId);
+});
