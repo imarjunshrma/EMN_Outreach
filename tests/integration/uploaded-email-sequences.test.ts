@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { stringify } from 'csv-stringify/sync';
 import { beforeEach, expect, it } from 'vitest';
 import { db } from '../../backend/src/core/db.js';
-import { createCampaign, CampaignCreateSchema, previewForLead, prepareOutbound, sendOutbound, tick, setCampaignAccounts, submitCampaign, approveCampaign } from '../../backend/src/services/engine.js';
-import { importSheet } from '../../backend/src/services/uploaded-email-sequences.js';
+import { appendCampaignSheet, createCampaign, CampaignCreateSchema, previewForLead, prepareOutbound, sendOutbound, tick, setCampaignAccounts, submitCampaign, approveCampaign } from '../../backend/src/services/engine.js';
+import { campaignSheet, importSheet, listUploads } from '../../backend/src/services/uploaded-email-sequences.js';
 import { addLead, addMailbox, createUserSession, installFakes, MONDAY_10_UTC, resetDb } from '../helpers/harness.js';
 import { EMAIL_SEQUENCE_COLUMNS, suggestEmailSequenceMapping } from '../../shared/src/uploaded-email-sequences.js';
 
@@ -36,6 +36,51 @@ it('rejects duplicate, unknown and mismatched recipients, and retains all versio
   await expect(previewForLead(workspace.workspaceId, campaign.id, lead.id, 1)).resolves.toMatchObject({ subject: 'First', body: 'The original body.\n\n  Signed  ' });
   await expect(previewForLead(other.workspaceId, campaign.id, lead.id, 1)).rejects.toMatchObject({ status: 404 });
   await expect(createCampaign(other.workspaceId, CampaignCreateSchema.parse({ name: 'Foreign selection', emailSequenceUploadId: first.id }), actor)).rejects.toMatchObject({ status: 404 });
+});
+
+it('creates an uploaded campaign before choosing sheets and appends overlapping sheets without replacing emails', async () => {
+  const { workspaceId } = await createUserSession('multi-sheet@example.test');
+  const leadA = await addLead(workspaceId, 'first@fixture.example');
+  const leadB = await addLead(workspaceId, 'next@fixture.example');
+  const leadC = await addLead(workspaceId, 'later@fixture.example');
+  const campaign = await createCampaign(workspaceId, CampaignCreateSchema.parse({ name: 'Multiple sheets', contentSource: 'uploaded' }), actor);
+  await expect(campaignSheet(workspaceId, campaign.id, 1, 50)).resolves.toMatchObject({ total: 0 });
+  await expect(submitCampaign(workspaceId, campaign.id, actor)).rejects.toMatchObject({
+    details: { blocking: expect.arrayContaining(['Add at least one email sheet with valid recipients.']) },
+  });
+
+  const first = await importSheet(workspaceId, sheet([[leadA.id, leadA.email, 'First', 'Original email.']]), mapping, actor);
+  const second = await importSheet(workspaceId, sheet([
+    [leadA.id, leadA.email.toUpperCase(), 'Overlap', 'This email should be skipped.'],
+    [leadB.id, leadB.email, 'Second', 'Another email.'],
+  ]), mapping, actor);
+  await expect(appendCampaignSheet(workspaceId, campaign.id, first.id, actor)).resolves.toEqual({ added: 1, duplicates: 0 });
+  const mailbox = await addMailbox(workspaceId);
+  await setCampaignAccounts(workspaceId, campaign.id, [mailbox.id], actor);
+  await submitCampaign(workspaceId, campaign.id, actor);
+  await approveCampaign(workspaceId, campaign.id, actor);
+  const approved = await db().campaign.findUniqueOrThrow({ where: { id: campaign.id } });
+
+  await expect(appendCampaignSheet(workspaceId, campaign.id, second.id, actor)).resolves.toEqual({ added: 1, duplicates: 1 });
+  await expect(db().campaign.findUniqueOrThrow({ where: { id: campaign.id } })).resolves.toMatchObject({
+    status: 'PENDING_APPROVAL', approvedContentHash: null,
+  });
+  expect(await db().uploadedEmailSequence.count({ where: { uploadId: approved.emailSequenceUploadId! } })).toBe(1);
+  await expect(previewForLead(workspaceId, campaign.id, leadA.id, 1)).resolves.toMatchObject({ subject: 'First' });
+  await expect(previewForLead(workspaceId, campaign.id, leadB.id, 1)).resolves.toMatchObject({ subject: 'Second' });
+
+  const third = await importSheet(workspaceId, sheet([[leadC.id, leadC.email, 'Third', 'A later email.']]), mapping, actor);
+  await db().campaign.update({ where: { id: campaign.id }, data: { status: 'RUNNING' } });
+  await expect(appendCampaignSheet(workspaceId, campaign.id, third.id, actor)).rejects.toMatchObject({ code: 'CAMPAIGN_STATE' });
+  await db().campaign.update({ where: { id: campaign.id }, data: { status: 'COMPLETED', completedAt: new Date() } });
+  const results = await Promise.all([third.id, third.id].map(id => appendCampaignSheet(workspaceId, campaign.id, id, actor)));
+  expect(results.map(result => result.added).sort()).toEqual([0, 1]);
+  await expect(db().campaign.findUniqueOrThrow({ where: { id: campaign.id } })).resolves.toMatchObject({
+    status: 'PENDING_APPROVAL', completedAt: null,
+  });
+  await expect(campaignSheet(workspaceId, campaign.id, 1, 50)).resolves.toMatchObject({ total: 3 });
+  expect(await db().campaignList.count({ where: { campaignId: campaign.id } })).toBe(1);
+  expect((await listUploads(workspaceId)).map(upload => upload.id).sort()).toEqual([first.id, second.id, third.id].sort());
 });
 
 it('delivers exactly the uploaded sequence in the fake adapter and ends before missing steps', async () => {

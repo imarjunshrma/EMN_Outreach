@@ -4,7 +4,7 @@ import { campaignStartFromLocal, campaignStartToLocal } from '../../../../../../
 
 import { TrackingTotals, type TrackingCounts } from '@/components/tracking-totals';
 
-import { EmailSheetPreview, EmailSheetSchedule } from '@/components/uploaded-email-sequences';
+import { CampaignEmailSheets, EmailSheetPreview, EmailSheetSchedule } from '@/components/uploaded-email-sequences';
 import Link from 'next/link';
 import { useParams } from 'next/navigation';
 import { useEffect, useState } from 'react';
@@ -36,14 +36,15 @@ export default function CampaignDetail() {
   const scheduled = display?.state === 'SCHEDULED';
   const blocked = display?.state === 'BLOCKED' || display?.state === 'FAILED';
   const latestPreparation = preparation.data?.find(batch => batch.options?.prepareProspects);
-  const [tab, setTab] = useState('sequence');
+  const [selectedTab, setTab] = useState<string | null>(null);
+  const tab = selectedTab ?? (q.data?.emailSequenceUploadId ? 'sheets' : 'sequence');
   const owner = useAiOwner();
   const [validation, setValidation] = useState<{ blocking: string[]; warnings: string[]; recipients: { total: number; eligible: number; excluded: Record<string, number> } } | null>(null);
   const validate = useWsMutation(() => ({ path: `/campaigns/${id}/validate`, body: {} }), { invalidate: false, onSuccess: (r: any) => setValidation(r) });
   const action = useWsMutation<{ a: string; body?: unknown }>((x) => ({ path: `/campaigns/${id}/${x.a}`, body: x.body ?? {} }), { success: (r: any) => (r?.status ? `Campaign ${String(r.status).toLowerCase()}` : 'Done'), onSuccess: (r: any) => r?.blocking && setValidation(r) });
   const del = useWsMutation(() => ({ path: `/campaigns/${id}`, method: 'DELETE' }), { success: 'Deleted', onSuccess: () => { window.location.href = `/w/${ws}/campaigns`; } });
   const dup = useWsMutation(() => ({ path: `/campaigns/${id}/duplicate`, body: {} }), { success: 'Campaign duplicated', onSuccess: (r: any) => { window.location.href = `/w/${ws}/campaigns/${r.id}`; } });
-  useEffect(() => { if (q.data && !validation) validate.mutate(); }, [q.data?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (q.data) validate.mutate(); }, [q.data?.id, q.data?.emailSequenceUploadId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <QueryView q={q}>
@@ -79,7 +80,8 @@ export default function CampaignDetail() {
           )}
           {['RUNNING', 'PAUSED', 'COMPLETED'].includes(c.status) && <PipelinePanel campaignId={c.id} />}
           {['APPROVED', 'RUNNING', 'PAUSED'].includes(c.status) && <div className="mb-4"><Notice kind="warning">Editing the sequence or settings sends this campaign back for approval and stops sending until it is re-approved.</Notice></div>}
-          <Tabs active={tab} onChange={setTab} tabs={[{ id: 'sequence', label: c.emailSequenceUploadId ? 'Sequence timing' : 'Sequence builder' }, ...(!c.emailSequenceUploadId ? [{ id: 'ai', label: 'AI personalization' }, ...(owner.allowed ? [{ id: 'mygen', label: 'Generate with my AI' }] : [])] : []), { id: 'preview', label: c.emailSequenceUploadId ? 'Preview uploaded emails' : 'Preview & test' }, { id: 'settings', label: 'Settings & schedule' }, { id: 'audience', label: 'Lists & mailboxes' }, { id: 'recipients', label: 'Recipients' }, { id: 'review', label: 'Review queue' }, { id: 'log', label: 'Send log' }, { id: 'activity', label: 'Activity' }, { id: 'results', label: 'A/B & step results' }, { id: 'versions', label: 'Versions' }]} />
+          <Tabs active={tab} onChange={setTab} tabs={[...(c.emailSequenceUploadId ? [{ id: 'sheets', label: 'Email sheets' }] : []), { id: 'sequence', label: c.emailSequenceUploadId ? 'Sequence timing' : 'Sequence builder' }, ...(!c.emailSequenceUploadId ? [{ id: 'ai', label: 'AI personalization' }, ...(owner.allowed ? [{ id: 'mygen', label: 'Generate with my AI' }] : [])] : []), { id: 'preview', label: c.emailSequenceUploadId ? 'Preview uploaded emails' : 'Preview & test' }, { id: 'settings', label: 'Settings & schedule' }, { id: 'audience', label: 'Lists & mailboxes' }, { id: 'recipients', label: 'Recipients' }, { id: 'review', label: 'Review queue' }, { id: 'log', label: 'Send log' }, { id: 'activity', label: 'Activity' }, { id: 'results', label: 'A/B & step results' }, { id: 'versions', label: 'Versions' }]} />
+          {tab === 'sheets' && c.emailSequenceUploadId && <CampaignEmailSheets campaignId={c.id} status={c.status} />}
           {tab === 'sequence' && (c.emailSequenceUploadId ? <EmailSheetSchedule campaignId={c.id} steps={c.sequence?.steps ?? []} /> : <SequenceBuilder campaign={c} />)}
           {tab === 'ai' && !c.emailSequenceUploadId && <CampaignAiPanel campaign={c} />}
           {tab === 'mygen' && !c.emailSequenceUploadId && owner.allowed && <MyAiGenerate campaignId={c.id} />}

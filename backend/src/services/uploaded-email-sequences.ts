@@ -98,7 +98,7 @@ export async function importSheet(workspaceId: string, file: { originalname: str
 }
 
 export function listUploads(workspaceId: string) {
-  return db().emailSequenceUpload.findMany({ where: { workspaceId }, orderBy: { createdAt: 'desc' }, take: 100,
+  return db().emailSequenceUpload.findMany({ where: { workspaceId, summary: { path: ['total'], gt: 0 } }, orderBy: { createdAt: 'desc' }, take: 100,
     select: { id: true, fileName: true, summary: true, createdAt: true, _count: { select: { sequences: true } } } });
 }
 

@@ -23,6 +23,12 @@ Run research and personalization. Drafts go to the **Review queue**. Approve the
 Starting checks the campaign one last time: mailboxes connected, domain records valid, at least one approved email. Problems are listed so you can fix them.
 :::
 
+## Add prewritten emails from sheets
+
+Choose **Uploaded Email Sheet** when creating the campaign. You can create the draft first and add CSV or XLSX files later from the campaign’s **Email sheets** tab. Upload or select a sheet, check the column mapping and import results, then click **Add sheet to campaign**. Repeat for each file.
+
+Each row needs an existing lead ID, the lead’s current email, and an initial subject and body. If a recipient appears in a later sheet, the campaign keeps their first uploaded sequence. Pause a running campaign before adding a sheet. Changes to an already approved campaign require approval and an explicit start before sending resumes.
+
 ## When emails are sent
 
 - Only inside the campaign's sending window — in the lead's own time zone when that option is on and the time zone is known.

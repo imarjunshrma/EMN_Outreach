@@ -62,7 +62,7 @@ const patchSettingsShape = Object.fromEntries(Object.entries(campaignSettingsSha
 };
 export const CampaignUpdateSchema = z.object(patchSettingsShape).partial();
 
-export const CampaignCreateSchema = CampaignSettingsSchema.extend({ emailSequenceUploadId: z.uuid().optional() });
+export const CampaignCreateSchema = CampaignSettingsSchema.extend({ emailSequenceUploadId: z.uuid().optional(), contentSource: z.enum(['ai', 'uploaded']).optional() });
 
 export const CampaignAiSchema = z.object({
   aiProfileId: z.string().uuid().nullable().optional(),
@@ -108,6 +108,7 @@ async function findListWithExactLeads(tx: Prisma.TransactionClient, workspaceId:
 }
 
 export async function createCampaign(workspaceId: string, input: z.infer<typeof CampaignCreateSchema>, actor: Actor) {
+  const { contentSource, ...settings } = input;
   const defaultSteps: Array<{ order: number; delayDays: number; threadMode: 'NEW_THREAD' | 'REPLY_IN_THREAD'; subject: string; body: string }> = [
     { order: 1, delayDays: 0, threadMode: 'NEW_THREAD', subject: 'Quick question, {{firstName|there}}', body: 'Hi {{firstName|there}},\n\n[Write your message here]\n\nBest,\n{{sender.name}}' }, // a campaign cannot be approved until this is replaced
     { order: 2, delayDays: 3, threadMode: 'REPLY_IN_THREAD', subject: 'Re: Quick question', body: 'Hi {{firstName|there}},\n\nJust following up on my note. Would it be useful if I shared a short example of our work, or should I close the loop?\n\nBest,\n{{sender.name}}' },
@@ -130,19 +131,104 @@ export async function createCampaign(workspaceId: string, input: z.infer<typeof 
         await tx.leadListMember.createMany({ data: leadIds.map((leadId) => ({ workspaceId, listId: list.id, leadId })) });
       }
     }
+    const emailSequenceUploadId = input.emailSequenceUploadId ?? (contentSource === 'uploaded'
+      ? (await tx.emailSequenceUpload.create({ data: { workspaceId, fileName: 'Campaign email sheets', summary: {}, errors: [] } })).id
+      : undefined);
     return tx.campaign.create({
       data: {
-        workspaceId, ...input, sendingPolicy: input.sendingPolicy ?? Prisma.DbNull, sendingWindow: input.sendingWindow as Prisma.InputJsonValue,
+        workspaceId, ...settings, emailSequenceUploadId, sendingPolicy: input.sendingPolicy ?? Prisma.DbNull, sendingWindow: input.sendingWindow as Prisma.InputJsonValue,
         ...(listId ? { lists: { create: { workspaceId, listId } } } : {}),
         sequence: { create: { workspaceId, steps: { create: defaultSteps.map(step => ({
-          workspaceId, order: step.order, delayDays: step.delayDays, threadMode: listId ? 'NEW_THREAD' : step.threadMode,
-          variants: { create: { workspaceId, label: 'A', subject: listId ? '' : step.subject, body: listId ? 'Uploaded email' : step.body } },
+          workspaceId, order: step.order, delayDays: step.delayDays, threadMode: emailSequenceUploadId ? 'NEW_THREAD' : step.threadMode,
+          variants: { create: { workspaceId, label: 'A', subject: emailSequenceUploadId ? '' : step.subject, body: emailSequenceUploadId ? 'Uploaded email' : step.body } },
         })) } } },
       },
     });
   });
   await audit(workspaceId, actor, 'campaign.created', { type: 'campaign', id: c.id });
   return c;
+}
+
+export async function appendCampaignSheet(workspaceId: string, id: string, uploadId: string, actor: Actor) {
+  const result = await db().$transaction(async tx => {
+    // Serialize appends with other campaign writes, including approval and start.
+    const [locked] = await tx.$queryRaw<Array<{ id: string }>>`
+      SELECT id FROM "Campaign" WHERE id = ${id}::uuid AND "workspaceId" = ${workspaceId}::uuid FOR UPDATE
+    `;
+    if (!locked) throw NotFound('Campaign');
+    const c = await tx.campaign.findUniqueOrThrow({ where: { id }, include: { lists: true, emailSequenceUpload: { select: { summary: true } } } });
+    if (!c.emailSequenceUploadId) throw BadRequest('VALIDATION_FAILED', 'Choose the Uploaded Email Sheet campaign type.');
+    if (!['DRAFT', 'PENDING_APPROVAL', 'APPROVED', 'PAUSED', 'COMPLETED'].includes(c.status)) {
+      throw new AppError('CAMPAIGN_STATE', 'Pause a running campaign before adding sheets.', 409);
+    }
+    const source = await tx.emailSequenceUpload.findFirst({ where: { id: uploadId, workspaceId }, select: { id: true } });
+    if (!source) throw NotFound('Email sequence upload');
+
+    const incoming = await tx.$queryRaw<Array<{ leadId: string; duplicate: boolean }>>`
+      SELECT s."leadId", EXISTS (
+        SELECT 1 FROM "UploadedEmailSequence" prior
+        WHERE prior."workspaceId" = s."workspaceId" AND prior."uploadId" = ${c.emailSequenceUploadId}::uuid
+          AND (prior."leadId" = s."leadId" OR prior.email = s.email)
+      ) AS duplicate
+      FROM "UploadedEmailSequence" s
+      JOIN "Lead" l ON l.id = s."leadId" AND l."workspaceId" = s."workspaceId" AND l."emailNormalized" = s.email
+      WHERE s."workspaceId" = ${workspaceId}::uuid AND s."uploadId" = ${uploadId}::uuid
+    `;
+    if (!incoming.length) throw BadRequest('VALIDATION_FAILED', 'This upload has no sequences matching current workspace recipients.');
+    const leadIds = incoming.filter(row => !row.duplicate).map(row => row.leadId);
+    const counts = { added: leadIds.length, duplicates: incoming.length - leadIds.length };
+    if (!counts.added) return counts;
+
+    const linkedLists = c.lists.map(link => link.listId);
+    const covered = new Set((await tx.leadListMember.findMany({
+      where: { workspaceId, listId: { in: linkedLists }, leadId: { in: leadIds } },
+      select: { leadId: true }, distinct: ['leadId'],
+    })).map(row => row.leadId));
+    const missing = leadIds.filter(leadId => !covered.has(leadId));
+    const prior = c.emailSequenceUpload?.summary as { campaignId?: string; listId?: string } | null;
+    let listId = prior?.campaignId === id && prior.listId && linkedLists.includes(prior.listId) ? prior.listId : undefined;
+    const reusableListId = !linkedLists.length ? await findListWithExactLeads(tx, workspaceId, missing) : undefined;
+    if (reusableListId) {
+      await tx.campaignList.create({ data: { workspaceId, campaignId: id, listId: reusableListId } });
+    } else if (missing.length) {
+      if (!listId) {
+        const list = await tx.leadList.create({ data: { workspaceId, name: `Email sheet: ${c.name.slice(0, 65)} · ${randomUUID().slice(0, 8)}` } });
+        listId = list.id;
+        await tx.campaignList.create({ data: { workspaceId, campaignId: id, listId } });
+      }
+      const audienceListId = listId;
+      await tx.leadListMember.createMany({ data: missing.map(leadId => ({ workspaceId, listId: audienceListId, leadId })), skipDuplicates: true });
+    }
+
+    // The approved content hash references an immutable set. Publish a new set only after copying both batches.
+    const snapshot = await tx.emailSequenceUpload.create({
+      data: { workspaceId, fileName: 'Campaign email sheets', summary: { campaignId: id, ...(listId ? { listId } : {}) }, errors: [] },
+    });
+    await tx.$executeRaw`
+      INSERT INTO "UploadedEmailSequence" ("workspaceId", "uploadId", "leadId", email, messages)
+      SELECT "workspaceId", ${snapshot.id}::uuid, "leadId", email, messages
+      FROM "UploadedEmailSequence"
+      WHERE "workspaceId" = ${workspaceId}::uuid AND "uploadId" = ${c.emailSequenceUploadId}::uuid
+    `;
+    await tx.$executeRaw`
+      INSERT INTO "UploadedEmailSequence" ("workspaceId", "uploadId", "leadId", email, messages)
+      SELECT "workspaceId", ${snapshot.id}::uuid, "leadId", email, messages
+      FROM "UploadedEmailSequence"
+      WHERE "workspaceId" = ${workspaceId}::uuid AND "uploadId" = ${uploadId}::uuid AND "leadId" = ANY(${leadIds}::uuid[])
+    `;
+    await tx.campaign.update({
+      where: { id }, data: {
+        emailSequenceUploadId: snapshot.id, schedulerState: Prisma.DbNull,
+        ...(c.status === 'DRAFT' ? {} : {
+          status: 'PENDING_APPROVAL', approvedContentHash: null, approvedAt: null, approvedById: null,
+          completedAt: null, pauseReason: 'Email sheets added. Approval required.',
+        }),
+      },
+    });
+    return counts;
+  }, { timeout: 30_000 });
+  if (result.added) await audit(workspaceId, actor, 'campaign.email_sheet_added', { type: 'campaign', id }, { uploadId, ...result });
+  return result;
 }
 
 /** Any edit to an approved campaign sends it back for approval and stops sending until re-approved. */
@@ -287,6 +373,9 @@ export async function validateCampaign(workspaceId: string, id: string) {
     }
     if (s.condition !== 'ALWAYS') blocking.push(`Step ${s.order} must use an unconditional schedule. Open signals cannot control sending.`);
   }
+  if (c.emailSequenceUploadId && !(await db().uploadedEmailSequence.findFirst({
+    where: { workspaceId, uploadId: c.emailSequenceUploadId }, select: { leadId: true },
+  }))) blocking.push('Add at least one email sheet with valid recipients.');
   if (!c.lists.length) blocking.push('Select at least one lead list');
   const connected = c.accounts.filter(({ emailAccount }) => emailAccount.status === 'CONNECTED' && !emailAccount.operatorPaused
     && (emailAccount.sendingWindow as { participateInRotation?: boolean })?.participateInRotation !== false);
@@ -338,7 +427,7 @@ export async function submitCampaign(workspaceId: string, id: string, actor: Act
   if (!['DRAFT', 'PENDING_APPROVAL'].includes(c.status)) throw new AppError('CAMPAIGN_STATE', `Cannot submit a ${c.status} campaign`, 409);
   const v = await validateCampaign(workspaceId, id);
   if (v.blocking.length) throw new AppError('CAMPAIGN_INVALID', 'Campaign has blocking issues', 400, v);
-  await db().campaign.update({ where: { id }, data: { status: 'PENDING_APPROVAL' } });
+  await db().campaign.update({ where: { id, status: c.status, emailSequenceUploadId: c.emailSequenceUploadId }, data: { status: 'PENDING_APPROVAL' } });
   await audit(workspaceId, actor, 'campaign.submitted', { type: 'campaign', id });
   await notifyWorkspace(workspaceId, 'MANAGER', { type: 'campaign.approval_needed', title: `Campaign "${c.name}" needs approval`, link: `/campaigns/${id}` });
   return v;
@@ -362,7 +451,7 @@ export async function approveCampaign(workspaceId: string, id: string, actor: Ac
   const version = (last?.version ?? 0) + 1;
   const stale = usesAi ? await db().leadPersonalization.count({ where: { campaignId: id, status: { in: ['GENERATED', 'APPROVED'] } } }) : 0;
   await db().$transaction([
-    db().campaign.update({ where: { id }, data: { status: 'APPROVED', approvedContentHash: hash, approvedAt: new Date(), approvedById: actor.userId ?? null, pauseReason: null, aiConfigSnapshot: snapshot as unknown as Prisma.InputJsonValue, aiSnapshotAt: new Date() } }),
+    db().campaign.update({ where: { id, status: 'PENDING_APPROVAL', emailSequenceUploadId: c.emailSequenceUploadId }, data: { status: 'APPROVED', approvedContentHash: hash, approvedAt: new Date(), approvedById: actor.userId ?? null, pauseReason: null, aiConfigSnapshot: snapshot as unknown as Prisma.InputJsonValue, aiSnapshotAt: new Date() } }),
     // Existing AI drafts were generated under the prior live configuration. Preserve their text,
     // but hold them until they are regenerated and explicitly reviewed against this snapshot.
     ...(usesAi ? [db().leadPersonalization.updateMany({ where: { campaignId: id, status: { in: ['GENERATED', 'APPROVED'] } }, data: { status: 'BLOCKED', error: 'Campaign configuration was frozen after this draft was generated. Regenerate and review it against the approved snapshot.', qualityPassed: false, approvedById: null, approvedAt: null, approvedContentHash: null } })] : []),
@@ -1619,7 +1708,13 @@ export async function restoreVersion(workspaceId: string, id: string, version: n
 export async function duplicateCampaign(workspaceId: string, id: string, name: string | undefined, actor: Actor) {
   const c = await getCampaign(workspaceId, id);
   const settings = CampaignSettingsSchema.parse({ ...campaignSettingsOf(c), name: (name ?? `${c.name} (copy)`).slice(0, 150), scheduledStartAt: null });
-  const copy = await createCampaign(workspaceId, { ...settings, emailSequenceUploadId: c.emailSequenceUploadId ?? undefined }, actor);
+  const hasUploadedSequences = c.emailSequenceUploadId && await db().uploadedEmailSequence.findFirst({
+    where: { workspaceId, uploadId: c.emailSequenceUploadId }, select: { leadId: true },
+  });
+  const copy = await createCampaign(workspaceId, {
+    ...settings, contentSource: c.emailSequenceUploadId ? 'uploaded' : undefined,
+    emailSequenceUploadId: hasUploadedSequences ? c.emailSequenceUploadId! : undefined,
+  }, actor);
   await saveSequence(workspaceId, copy.id, SequenceSchema.parse({ steps: stepsOf(c) }), actor);
   await db().campaign.update({ where: { id: copy.id }, data: { aiProfileId: c.aiProfileId, icpId: c.icpId, aiOverrides: c.aiOverrides as Prisma.InputJsonValue, maxAiCostPerLeadUsd: c.maxAiCostPerLeadUsd } });
   if (c.lists.length) await setCampaignLists(workspaceId, copy.id, c.lists.map((l) => l.listId), actor);

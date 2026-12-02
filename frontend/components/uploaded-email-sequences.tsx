@@ -90,6 +90,28 @@ export function EmailSheetPicker({ uploadId, onChange }: { uploadId: string; onC
   </div>;
 }
 
+export function CampaignEmailSheets({ campaignId, status }: { campaignId: string; status: string }) {
+  const [uploadId, setUploadId] = useState('');
+  const path = `/campaigns/${campaignId}/uploaded-sequences`;
+  const recipients = useWsQuery<{ total: number }>(`${path}?pageSize=1`);
+  const append = useWsMutation<string, { added: number; duplicates: number }>(
+    id => ({ path, body: { uploadId: id } }),
+    { success: result => `${result.added} ${result.added === 1 ? 'recipient' : 'recipients'} added · ${result.duplicates} duplicates skipped`, onSuccess: () => setUploadId('') },
+  );
+  const canAppend = ['DRAFT', 'PENDING_APPROVAL', 'APPROVED', 'PAUSED', 'COMPLETED'].includes(status);
+  return <Card title="Email sheets">
+    <QueryView q={recipients}>{data => <p className="mb-3 text-sm">{data.total} {data.total === 1 ? 'recipient' : 'recipients'} with uploaded emails</p>}</QueryView>
+    {canAppend ? <div className="space-y-3">
+      <p className="text-sm">Upload or select a sheet, then add it to this campaign. Recipients who already have an uploaded sequence keep their original emails.</p>
+      {status !== 'DRAFT' && <Notice>Adding new recipients requires campaign approval before sending can start again.</Notice>}
+      <fieldset disabled={append.isPending}>
+        <EmailSheetPicker uploadId={uploadId} onChange={setUploadId} />
+      </fieldset>
+      <Button disabled={!uploadId} loading={append.isPending} onClick={() => append.mutate(uploadId)}>Add sheet to campaign</Button>
+    </div> : status === 'RUNNING' && <Notice>Pause this campaign to add another sheet.</Notice>}
+  </Card>;
+}
+
 type Recipient = { leadId: string; email: string; lead: { firstName: string | null; lastName: string | null; emailNormalized: string }; messages?: UploadedMessage[] };
 
 export function EmailSheetPreview({ campaign }: { campaign: TestCampaign }) {

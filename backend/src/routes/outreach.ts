@@ -39,6 +39,8 @@ route({ method: 'post', path: '/w/:workspaceId/email-sequence-uploads', tag: 'Ca
     if (!mapping.success) throw BadRequest('VALIDATION_FAILED', 'Invalid column mapping.');
     return sheets.importSheet(c.workspaceId, file, mapping.data, c.actor);
   } });
+route({ method: 'post', path: '/w/:workspaceId/campaigns/:id/uploaded-sequences', tag: 'Campaigns', summary: 'Append a sheet to an uploaded-email campaign', auth: 'workspace', role: 'MEMBER',
+  body: z.object({ uploadId: z.uuid() }), handler: c => engine.appendCampaignSheet(c.workspaceId, c.params.id, c.body.uploadId, c.actor) });
 route({ method: 'get', path: '/w/:workspaceId/campaigns/:id/uploaded-sequences', tag: 'Campaigns', summary: 'Preview the selected uploaded sequences', auth: 'workspace', role: 'VIEWER', query: Paging.extend({ leadId: z.uuid().optional() }),
   handler: c => sheets.campaignSheet(c.workspaceId, c.params.id, c.query.page, c.query.pageSize, c.query.leadId) });
 route({ method: 'get', path: '/w/:workspaceId/campaigns/:id', tag: 'Campaigns', summary: 'Campaign with sequence, lists and mailboxes', auth: 'workspace', role: 'VIEWER', handler: async (c) => ({ ...await engine.getCampaign(c.workspaceId, c.params.id), workspaceDeliveryEnabled: await engine.workspaceCampaignDeliveryEnabled(c.workspaceId) }) });
