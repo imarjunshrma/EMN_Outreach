@@ -213,6 +213,38 @@ describe('reply synchronization & stop rules', () => {
     expect(await db().emailEvent.count({ where: { type: 'BOUNCED_HARD', outboundEmailId: outbound.id } })).toBe(1);
   });
 
+  it('treats a Microsoft 365 "recipient not found" bounce as a bad address and stops the follow-ups', async () => {
+    const { mailbox, lead, campaignId, sentMsg } = await sentCampaign();
+    const outbound = await db().outboundEmail.findFirstOrThrow({ where: { campaignId } });
+    fakes.gmail.inbox.push(await parseRawMessage(raw([
+      'From: Microsoft Outlook <postmaster@acme.onmicrosoft.com>', 'To: sender@ourco.com', 'Subject: Undeliverable: Hello', 'Message-ID: <ndr@acme.io>',
+      'Received: from mail.acme.io (10.4.1.25) by relay', // an IP that looks like a 4.x.x code must not be read as the status
+      'Content-Type: multipart/report; report-type=delivery-status; boundary="B"', '', '--B', 'Content-Type: text/plain', '', "Your message to jane@acme.io couldn't be delivered.", '--B',
+      'Content-Type: message/delivery-status', '', 'Final-Recipient: rfc822; jane@acme.io', 'Action: failed', 'Status: 5.1.10',
+      'Diagnostic-Code: smtp; 550 5.1.10 RESOLVER.ADR.RecipientNotFound; Recipient not found by SMTP address lookup', '--B',
+      'Content-Type: text/rfc822-headers', '', `Message-ID: ${sentMsg.messageId}`, `X-EMN-Outbound-Id: ${outbound.id}`, '--B--', '',
+    ]), { providerMessageId: 'ndr-1' }));
+    await syncAccount(mailbox.id);
+    expect((await db().lead.findUniqueOrThrow({ where: { id: lead.id } })).status).toBe('BOUNCED');
+    expect(await db().suppressionEntry.count({ where: { value: 'jane@acme.io', reason: 'HARD_BOUNCE' } })).toBe(1);
+    expect((await db().sequenceEnrollment.findFirstOrThrow({ where: { campaignId } })).status).toBe('STOPPED_BOUNCED');
+  });
+
+  it('stops the sequence after a policy hard bounce without marking the address invalid', async () => {
+    const { mailbox, lead, campaignId, sentMsg } = await sentCampaign();
+    const outbound = await db().outboundEmail.findFirstOrThrow({ where: { campaignId } });
+    fakes.gmail.inbox.push(await parseRawMessage(raw([
+      'From: Mail Delivery System <MAILER-DAEMON@mx.acme.io>', 'To: sender@ourco.com', 'Subject: Undelivered Mail Returned to Sender', 'Message-ID: <pol@acme.io>',
+      'Content-Type: multipart/report; report-type=delivery-status; boundary="B"', '', '--B', 'Content-Type: message/delivery-status', '',
+      'Final-Recipient: rfc822; jane@acme.io', 'Action: failed', 'Status: 5.7.1', 'Diagnostic-Code: smtp; 550 5.7.1 Message rejected as spam', '--B',
+      'Content-Type: text/rfc822-headers', '', `Message-ID: ${sentMsg.messageId}`, `X-EMN-Outbound-Id: ${outbound.id}`, '--B--', '',
+    ]), { providerMessageId: 'pol-1' }));
+    await syncAccount(mailbox.id);
+    expect((await db().sequenceEnrollment.findFirstOrThrow({ where: { campaignId } })).status).toBe('STOPPED_BOUNCED');
+    expect((await db().lead.findUniqueOrThrow({ where: { id: lead.id } })).status).not.toBe('BOUNCED');
+    expect(await db().suppressionEntry.count({ where: { value: 'jane@acme.io' } })).toBe(0);
+  });
+
   it('auto-replies do not stop the sequence unless configured', async () => {
     const { mailbox, campaignId, sentMsg } = await sentCampaign(false);
     fakes.gmail.inbox.push(await parseRawMessage(raw(['From: jane@acme.io', 'To: sender@ourco.com', 'Subject: Automatic reply: Hello', 'Auto-Submitted: auto-replied', 'Message-ID: <ooo@acme.io>', `In-Reply-To: ${sentMsg.messageId}`, '', 'I am out of office', '']), { providerMessageId: 'ooo-1' }));

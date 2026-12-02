@@ -1,5 +1,6 @@
 'use client';
 
+import { VerificationProgress } from '@/components/verification-progress';
 import { TrackingTotals } from '@/components/tracking-totals';
 
 import Link from 'next/link';
@@ -80,7 +81,7 @@ function LeadDetailInner() {
                     <div key={String(k)} className="flex justify-between gap-2"><dt className="text-slate-500">{k}</dt><dd className="text-right">{v}</dd></div>
                   ))}
                 </dl>
-                {l.verifications?.[0]?.provider === 'first-party-dns' && ['QUEUED', 'PROCESSING', 'RETRYING'].includes(l.verifications?.[0]?.details?.state) && <div className="mt-3"><Notice>Custom email verification is {String(l.verifications[0].details.state).toLowerCase()}; the displayed status is the previous result until this check completes.</Notice></div>}
+                {l.verifications?.[0]?.provider === 'first-party-dns' && ['QUEUED', 'PROCESSING', 'RETRYING'].includes(l.verifications?.[0]?.details?.state) && <div className="mt-3"><VerificationProgress id={l.verifications[0].id} data={l.verifications[0]} /><p className="mt-1 text-xs text-slate-500">The status above is the previous result until this check finishes.</p></div>}
                 {l.verifications?.[0]?.provider === 'first-party-dns' && l.verifications?.[0]?.details?.state === 'COMPLETE' && l.emailVerificationStatus === 'UNKNOWN' && <div className="mt-3"><Notice kind="warning">Custom check completed at {fmtDate(l.emailVerifiedAt)}. DNS: {l.verifications[0].details?.dns?.status ?? 'not recorded'}; SMTP: {l.verifications[0].details?.smtp?.classification ?? 'not recorded'}{l.verifications[0].details?.smtp?.reason ? ` — ${l.verifications[0].details.smtp.reason}` : ''}.{l.verifications[0].details?.catchAll?.reason ? ` Catch-all check: ${l.verifications[0].details.catchAll.reason}.` : ''} UNKNOWN means the server did not provide enough evidence to confirm or reject this mailbox, so campaign policy holds it. Use Verify email to run a fresh check after changing settings.</Notice></div>}
                 {Object.keys(l.customFields ?? {}).length > 0 && <div className="mt-3 border-t pt-2 text-xs text-slate-600">{Object.entries(l.customFields).map(([k, v]) => <div key={k}><b>{k}:</b> {String(v)}</div>)}</div>}
               </Card>

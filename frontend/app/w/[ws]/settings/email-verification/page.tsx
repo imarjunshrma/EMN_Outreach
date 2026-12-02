@@ -25,6 +25,7 @@ export default function EmailVerificationSettings() {
       </Card>
       <Card title="Eligibility rules">
         <Field label="Unknown result"><Select value={s.verificationUnknownPolicy} onChange={(e) => set('verificationUnknownPolicy', e.target.value)} options={[{ value: 'hold', label: 'Hold for review (recommended)' }, { value: 'allow', label: 'Allow explicitly' }]} /></Field>
+        <Field label="Catch-all domain" hint="Some company mail servers accept every address during the check, so the result cannot prove the person's mailbox exists. Blocking them prevents most remaining bounces; allowing them reaches more prospects."><Select value={s.verificationCatchAllPolicy ?? 'allow'} onChange={(e) => set('verificationCatchAllPolicy', e.target.value)} options={[{ value: 'allow', label: 'Allow (more prospects, some bounce risk)' }, { value: 'block', label: 'Block (fewest bounces)' }]} /></Field>
         <Field label="Disposable address"><Select value={s.verificationDisposablePolicy} onChange={(e) => set('verificationDisposablePolicy', e.target.value)} options={[{ value: 'block', label: 'Block (recommended)' }, { value: 'allow', label: 'Allow explicitly' }]} /></Field>
         <Field label="Role-based address"><Select value={s.verificationRolePolicy} onChange={(e) => set('verificationRolePolicy', e.target.value)} options={[{ value: 'review', label: 'Hold for review (recommended)' }, { value: 'block', label: 'Block' }, { value: 'allow', label: 'Allow explicitly' }]} /></Field>
       </Card>

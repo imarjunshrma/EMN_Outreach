@@ -72,12 +72,22 @@ export function detectBounce(mail: ParsedMail, rawText: string): BounceInfo | nu
     if (/delivery-status|rfc822|rfc822-headers/i.test(att.contentType)) parts.push(att.content.toString('utf8'));
   }
   const all = parts.join('\n');
-  const status = findIn(all, /^\s*Status:\s*([245]\.\d{1,3}\.\d{1,3})/im) ?? findIn(all, /\b([45]\.\d\.\d{1,3})\b/);
+  // The delivery-status part (or the human-readable bounce text) holds the real status. Never search the whole raw
+  // message for a bare "4.x.x": Received headers contain IP addresses such as 10.4.1.25 that look like status codes.
+  const report = parts.slice(1).join('\n') || all;
+  const body = `${mail.text ?? ''}`.slice(0, 20_000);
+  const status = findIn(report, /^\s*Status:\s*([245]\.\d{1,3}\.\d{1,3})/im)
+    ?? findIn(all, /^\s*Status:\s*([245]\.\d{1,3}\.\d{1,3})/im)
+    ?? findIn(body, /\b[45]\d\d[\s-]+#?([45]\.\d{1,3}\.\d{1,3})\b/)
+    ?? findIn(body, /[#(]([45]\.\d{1,3}\.\d{1,3})\b/);
   const recipient = findIn(all, /Final-Recipient:\s*rfc822;\s*<?([^\s>]+)>?/i) ?? findIn(all, /Original-Recipient:\s*rfc822;\s*<?([^\s>]+)>?/i);
   const outboundId = findIn(all, new RegExp(`${OUTBOUND_HEADER}:\\s*([0-9a-f-]{36})`, 'i'));
   const originalMessageId = findIn(all, /^Message-ID:\s*(<[^>]+>)/im);
-  const hard = status ? status.startsWith('5') : true;
-  return { hard, status, recipient: recipient?.toLowerCase() ?? null, originalMessageId, outboundId };
+  const diagnosticCode = findIn(all, /^\s*Diagnostic-Code:\s*(?:smtp|x-[a-z-]+);\s*(.+(?:\r?\n[ \t]+.+)*)/im);
+  const diagnostic = (diagnosticCode ?? body).replace(/\s+/g, ' ').trim().slice(0, 500) || null;
+  // Without a status code, a bounce that says it will keep trying is a delay notice, not a permanent failure.
+  const hard = status ? status.startsWith('5') : !/will (retry|continue|keep) trying|delayed|temporar(y|ily)|has not yet been delivered/i.test(diagnostic ?? '');
+  return { hard, status, recipient: recipient?.toLowerCase() ?? null, originalMessageId, outboundId, diagnostic };
 }
 
 export function threadRootFromHeaders(messageId: string | null, inReplyTo: string | null, references: string[]): string {

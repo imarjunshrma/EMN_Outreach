@@ -65,6 +65,8 @@ export interface BounceInfo {
   hard: boolean;
   status: string | null;
   recipient: string | null;
+  /** The receiving server's explanation (Diagnostic-Code or the bounce text), trimmed. */
+  diagnostic?: string | null;
   originalMessageId: string | null;
   outboundId: string | null;
 }

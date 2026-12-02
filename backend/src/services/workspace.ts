@@ -30,6 +30,8 @@ export const WorkspaceSettingsSchema = z.object({
   verificationFreshnessDays: z.number().int().min(1).max(365).default(90),
   verificationUnknownPolicy: z.enum(['hold', 'allow']).default('hold'),
   verificationDisposablePolicy: z.enum(['block', 'allow']).default('block'),
+  /** Catch-all domains accept every address during the check, so a CATCH_ALL result cannot rule out a bounce. */
+  verificationCatchAllPolicy: z.enum(['allow', 'block']).default('allow'),
   verificationRolePolicy: z.enum(['allow', 'review', 'block']).default('review'),
   verificationSmtpProbeEnabled: z.boolean().default(false),
   verificationSmtpMailFrom: z.string().trim().email().max(254).nullable().default(null),

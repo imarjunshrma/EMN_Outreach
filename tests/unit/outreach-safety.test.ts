@@ -21,6 +21,13 @@ describe('campaign email verification safety policy', () => {
     expect(emailVerificationPolicyReasons({ status: 'UNKNOWN', verifiedAt: null }, explicit, now)).toContain('email verification is stale or has no verification timestamp');
   });
 
+  it('allows catch-all results by default and blocks them when the workspace chooses to', () => {
+    expect(emailVerificationPolicyReasons({ status: 'CATCH_ALL', verifiedAt: fresh }, settings, now)).toEqual([]);
+    expect(emailVerificationPolicyReasons({ status: 'CATCH_ALL', verifiedAt: fresh }, { ...settings, verificationCatchAllPolicy: 'block' }, now))
+      .toEqual(['catch-all domains are blocked in email verification settings']);
+    expect(emailVerificationPolicyReasons({ status: 'VALID', verifiedAt: fresh }, { ...settings, verificationCatchAllPolicy: 'block' }, now)).toEqual([]);
+  });
+
   it('blocks invalid and disposable addresses regardless of otherwise eligible status', () => {
     expect(emailVerificationPolicyReasons({ status: 'INVALID', verifiedAt: fresh }, settings, now)).toContain('email verified as invalid');
     expect(emailVerificationPolicyReasons({ status: 'VALID', verifiedAt: fresh, disposable: true }, settings, now)).toContain('email uses a known disposable domain');

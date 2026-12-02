@@ -53,14 +53,16 @@ export async function removeSuppression(workspaceId: string, id: string, reason:
 export function emailVerificationPolicyReasons(input: {
   status: string; verifiedAt?: Date | null; disposable?: boolean; roleBased?: boolean;
   rawResult?: string | null;
-}, settings: Pick<WorkspaceSettings, 'verificationFreshnessDays' | 'verificationUnknownPolicy' | 'verificationDisposablePolicy' | 'verificationRolePolicy'>, now = Date.now()) {
+}, settings: Pick<WorkspaceSettings, 'verificationFreshnessDays' | 'verificationUnknownPolicy' | 'verificationDisposablePolicy' | 'verificationRolePolicy'> & { verificationCatchAllPolicy?: WorkspaceSettings['verificationCatchAllPolicy'] }, now = Date.now()) {
   const reasons: string[] = [];
   if (input.status === 'INVALID') reasons.push('email verified as invalid');
   if (settings.verificationDisposablePolicy === 'block' && (input.disposable || input.rawResult?.toLowerCase().includes('disposable domain'))) reasons.push('email uses a known disposable domain');
-  const allowed = ['VALID', 'CATCH_ALL'].includes(input.status)
+  const allowed = input.status === 'VALID'
+    || (input.status === 'CATCH_ALL' && settings.verificationCatchAllPolicy !== 'block')
     || (input.status === 'UNKNOWN' && settings.verificationUnknownPolicy === 'allow')
     || (input.status === 'ROLE_BASED' && settings.verificationRolePolicy === 'allow');
-  if (!allowed && input.status !== 'INVALID') reasons.push(`email not eligible for sending (${input.status})`);
+  if (!allowed && input.status === 'CATCH_ALL') reasons.push('catch-all domains are blocked in email verification settings');
+  else if (!allowed && input.status !== 'INVALID') reasons.push(`email not eligible for sending (${input.status})`);
   if (input.roleBased && settings.verificationRolePolicy !== 'allow') reasons.push(`role-based address policy is ${settings.verificationRolePolicy}`);
   if (allowed && (!input.verifiedAt || now - input.verifiedAt.getTime() > settings.verificationFreshnessDays * 86_400_000)) reasons.push('email verification is stale or has no verification timestamp');
   return reasons;

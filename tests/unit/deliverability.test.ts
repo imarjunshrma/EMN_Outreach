@@ -19,6 +19,14 @@ it('keeps mailbox-full and policy bounces separate from permanent recipient supp
   expect(bounceFailureClass('5.2.2')).toBe('MAILBOX_FULL');
   expect(bounceFailureClass('4.1.0')).toBe('TEMPORARY_RECIPIENT_FAILURE');
   expect(bounceFailureClass('5.7.1')).toBe('POLICY_REJECTION');
+  // Other ways servers say "this mailbox does not exist".
+  for (const code of ['5.1.10', '5.1.6', '5.2.1', '5.1.3']) expect(bounceFailureClass(code)).toBe('INVALID_RECIPIENT');
+  expect(bounceFailureClass('5.4.1', '550 5.4.1 Recipient address rejected: Access denied')).toBe('INVALID_RECIPIENT');
+  expect(bounceFailureClass('5.4.1', '550 5.4.1 Access denied')).toBe('UNKNOWN_RECIPIENT_FAILURE');
+  expect(bounceFailureClass(null, '550 User unknown')).toBe('INVALID_RECIPIENT');
+  expect(bounceFailureClass('5.0.0', 'The email account that you tried to reach does not exist')).toBe('INVALID_RECIPIENT');
+  expect(bounceFailureClass('5.7.1', 'user unknown or blocked as spam')).toBe('POLICY_REJECTION');
+  expect(bounceFailureClass('4.4.7', 'user unknown')).toBe('TEMPORARY_RECIPIENT_FAILURE');
   expect(providerFailureClass(429)).toBe('THROTTLED');
   expect(providerFailureClass(undefined)).toBe('CONNECTION_OR_UNKNOWN');
 });

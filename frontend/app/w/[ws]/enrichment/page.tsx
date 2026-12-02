@@ -1,8 +1,9 @@
 'use client';
 
 import Link from 'next/link';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useWs, useWsMutation, useWsQuery } from '@/lib/hooks';
+import { VerificationProgress, verificationPollMs } from '@/components/verification-progress';
 import { Badge, Button, Card, Empty, Field, Input, Notice, PageHeader, QueryView, Table } from '@/components/ui';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -24,8 +25,10 @@ export default function Enrichment() {
   const [csvHasHeader, setCsvHasHeader] = useState(true);
   const batches = useWsQuery<any>('/email-verification/batches?page=1&pageSize=10', { refetchInterval: 5000 });
   const datasets = useWsQuery<any>('/email-verification/datasets');
-  const verificationResult = useWsQuery<any>(verification?.id ? `/email-verification/${verification.id}` : null, { refetchInterval: 2000 });
-  const verify = useWsMutation(() => ({ path: '/email-verification/verify', body: { email: verifyEmail } }), { onSuccess: (r: any) => setVerification(r) });
+  const [pollMs, setPollMs] = useState<number | undefined>(2000);
+  const verificationResult = useWsQuery<any>(verification?.id ? `/email-verification/${verification.id}` : null, { refetchInterval: pollMs });
+  useEffect(() => { setPollMs(verificationPollMs(verificationResult.data)); }, [verificationResult.data]);
+  const verify = useWsMutation(() => ({ path: '/email-verification/verify', body: { email: verifyEmail } }), { onSuccess: (r: any) => { setPollMs(2000); setVerification(r); } });
   const verifyBulk = useWsMutation(() => ({ path: '/email-verification/bulk', body: { emails: bulkEmails.split(/[\s,;]+/).map((e) => e.trim()).filter(Boolean) } }), { onSuccess: (r: any) => setBatchResult(r) });
   const runDiagnostics = useWsMutation(() => ({ path: '/email-verification/diagnostics', body: {} }), { onSuccess: (r: any) => setDiagnostic(r) });
   const refreshDataset = useWsMutation(() => ({ path: '/email-verification/datasets/refresh', body: {} }));
@@ -45,7 +48,7 @@ export default function Enrichment() {
             <div>
               <Field label="Verify one email"><Input type="email" value={verifyEmail} onChange={(e) => setVerifyEmail(e.target.value)} placeholder="person@example.com" /></Field>
               <Button className="mt-2" disabled={!verifyEmail.trim()} loading={verify.isPending} onClick={() => verify.mutate()}>Verify</Button>
-              {verification && <div className="mt-3"><Notice>{verificationResult.data?.details?.state === 'COMPLETE' ? <>{verificationResult.data.result}: DNS {verificationResult.data.details.dns?.status}; SMTP {verificationResult.data.details.smtp?.classification}; risk {verificationResult.data.details.risk?.score}/100. {verificationResult.data.details.attributes?.disposable ? 'Disposable; ' : ''}{verificationResult.data.details.attributes?.freeProvider ? 'Free provider; ' : ''}{verificationResult.data.details.attributes?.roleBased ? 'Role-based; ' : ''}Mailbox existence is not confirmed.</> : `Verification ${verification.id} is queued.`}</Notice></div>}
+              {verification && <div className="mt-3"><VerificationProgress id={verification.id} data={verificationResult.data ?? { ...verification, result: verification.status }} /></div>}
             </div>
             <div>
               <Field label="Bulk email list (one per line; up to 1,000 unique addresses)"><textarea className="input min-h-28 w-full" value={bulkEmails} onChange={(e) => setBulkEmails(e.target.value)} placeholder={'person1@example.com\nperson2@example.org'} /></Field>

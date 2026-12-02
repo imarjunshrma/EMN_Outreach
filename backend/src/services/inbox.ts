@@ -186,12 +186,17 @@ async function handleBounce(workspaceId: string, accountId: string, messageId: s
   const recipient = b.recipient ?? ob?.toAddress ?? null;
   const lead = recipient ? await db().lead.findUnique({ where: { workspaceId_emailNormalized: { workspaceId, emailNormalized: recipient } } }) : null;
   if (!lead && !ob) return;
-  const failureClass = bounceFailureClass(b.status);
+  const failureClass = bounceFailureClass(b.status, b.diagnostic);
   const type = b.hard ? 'BOUNCED_HARD' : 'BOUNCED_SOFT';
   const key = `${type}:${ob?.id ?? lead?.id}:${b.hard ? '' : messageId}`;
   await db().emailEvent.upsert({ where: { dedupeKey: key }, update: {}, create: { workspaceId, type, leadId: lead?.id ?? null, campaignId: ob?.campaignId, enrollmentId: ob?.enrollmentId, outboundEmailId: ob?.id, emailMessageId: messageId, emailAccountId: accountId, dedupeKey: key, metadata: { status: b.status, failureClass, recipient } } });
   await maybeAutoPauseMailboxOnBounce(workspaceId, accountId);
   if (!lead) return;
+  if (b.hard && failureClass !== 'INVALID_RECIPIENT') {
+    // Any other permanent failure (blocked as spam, mailbox full, rejected by policy): sending this prospect the next
+    // follow-up would only bounce again and push the mailbox toward its bounce-rate pause. Stop this sequence.
+    await stopEnrollmentsForLead(workspaceId, lead.id, 'STOPPED_BOUNCED', `hard bounce ${b.status ?? ''}`.trim(), ob?.campaignId ?? undefined);
+  }
   if (b.hard && failureClass === 'INVALID_RECIPIENT') {
     await addSuppression(workspaceId, { type: 'EMAIL', value: lead.emailNormalized, reason: 'HARD_BOUNCE', source: 'bounce', note: b.status ?? undefined }, WORKER_ACTOR);
     if (lead.status !== 'BOUNCED') await db().lead.update({ where: { id: lead.id }, data: { status: 'BOUNCED', emailVerificationStatus: 'INVALID', statusChanges: { create: { workspaceId, fromStatus: lead.status, toStatus: 'BOUNCED', reason: `bounce ${b.status ?? ''}` } } } });

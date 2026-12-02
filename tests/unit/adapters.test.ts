@@ -66,6 +66,28 @@ describe('MIME building & parsing', () => {
   });
 });
 
+describe('bounce parsing details', () => {
+  it('reads the status from the delivery report, keeps the diagnostic and ignores IP addresses in headers', async () => {
+    const raw = Buffer.from([
+      'Received: from relay (192.168.4.1.25)', 'From: Mail Delivery System <MAILER-DAEMON@mx.example.com>', 'To: me@ourco.com', 'Subject: Undelivered Mail Returned to Sender', 'Message-ID: <x@y>',
+      'Content-Type: multipart/report; report-type=delivery-status; boundary="B"', '', '--B', 'Content-Type: message/delivery-status', '',
+      'Final-Recipient: rfc822; bob@example.com', 'Status: 5.1.1', 'Diagnostic-Code: smtp; 550 5.1.1 <bob@example.com>: Recipient address rejected:', '  User unknown in virtual mailbox table', '--B--', '',
+    ].join('\r\n'));
+    const m = await parseRawMessage(raw, { providerMessageId: 'b2' });
+    expect(m.bounce).toMatchObject({ hard: true, status: '5.1.1', recipient: 'bob@example.com' });
+    expect(m.bounce?.diagnostic).toContain('User unknown in virtual mailbox table');
+  });
+
+  it('reads plain-text bounces without a report part', async () => {
+    const plain = (body: string) => Buffer.from(['From: MAILER-DAEMON@mail.example.org', 'To: me@ourco.com', 'Subject: Mail delivery failed: returning message to sender', 'Message-ID: <p@q>',
+      'Received: from x ([10.5.1.20])', '', body, ''].join('\r\n'));
+    const hard = await parseRawMessage(plain('A message could not be delivered.\r\n  bob@example.org\r\n    SMTP error from remote mail server after RCPT TO: 550 5.1.1 No such user here'), { providerMessageId: 'p1' });
+    expect(hard.bounce).toMatchObject({ hard: true, status: '5.1.1' });
+    const delay = await parseRawMessage(plain('This message has not yet been delivered. The server will keep trying.'), { providerMessageId: 'p2' });
+    expect(delay.bounce).toMatchObject({ hard: false, status: null });
+  });
+});
+
 describe('SMTP/IMAP safe errors', () => {
   it('maps SMTP auth and transient failures without exposing provider text', () => {
     const authErr = smtpError(Object.assign(new Error('password=secret-token'), { code: 'EAUTH' }));

@@ -1,9 +1,9 @@
 import { calculateEmailRisk, inspectEmail, validateEmailSyntax } from '../../../integrations/src/email-verification.js';
 import { db, Prisma } from '../core/db.js';
 import { config } from '../core/config.js';
-import { acquireLock } from '../core/redis.js';
+import { acquireLock, redis } from '../core/redis.js';
 import { rateLimit } from '../core/redis.js';
-import { classifyMailboxEvidence, probeRecipientSmtp, type SmtpResult } from '../../../integrations/src/email-verification-smtp.js';
+import { classifyMailboxEvidence, diagnoseSmtpConnectivity, probeRecipientSmtp, type SmtpResult } from '../../../integrations/src/email-verification-smtp.js';
 import { randomUUID } from 'node:crypto';
 import { isSuppressed } from './compliance.js';
 import { verificationDictionaries } from './email-verification-datasets.js';
@@ -65,6 +65,24 @@ export function sourceColumns(details: unknown): Record<string, unknown> {
   return { ...(d.originalRow !== undefined ? { originalRow: d.originalRow } : {}), ...(d.sourceRow !== undefined ? { sourceRow: d.sourceRow } : {}) };
 }
 
+export const SERVER_PORT_25_BLOCKED = 'This server cannot connect to mail servers on port 25 (many hosting providers block it), so mailbox checks cannot run. Ask your host to open outbound port 25, or switch Email verification to an external provider.';
+const EGRESS_KEY = 'email-verify-egress';
+
+/**
+ * Whether this server can open SMTP connections at all, tested against the verification sender's own mail server
+ * and remembered for 10 minutes. A failed connection to a prospect's server is only worth retrying when the
+ * server's own outbound port 25 works; otherwise every retry fails the same way for hours.
+ */
+export async function smtpEgressAvailable(mailFrom: string, timeoutMs: number) {
+  const known = await redis().get(EGRESS_KEY).catch(() => null);
+  if (known !== null) return known === '1';
+  const check = await diagnoseSmtpConnectivity(mailFrom, { enabled: true, timeoutMs });
+  // DNS or configuration problems say nothing about the network: keep the normal retries in that case.
+  const available = check.status !== 'UNAVAILABLE';
+  await redis().set(EGRESS_KEY, available ? '1' : '0', 'EX', 600).catch(() => undefined);
+  return available;
+}
+
 export async function processFirstPartyVerification(workspaceId: string, verificationId: string, attempt = 1) {
   const row = await db().emailVerification.findFirst({ where: { id: verificationId, workspaceId, provider: 'first-party-dns' } });
   if (!row) return { skipped: 'verification record not found' };
@@ -106,6 +124,11 @@ export async function processFirstPartyVerification(workspaceId: string, verific
       result.smtp = target.classification === 'POLICY_REJECTION' && isSenderIpBlocked(target.response)
         ? { ...target, reason: SENDER_IP_BLOCKED_REASON }
         : target;
+      if (['CONNECTION_TIMEOUT', 'CONNECTION_REFUSED', 'CONNECTION_RESET', 'SMTP_UNAVAILABLE'].includes(target.classification)
+        && !await smtpEgressAvailable(mailFrom, env.EMAIL_VERIFY_SMTP_TIMEOUT_MS)) {
+        // Finish now with UNKNOWN and the reason instead of retrying for hours: the next attempts cannot succeed.
+        result.smtp = { ...target, classification: 'SMTP_UNAVAILABLE', reason: SERVER_PORT_25_BLOCKED };
+      }
       if (controlAddress && target.classification === 'ACCEPTED_BUT_UNCONFIRMED') {
         controlResult = control ?? { classification: 'INCONCLUSIVE', durationMs: 0, reason: 'The server ended the session before the control recipient was checked' };
         const c = controlResult.classification;
@@ -130,7 +153,13 @@ export async function processFirstPartyVerification(workspaceId: string, verific
       // Retry later both when the target got a temporary answer and when the target was accepted but the catch-all
       // control could not be answered (temporary/greylisted/dropped): otherwise the address is stuck at UNKNOWN.
       if ((transient.includes(result.smtp.classification) || (controlResult && [...transient, 'SMTP_UNAVAILABLE', 'INCONCLUSIVE'].includes(controlResult.classification))) && attempt < 4) {
-        await db().emailVerification.updateMany({ where: { id: row.id, workspaceId, rawResult: 'processing' }, data: { rawResult: 'queued', step: attempt, details: { ...result, ...sourceColumns(row.details), state: 'RETRYING', attempt } } });
+        const delay = env.EMAIL_VERIFY_RETRY_DELAYS_MS[Math.min(attempt, env.EMAIL_VERIFY_RETRY_DELAYS_MS.length) - 1];
+        const retryReason = controlResult && result.smtp.classification === 'ACCEPTED_BUT_UNCONFIRMED'
+          ? `The mail server answered for this address but not for the catch-all check (${controlResult.classification})`
+          : `The mail server did not give a final answer (${result.smtp.classification})`;
+        await db().emailVerification.updateMany({ where: { id: row.id, workspaceId, rawResult: 'processing' }, data: { rawResult: 'queued', step: attempt, details: {
+          ...result, ...sourceColumns(row.details), state: 'RETRYING', attempt, maxAttempts: 4, retryReason, nextRetryAt: new Date(Date.now() + delay).toISOString(),
+        } } });
         throw new Error(`Temporary SMTP result ${controlResult && result.smtp.classification === 'ACCEPTED_BUT_UNCONFIRMED' ? `for the catch-all check (${controlResult.classification})` : result.smtp.classification}; scheduled retry ${attempt + 1}`);
       }
     } finally { await release(); }

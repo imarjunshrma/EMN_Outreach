@@ -643,7 +643,7 @@ describe('duplicate-send prevention & crash recovery', () => {
     const outbound = await db().outboundEmail.findFirstOrThrow({ where: { campaignId } });
     await engine.prepareOutbound(s.workspaceId, outbound.id);
     await db().emailAccount.update({ where: { id: outbound.emailAccountId }, data: {
-      provider: 'SMTP_IMAP',
+      provider: 'SMTP_IMAP', sendingProvider: 'custom_smtp', // an SMTP mailbox sends only once its provider is chosen
       connectionConfig: { smtpHost: 'smtp.example.com', smtpPort: 587, imapHost: 'imap.example.com', imapPort: 993, username: 'u' },
       credential: { update: { encryptedPassword: encryptSecret('pw') } },
     } });

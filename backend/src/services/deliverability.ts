@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { UNKNOWN_USER_TEXT } from '../../../integrations/src/email-verification-smtp.js';
 import { DateTime } from 'luxon';
 import { db, Prisma } from '../core/db.js';
 import { AUTH_SUMMARY_VERSION, mailboxProviderId, providerLabel } from '../../../shared/src/provider-registry.js';
@@ -115,10 +116,22 @@ export function providerFailureClass(status?: number, code?: string) {
   return 'PROVIDER_REJECTION';
 }
 
-export function bounceFailureClass(status: string | null | undefined) {
-  if (status === '5.1.1' || status === '5.1.3') return 'INVALID_RECIPIENT';
+// Status codes that mean "this mailbox does not exist or can never receive mail": 5.1.1 bad mailbox, 5.1.3 bad address
+// syntax, 5.1.10 Microsoft 365 recipient not found, 5.1.6 mailbox moved, 5.2.1 mailbox disabled.
+const INVALID_RECIPIENT_STATUS = ['5.1.1', '5.1.3', '5.1.10', '5.1.6', '5.2.1'];
+
+/**
+ * Classify a bounce from its enhanced status code and the server's diagnostic text. Servers often report a missing
+ * mailbox with other codes (Microsoft 365 "550 5.4.1 Recipient address rejected: Access denied") or only in words
+ * ("550 User unknown"), so the text is checked too. Security/policy blocks (5.7.x) are never treated as a bad address.
+ */
+export function bounceFailureClass(status: string | null | undefined, diagnostic?: string | null) {
+  const text = diagnostic ?? '';
+  if (status && INVALID_RECIPIENT_STATUS.includes(status)) return 'INVALID_RECIPIENT';
+  if (status === '5.4.1' && /recipient address rejected/i.test(text)) return 'INVALID_RECIPIENT';
   if (/^[45]\.2\.2$/.test(status ?? '')) return 'MAILBOX_FULL';
   if (/^[45]\.7\./.test(status ?? '')) return 'POLICY_REJECTION';
   if (status?.startsWith('4.')) return 'TEMPORARY_RECIPIENT_FAILURE';
+  if ((!status || status.startsWith('5.')) && UNKNOWN_USER_TEXT.test(text)) return 'INVALID_RECIPIENT';
   return 'UNKNOWN_RECIPIENT_FAILURE';
 }

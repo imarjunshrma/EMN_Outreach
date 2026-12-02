@@ -36,7 +36,7 @@ export function classifySmtpReply(reply: string): Pick<SmtpResult, 'classificati
   return { classification: 'INCONCLUSIVE', ...(Number.isFinite(code) ? { code } : {}), ...(enhancedCode ? { enhancedCode } : {}), response };
 }
 
-const UNKNOWN_USER_TEXT = /user unknown|unknown user|no such (user|mailbox|recipient)|mailbox (was )?(not found|unavailable|does not exist)|recipient (not found|unknown|does not exist)|address (does not exist|not found|unknown)|does not exist|invalid (recipient|mailbox|address)|unknown (recipient|mailbox|address)|user not found|no mailbox here|not a valid mailbox|undeliverable address|account (has been )?(disabled|deactivated)|recipient address rejected: (user unknown|unknown user|undeliverable)/i;
+export const UNKNOWN_USER_TEXT = /user unknown|unknown user|no such (user|mailbox|recipient)|mailbox (was )?(not found|unavailable|does not exist)|recipient (not found|unknown|does not exist)|address (does not exist|not found|unknown)|does not exist|invalid (recipient|mailbox|address)|unknown (recipient|mailbox|address)|user not found|no mailbox here|not a valid mailbox|undeliverable address|account (has been )?(disabled|deactivated)|recipient address rejected: (user unknown|unknown user|undeliverable)/i;
 
 /**
  * A recipient-level "this mailbox does not exist" answer. Covers RFC 3463 codes 5.1.1 (bad mailbox), 5.1.10
