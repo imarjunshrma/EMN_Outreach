@@ -9,7 +9,14 @@ const nextConfig = {
   poweredByHeader: false,
   // In production Nginx routes /api to the backend directly; this rewrite serves local development.
   async rewrites() {
-    return [{ source: '/api/:path*', destination: `${API}/api/:path*` }];
+    return [
+      { source: '/api/:path*', destination: `${API}/api/:path*` },
+      // OAuth discovery for the Claude / MCP connector (served by the API; production Nginx sends "/" to this app).
+      { source: '/.well-known/oauth-protected-resource', destination: `${API}/.well-known/oauth-protected-resource` },
+      { source: '/.well-known/oauth-protected-resource/:path*', destination: `${API}/.well-known/oauth-protected-resource/:path*` },
+      { source: '/.well-known/oauth-authorization-server', destination: `${API}/.well-known/oauth-authorization-server` },
+      { source: '/.well-known/oauth-authorization-server/:path*', destination: `${API}/.well-known/oauth-authorization-server` },
+    ];
   },
   async headers() {
     return [{ source: '/:path*', headers: [

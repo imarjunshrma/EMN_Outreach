@@ -7,6 +7,8 @@ import { AppError } from './core/errors.js';
 import { authenticate, errorHandler, requestId, securityHeaders } from './http/middleware.js';
 import { mountRoutes, routes } from './http/router.js';
 import { buildOpenApi } from './http/openapi.js';
+import { mountMcp } from './mcp/server.js';
+import { mountMcpOAuth } from './mcp/oauth.js';
 import * as accounts from './services/accounts.js';
 import * as compliance from './services/compliance.js';
 import * as ops from './services/ops.js';
@@ -154,6 +156,9 @@ export function createApp(): Express {
 
   app.get('/api/v1/openapi.json', (_req, res) => { res.json(buildOpenApi(routes)); });
 
+  // MCP connector for AI assistants (workspace API keys only); see backend/src/mcp/server.ts.
+  mountMcpOAuth(app);
+  mountMcp(app);
   mountRoutes(app);
   app.use('/api', (_req, res) => { res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Route not found' } }); });
   app.use(errorHandler);

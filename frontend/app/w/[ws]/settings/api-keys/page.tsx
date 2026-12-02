@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useWsMutation, useWsQuery } from '@/lib/hooks';
 import { fmtDate } from '@/lib/format';
 import { ROLES } from '@/lib/constants';
@@ -29,6 +29,27 @@ export default function ApiKeys() {
           {(rows) => <div className="card p-2"><Table head={['Name', 'Prefix', 'Role', 'Scopes', 'Last used', 'Expires', 'Status', '']}>{rows.map((k) => <tr key={k.id}><td className="td">{k.name}</td><td className="td font-mono text-xs">emn_{k.prefix}_…</td><td className="td"><Badge>{k.role}</Badge></td><td className="td text-xs">{k.scopes?.length ? k.scopes.join(' ') : 'all (role)'}</td><td className="td text-xs">{fmtDate(k.lastUsedAt)}</td><td className="td text-xs">{fmtDate(k.expiresAt)}</td><td className="td">{k.revokedAt ? <Badge color="red">revoked</Badge> : <Badge color="green">active</Badge>}</td><td className="td">{!k.revokedAt && <ConfirmButton variant="ghost" confirm="Revoke this key?" onConfirm={() => revoke.mutate(k.id)}>Revoke</ConfirmButton>}</td></tr>)}</Table></div>}
         </QueryView></div>
       </div>
+      <ClaudeConnector />
     </>
+  );
+}
+
+/** How to connect Claude (or any MCP client) to this workspace with an API key. */
+function ClaudeConnector() {
+  const [url, setUrl] = useState('');
+  useEffect(() => { setUrl(`${window.location.origin}/api/v1/mcp`); }, []);
+  return (
+    <div className="mt-6">
+      <Card title="Connect Claude">
+        <p className="text-sm text-slate-700">Claude can monitor this workspace, set up campaigns and handle replies through a custom connector. It acts with the access level you grant, every action is in the audit log, and anything that emails prospects, connects mailboxes or deletes data needs your yes in the chat first. API keys, your team, billing and provider keys are never reachable.</p>
+        <ol className="mt-3 list-decimal space-y-1 pl-5 text-sm text-slate-700">
+          <li>In Claude, open <b>Settings → Connectors → Add custom connector</b>.</li>
+          <li>Name it <b>Outvexa</b> and enter this server URL, then save:<div className="mt-1 flex items-center gap-2"><code className="break-all rounded bg-slate-100 px-2 py-1 text-xs">{url}</code><Button variant="secondary" onClick={() => void navigator.clipboard?.writeText(url)}>Copy</Button></div></li>
+          <li>Click <b>Connect</b>. You come back here to sign in, pick the workspace and an access level (<b>Everything</b> lets Claude also connect mailboxes and domains and manage services), and allow it.</li>
+          <li>Ask Claude something like “How are my Outvexa campaigns doing this week?”</li>
+        </ol>
+        <p className="mt-3 text-xs text-slate-500">Each connection appears above as a “(connector)” key; revoke it to disconnect. Without the sign-in step (Claude Code, or a Claude organization with request headers): create a key here and send it as <code className="rounded bg-slate-100 px-1">Authorization: Bearer emn_…</code>, e.g. <code className="rounded bg-slate-100 px-1">claude mcp add --transport http outvexa {url || '<url>'} --header "Authorization: Bearer emn_…"</code></p>
+      </Card>
+    </div>
   );
 }

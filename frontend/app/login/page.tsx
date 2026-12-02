@@ -17,7 +17,7 @@ function LoginForm() {
   const [busy, setBusy] = useState(false);
   async function finish() {
     const next = params.get('next');
-    router.replace(next && /^\/(w|org|platform|onboarding)\//.test(next) ? next : '/app');
+    router.replace(next && /^\/(w|org|platform|onboarding|oauth)\//.test(next) ? next : '/app');
   }
   async function submit(e: FormEvent) {
     e.preventDefault();
