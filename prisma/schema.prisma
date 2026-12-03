@@ -499,6 +499,7 @@ model Workspace {
   statusChanges               LeadStatusChange[]
   verifications               EmailVerification[]
   smartleadExports            SmartleadExportRecipient[]
+  verifierHealthRuns          VerifierHealthRun[]
   verificationBatches         EmailVerificationBatch[]
   verificationDomainOverrides EmailVerificationDomainOverride[]
   verificationRolePatterns    EmailVerificationRolePattern[]
@@ -1139,6 +1140,20 @@ model EmailVerification {
   @@index([batchId])
 }
 
+model VerifierHealthRun {
+  id String @id @default(uuid()) @db.Uuid
+  workspaceId String @db.Uuid
+  jobId String @unique
+  kind String
+  status String
+  evidence Json
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, createdAt])
+}
+
 model EmailVerificationAttempt {
   id             String   @id @default(uuid()) @db.Uuid
   verificationId String   @db.Uuid
@@ -1603,6 +1618,7 @@ model Template {
 }
 
 model Campaign {
+  singleEmail Boolean @default(false)
   id                   String         @id @default(uuid()) @db.Uuid
   workspaceId          String         @db.Uuid
   name                 String

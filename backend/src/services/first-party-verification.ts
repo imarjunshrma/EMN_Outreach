@@ -245,6 +245,10 @@ export async function processFirstPartyVerification(workspaceId: string, verific
   const checkedAt = new Date();
   const evidenceStrength = classification === 'VALID' || classification === 'INVALID' ? 'STRONG'
     : classification === 'CATCH_ALL' || classification === 'RISKY' ? 'LIMITED' : 'INCONCLUSIVE';
+  const infrastructure = method === 'SMTP' ? await db().verifierHealthRun.findFirst({
+    where: { workspaceId, createdAt: { gte: new Date(Date.now() - 24 * 3600_000) } },
+    orderBy: { createdAt: 'desc' }, select: { id: true, status: true, createdAt: true },
+  }) : null;
   const stored = {
     ...result, primaryStatus: classification, evidenceStrength, verificationMethod: method,
     ...sourceColumns(row.details), state: 'COMPLETE', checkedAt: checkedAt.toISOString(),
@@ -256,7 +260,7 @@ export async function processFirstPartyVerification(workspaceId: string, verific
     if (!updated.count) return;
     await tx.emailVerificationAttempt.create({ data: {
       verificationId: row.id, attempt, method,
-      evidence: result, durationMs: Date.now() - startedAt,
+      evidence: { ...result, ...(infrastructure ? { infrastructure: { ...infrastructure, createdAt: infrastructure.createdAt.toISOString() } } : {}) }, durationMs: Date.now() - startedAt,
     } });
     const linkedLeadId = row.leadId ?? (await tx.lead.findUnique({ where: { workspaceId_emailNormalized: { workspaceId, emailNormalized: row.email } }, select: { id: true } }))?.id;
     if (linkedLeadId) {

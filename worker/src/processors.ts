@@ -136,6 +136,8 @@ export const HANDLERS: Record<QueueName, Record<string, Handler>> = {
   },
   [QUEUES.knowledgeImport]: knowledgeImportHandlers(),
   [QUEUES.verify]: {
+    'verify.infrastructure': async (j) => (await import('../../backend/src/services/verifier-health.js')).runVerifierHealth(s(j.data.workspaceId), j.data.kind === 'connectivity' ? 'connectivity' : 'full', s(j.id)),
+
     'verify.connectivity': async (j) => (await import('../../backend/src/services/verification-readiness.js')).checkVerificationWorkerConnectivity(s(j.data.workspaceId)),
     'verify.lead': async (j) => enrichment.verifyQueued(s(j.data.workspaceId), s(j.data.leadId), { force: !!j.data.force, ...(typeof j.data.freshDays === 'number' ? { freshDays: j.data.freshDays } : {}) }),
     'verify.address': async (j) => {
@@ -171,6 +173,8 @@ export const HANDLERS: Record<QueueName, Record<string, Handler>> = {
   [QUEUES.aiCodex]: AI_WORKFLOW_HANDLERS(),
   [QUEUES.aiApi]: AI_WORKFLOW_HANDLERS(),
   [QUEUES.maintenance]: {
+    'verifier.health.schedule': async (j) => (await import('../../backend/src/services/verifier-health.js')).scheduleVerifierHealth(j.data.kind === 'connectivity' ? 'connectivity' : 'full', s(j.id)),
+
     'smartlead.reconcile': async () => (await import('../../backend/src/services/smartlead-sync.js')).reconcileSmartleadExports(),
     'aiSubscriptions.refreshLimits': async () => (await import('../../backend/src/services/ai-subscriptions.js')).refreshLimits(),
     'reports.daily': async () => insights.runScheduledReports(),

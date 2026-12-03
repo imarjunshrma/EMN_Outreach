@@ -312,6 +312,38 @@ route({ method: 'get', path: '/w/:workspaceId/email-verification/diagnostics/:jo
   },
 });
 
+route({ method: 'get', path: '/w/:workspaceId/email-verification/infrastructure', tag: 'Enrichment', summary: 'Read verifier worker infrastructure health history', auth: 'workspace', role: 'ADMIN',
+  handler: async (c) => {
+    const where = { workspaceId: c.workspaceId };
+    const [history, latestFull, lastSuccessful, lastFailed, workers] = await Promise.all([
+      db().verifierHealthRun.findMany({ where, orderBy: { createdAt: 'desc' }, take: 30 }),
+      db().verifierHealthRun.findFirst({ where: { ...where, kind: 'full' }, orderBy: { createdAt: 'desc' } }),
+      db().verifierHealthRun.findFirst({ where: { ...where, status: 'HEALTHY' }, orderBy: { createdAt: 'desc' }, select: { createdAt: true } }),
+      db().verifierHealthRun.findFirst({ where: { ...where, status: 'UNHEALTHY' }, orderBy: { createdAt: 'desc' }, select: { createdAt: true } }),
+      queue(QUEUES.verify).getWorkersCount().catch(() => null),
+    ]);
+    return { history, latestFull, lastSuccessful, lastFailed, workers };
+  },
+});
+
+route({ method: 'post', path: '/w/:workspaceId/email-verification/infrastructure', tag: 'Enrichment', summary: 'Queue an infrastructure audit on the verification worker', auth: 'workspace', role: 'ADMIN', status: 202, rateLimit: { limit: 5, windowSec: 3600, key: 'workspace' },
+  body: z.object({ kind: z.enum(['full', 'connectivity']).default('full') }).default({ kind: 'full' }),
+  handler: async (c) => {
+    const slot = Math.floor(Date.now() / 30_000);
+    const job = await enqueue(QUEUES.verify, 'verify.infrastructure', { workspaceId: c.workspaceId, kind: c.body.kind }, { jobId: `infra-manual-${c.workspaceId}-${c.body.kind}-${slot}` });
+    await audit(c.workspaceId, c.actor, 'verification.infrastructure_queued', { type: 'verifier_health_job', id: job.id }, { kind: c.body.kind });
+    return { jobId: job.id };
+  },
+});
+
+route({ method: 'get', path: '/w/:workspaceId/email-verification/infrastructure/:jobId', tag: 'Enrichment', summary: 'Read a workspace infrastructure job status', auth: 'workspace', role: 'ADMIN',
+  handler: async (c) => {
+    const job = await queue(QUEUES.verify).getJob(c.params.jobId);
+    if (!job || job.name !== 'verify.infrastructure' || job.data.workspaceId !== c.workspaceId) throw NotFound('Infrastructure audit');
+    return { state: await job.getState() };
+  },
+});
+
 route({ method: 'get', path: '/w/:workspaceId/email-verification/:id', tag: 'Enrichment', summary: 'Get tenant-scoped first-party verification result', auth: 'workspace', role: 'VIEWER', handler: async (c) => {
   const result = await db().emailVerification.findFirst({ where: { id: c.params.id, workspaceId: c.workspaceId, provider: 'first-party-dns' } });
   if (!result) throw NotFound('Verification');

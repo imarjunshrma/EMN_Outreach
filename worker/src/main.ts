@@ -96,6 +96,11 @@ async function schedules() {
   await queue(QUEUES.maintenance).upsertJobScheduler('tenant-purge', { pattern: '23 1 * * *' }, { name: 'tenant.purge', data: {} });
   await queue(QUEUES.maintenance).upsertJobScheduler('task-reminders', { every: 300_000 }, { name: 'maintenance.taskReminders', data: {} });
   await queue(QUEUES.maintenance).upsertJobScheduler('smartlead-export-reconciliation', { every: 60_000 }, { name: 'smartlead.reconcile', data: {} });
+  for (const [kind, minutes] of [['full', cfg.VERIFIER_HEALTH_FULL_MINUTES], ['connectivity', cfg.VERIFIER_HEALTH_CONNECTIVITY_MINUTES]] as const) {
+    const id = `verifier-health-${kind}`;
+    if (minutes) await queue(QUEUES.maintenance).upsertJobScheduler(id, { every: minutes * 60_000 }, { name: 'verifier.health.schedule', data: { kind } });
+    else await queue(QUEUES.maintenance).removeJobScheduler(id);
+  }
   await queue(QUEUES.maintenance).upsertJobScheduler('verification-datasets-daily', { pattern: '41 2 * * *' }, { name: 'emailVerification.datasets.refresh', data: {} });
   await queue(QUEUES.maintenance).upsertJobScheduler('mailbox-readiness-daily', { pattern: '31 5 * * *' }, { name: 'maintenance.mailboxReadiness', data: {} });
   await queue(QUEUES.maintenance).upsertJobScheduler('knowledge-import-recovery', { every: 60_000 }, { name: 'knowledge.import.recover', data: {} });

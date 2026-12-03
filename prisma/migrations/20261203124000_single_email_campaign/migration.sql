@@ -1,0 +1,1 @@
+ALTER TABLE "Campaign" ADD COLUMN "singleEmail" BOOLEAN NOT NULL DEFAULT false;

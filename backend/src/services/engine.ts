@@ -62,7 +62,8 @@ const patchSettingsShape = Object.fromEntries(Object.entries(campaignSettingsSha
 };
 export const CampaignUpdateSchema = z.object(patchSettingsShape).partial();
 
-export const CampaignCreateSchema = CampaignSettingsSchema.extend({ emailSequenceUploadId: z.uuid().optional(), contentSource: z.enum(['ai', 'uploaded']).optional() });
+export const CampaignCreateSchema = CampaignSettingsSchema.extend({ emailSequenceUploadId: z.uuid().optional(), contentSource: z.enum(['ai', 'uploaded', 'single']).optional(),
+  singleMessage: z.object({ subject: z.string().trim().min(1).max(300), body: z.string().trim().min(1).max(10000), listId: z.uuid(), accountId: z.uuid() }).optional() });
 
 export const CampaignAiSchema = z.object({
   aiProfileId: z.string().uuid().nullable().optional(),
@@ -108,7 +109,11 @@ async function findListWithExactLeads(tx: Prisma.TransactionClient, workspaceId:
 }
 
 export async function createCampaign(workspaceId: string, input: z.infer<typeof CampaignCreateSchema>, actor: Actor) {
-  const { contentSource, ...settings } = input;
+  const { contentSource, singleMessage, ...settings } = input;
+  const singleEmail = contentSource === 'single';
+  if ((singleEmail && input.emailSequenceUploadId) || (!singleEmail && singleMessage)) {
+    throw BadRequest('VALIDATION_FAILED', 'Choose one campaign content source.');
+  }
   const defaultSteps: Array<{ order: number; delayDays: number; threadMode: 'NEW_THREAD' | 'REPLY_IN_THREAD'; subject: string; body: string }> = [
     { order: 1, delayDays: 0, threadMode: 'NEW_THREAD', subject: 'Quick question, {{firstName|there}}', body: 'Hi {{firstName|there}},\n\n[Write your message here]\n\nBest,\n{{sender.name}}' }, // a campaign cannot be approved until this is replaced
     { order: 2, delayDays: 3, threadMode: 'REPLY_IN_THREAD', subject: 'Re: Quick question', body: 'Hi {{firstName|there}},\n\nJust following up on my note. Would it be useful if I shared a short example of our work, or should I close the loop?\n\nBest,\n{{sender.name}}' },
@@ -117,6 +122,16 @@ export async function createCampaign(workspaceId: string, input: z.infer<typeof 
   ];
   const c = await db().$transaction(async tx => {
     let listId: string | undefined;
+    if (singleMessage) {
+      const list = await tx.leadList.findFirst({ where: { workspaceId, id: singleMessage.listId }, select: { id: true } });
+      if (!list) throw NotFound('Lead list');
+      const mailbox = await tx.emailAccount.findFirst({ where: { workspaceId, id: singleMessage.accountId, status: 'CONNECTED', operatorPaused: false }, select: { id: true } });
+      if (!mailbox) throw BadRequest('ACCOUNT_NOT_CONNECTED', 'Select a connected sending mailbox.');
+      listId = list.id;
+    }
+    const steps = singleEmail
+      ? [{ ...defaultSteps[0], ...(singleMessage ? { subject: singleMessage.subject, body: singleMessage.body } : {}) }]
+      : defaultSteps;
     if (input.emailSequenceUploadId) {
       const upload = await tx.emailSequenceUpload.findFirst({ where: { id: input.emailSequenceUploadId, workspaceId }, select: { id: true } });
       if (!upload) throw NotFound('Email sequence upload');
@@ -136,9 +151,10 @@ export async function createCampaign(workspaceId: string, input: z.infer<typeof 
       : undefined);
     return tx.campaign.create({
       data: {
-        workspaceId, ...settings, emailSequenceUploadId, sendingPolicy: input.sendingPolicy ?? Prisma.DbNull, sendingWindow: input.sendingWindow as Prisma.InputJsonValue,
+        workspaceId, ...settings, singleEmail, ...(singleEmail ? { reviewMode: 'NONE' as const, usePregeneratedAi: false } : {}), emailSequenceUploadId, sendingPolicy: input.sendingPolicy ?? Prisma.DbNull, sendingWindow: input.sendingWindow as Prisma.InputJsonValue,
         ...(listId ? { lists: { create: { workspaceId, listId } } } : {}),
-        sequence: { create: { workspaceId, steps: { create: defaultSteps.map(step => ({
+        ...(singleMessage ? { accounts: { create: { workspaceId, emailAccountId: singleMessage.accountId } } } : {}),
+        sequence: { create: { workspaceId, steps: { create: steps.map(step => ({
           workspaceId, order: step.order, delayDays: step.delayDays, threadMode: emailSequenceUploadId ? 'NEW_THREAD' : step.threadMode,
           variants: { create: { workspaceId, label: 'A', subject: emailSequenceUploadId ? '' : step.subject, body: emailSequenceUploadId ? 'Uploaded email' : step.body } },
         })) } } },
@@ -251,6 +267,10 @@ export async function updateCampaign(workspaceId: string, id: string, input: Par
 export async function saveSequence(workspaceId: string, id: string, input: z.infer<typeof SequenceSchema>, actor: Actor) {
   const c = await getCampaignOr404(workspaceId, id);
   if (!EDITABLE_STATES.includes(c.status)) throw new AppError('CAMPAIGN_STATE', `Cannot edit a ${c.status} campaign`, 409);
+  if (c.singleEmail && (input.steps.length !== 1 || input.steps[0].variants.length !== 1
+    || input.steps[0].personalizationMode !== 'TEMPLATE_ONLY' || input.steps[0].condition !== 'ALWAYS')) {
+    throw BadRequest('VALIDATION_FAILED', 'Single email campaigns use one message with no follow-ups or AI.');
+  }
   if (c.emailSequenceUploadId && (input.steps.length !== 4 || input.steps.some(step => step.personalizationMode !== 'TEMPLATE_ONLY' || step.condition !== 'ALWAYS'))) {
     throw BadRequest('VALIDATION_FAILED', 'Uploaded sequences use four schedule slots, unconditional timing and uploaded content only.');
   }
@@ -482,6 +502,7 @@ export async function activatePreparation(workspaceId: string, id: string, actor
         return { skipped: true };
       }
     }
+    if (campaign.singleEmail) throw BadRequest('VALIDATION_FAILED', 'Single email campaigns use the saved message.');
     if (campaign.emailSequenceUploadId) throw BadRequest('VALIDATION_FAILED', 'Uploaded-sheet campaigns use the imported content.');
     if (!['DRAFT', 'PREPARING'].includes(campaign.status)) throw new AppError('CAMPAIGN_STATE', 'Only draft campaigns can activate preparation', 409);
     await (await import('./billing.js')).assertEntitled(workspaceId, 'active');
@@ -1765,7 +1786,7 @@ export async function duplicateCampaign(workspaceId: string, id: string, name: s
     where: { workspaceId, uploadId: c.emailSequenceUploadId }, select: { leadId: true },
   });
   const copy = await createCampaign(workspaceId, {
-    ...settings, contentSource: c.emailSequenceUploadId ? 'uploaded' : undefined,
+    ...settings, contentSource: c.singleEmail ? 'single' : c.emailSequenceUploadId ? 'uploaded' : undefined,
     emailSequenceUploadId: hasUploadedSequences ? c.emailSequenceUploadId! : undefined,
   }, actor);
   await saveSequence(workspaceId, copy.id, SequenceSchema.parse({ steps: stepsOf(c) }), actor);

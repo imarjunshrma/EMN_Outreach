@@ -60,7 +60,7 @@ export default function CampaignDetail() {
           </>}
             actions={<>
               <Button variant="secondary" loading={validate.isPending} onClick={() => { if (c.status === 'PREPARING') setTab('settings'); validate.mutate(); }}>Validate sending setup</Button>
-              {!c.emailSequenceUploadId && ['DRAFT', 'PREPARING'].includes(c.status) && <Button variant="secondary" loading={action.isPending} onClick={() => { setTab('ai'); action.mutate({ a: 'prepare', body: { autonomous: true, afterLeadId: latestPreparation?.options?.nextLeadId ?? undefined } }); }}>{latestPreparation?.options?.nextLeadId ? 'Continue draft preparation' : c.status === 'PREPARING' ? 'Run draft preparation again' : 'Prepare drafts'}</Button>}
+              {!c.singleEmail && !c.emailSequenceUploadId && ['DRAFT', 'PREPARING'].includes(c.status) && <Button variant="secondary" loading={action.isPending} onClick={() => { setTab('ai'); action.mutate({ a: 'prepare', body: { autonomous: true, afterLeadId: latestPreparation?.options?.nextLeadId ?? undefined } }); }}>{latestPreparation?.options?.nextLeadId ? 'Continue draft preparation' : c.status === 'PREPARING' ? 'Run draft preparation again' : 'Prepare drafts'}</Button>}
               {c.status === 'PREPARING' && <Button variant="secondary" onClick={() => action.mutate({ a: 'pause' })}>{latestPreparation?.status === 'COMPLETED' && !latestPreparation?.options?.nextLeadId ? 'Return to campaign setup' : 'Pause draft preparation'}</Button>}
               {['DRAFT', 'PENDING_APPROVAL'].includes(c.status) && c.status === 'DRAFT' && <Button onClick={() => action.mutate({ a: 'submit' })} loading={action.isPending}>Submit for approval</Button>}
               {c.status === 'PENDING_APPROVAL' && <Button onClick={() => action.mutate({ a: 'approve' })} loading={action.isPending}>Approve</Button>}
@@ -80,9 +80,12 @@ export default function CampaignDetail() {
           )}
           {['RUNNING', 'PAUSED', 'COMPLETED'].includes(c.status) && <PipelinePanel campaignId={c.id} />}
           {['APPROVED', 'RUNNING', 'PAUSED'].includes(c.status) && <div className="mb-4"><Notice kind="warning">Editing the sequence or settings sends this campaign back for approval and stops sending until it is re-approved.</Notice></div>}
-          <Tabs active={tab} onChange={setTab} tabs={[...(c.emailSequenceUploadId ? [{ id: 'sheets', label: 'Email sheets' }] : []), { id: 'sequence', label: c.emailSequenceUploadId ? 'Sequence timing' : 'Sequence builder' }, ...(!c.emailSequenceUploadId ? [{ id: 'ai', label: 'AI personalization' }, ...(owner.allowed ? [{ id: 'mygen', label: 'Generate with my AI' }] : [])] : []), { id: 'preview', label: c.emailSequenceUploadId ? 'Preview uploaded emails' : 'Preview & test' }, { id: 'settings', label: 'Settings & schedule' }, { id: 'audience', label: 'Lists & mailboxes' }, { id: 'recipients', label: 'Recipients' }, { id: 'review', label: 'Review queue' }, { id: 'log', label: 'Send log' }, { id: 'activity', label: 'Activity' }, { id: 'results', label: 'A/B & step results' }, { id: 'versions', label: 'Versions' }]} />
+          <Tabs active={tab} onChange={setTab} tabs={c.singleEmail ? [
+            { id: 'sequence', label: 'Message' }, { id: 'audience', label: 'List & mailbox' }, { id: 'preview', label: 'Preview & test' },
+            { id: 'recipients', label: 'Recipients' }, { id: 'log', label: 'Send log' },
+          ] : [...(c.emailSequenceUploadId ? [{ id: 'sheets', label: 'Email sheets' }] : []), { id: 'sequence', label: c.emailSequenceUploadId ? 'Sequence timing' : 'Sequence builder' }, ...(!c.emailSequenceUploadId ? [{ id: 'ai', label: 'AI personalization' }, ...(owner.allowed ? [{ id: 'mygen', label: 'Generate with my AI' }] : [])] : []), { id: 'preview', label: c.emailSequenceUploadId ? 'Preview uploaded emails' : 'Preview & test' }, { id: 'settings', label: 'Settings & schedule' }, { id: 'audience', label: 'Lists & mailboxes' }, { id: 'recipients', label: 'Recipients' }, { id: 'review', label: 'Review queue' }, { id: 'log', label: 'Send log' }, { id: 'activity', label: 'Activity' }, { id: 'results', label: 'A/B & step results' }, { id: 'versions', label: 'Versions' }]} />
           {tab === 'sheets' && c.emailSequenceUploadId && <CampaignEmailSheets campaignId={c.id} status={c.status} />}
-          {tab === 'sequence' && (c.emailSequenceUploadId ? <EmailSheetSchedule campaignId={c.id} steps={c.sequence?.steps ?? []} /> : <SequenceBuilder campaign={c} />)}
+          {tab === 'sequence' && (c.emailSequenceUploadId ? <EmailSheetSchedule campaignId={c.id} steps={c.sequence?.steps ?? []} /> : c.singleEmail ? <SingleEmailEditor key={c.sequence?.steps?.[0]?.variants?.[0]?.id} campaign={c} /> : <SequenceBuilder campaign={c} />)}
           {tab === 'ai' && !c.emailSequenceUploadId && <CampaignAiPanel campaign={c} />}
           {tab === 'mygen' && !c.emailSequenceUploadId && owner.allowed && <MyAiGenerate campaignId={c.id} />}
           {tab === 'preview' && (c.emailSequenceUploadId ? <EmailSheetPreview campaign={c} /> : <PreviewPanel campaign={c} />)}
@@ -100,7 +103,7 @@ export default function CampaignDetail() {
             <SettingsForm campaign={c} />
           </>}
           {tab === 'audience' && <Audience campaign={c} />}
-          {tab === 'recipients' && <Recipients id={id} canGenerate={owner.allowed && !c.emailSequenceUploadId} />}
+          {tab === 'recipients' && <Recipients id={id} canGenerate={owner.allowed && !c.singleEmail && !c.emailSequenceUploadId} />}
           {tab === 'review' && <ReviewPanel campaignId={id} />}
           {tab === 'log' && <SendLog id={id} />}
           {tab === 'activity' && <CampaignActivity id={id} />}
@@ -109,6 +112,24 @@ export default function CampaignDetail() {
       )}
     </QueryView>
   );
+}
+
+function SingleEmailEditor({ campaign }: { campaign: { id: string; status: string; sequence?: { steps: Array<{ variants: Array<{ subject: string; body: string }> }> } } }) {
+  const variant = campaign.sequence?.steps[0]?.variants[0];
+  const [subject, setSubject] = useState(variant?.subject ?? '');
+  const [body, setBody] = useState(variant?.body ?? '');
+  const editable = ['DRAFT', 'PENDING_APPROVAL', 'APPROVED', 'RUNNING', 'PAUSED'].includes(campaign.status);
+  const save = useWsMutation(() => ({
+    path: `/campaigns/${campaign.id}/sequence`, method: 'PUT',
+    body: { steps: [{ delayDays: 0, variants: [{ label: 'A', subject: subject.trim(), body: body.trim() }] }] },
+  }), { success: 'Message saved' });
+  return <Card title="Message">
+    <Field label="Subject"><Input disabled={!editable} maxLength={300} value={subject} onChange={e => setSubject(e.target.value)} /></Field>
+    <Field label="Message" hint="Use {{firstName|there}} to personalize the greeting.">
+      <textarea className="input min-h-40 w-full" disabled={!editable} maxLength={10000} value={body} onChange={e => setBody(e.target.value)} />
+    </Field>
+    {editable && <Button disabled={!subject.trim() || !body.trim()} loading={save.isPending} onClick={() => save.mutate()}>Save message</Button>}
+  </Card>;
 }
 
 function SequenceBuilder({ campaign }: { campaign: any }) {
@@ -278,7 +299,7 @@ function Audience({ campaign }: { campaign: any }) {
         <Button className="mt-3" loading={saveLists.isPending} onClick={() => saveLists.mutate()}>Save lists</Button>
       </Card>
       <Card title="Sending mailboxes" actions={<Link className="text-sm text-brand-700" href={`/w/${ws}/email-accounts`}>Manage mailboxes</Link>}>
-        <p className="mb-2 text-xs text-slate-500">Each prospect is assigned one mailbox when enrolled and keeps it for every follow-up and reply. There is no rotation between mailboxes.</p>
+        <p className="mb-2 text-xs text-slate-500">{campaign.singleEmail ? 'Choose the mailbox for this message.' : 'Each prospect is assigned one mailbox when enrolled and keeps it for every follow-up and reply. There is no rotation between mailboxes.'}</p>
         {(accounts.data ?? []).length === 0 ? <Empty title="No mailboxes connected" /> : (accounts.data ?? []).map((a) => <Checkbox key={a.id} label={`${a.emailAddress} — ${a.status.toLowerCase()} · ${a.sentToday}/${a.dailySendLimit} today`} checked={accountIds.includes(a.id)} onChange={() => toggle(accountIds, setAccountIds, a.id)} />)}
         <Button className="mt-3" loading={saveAccounts.isPending} onClick={() => saveAccounts.mutate()}>Save mailboxes</Button>
       </Card>

@@ -17,12 +17,16 @@ export default function Campaigns() {
   const [open, setOpen] = useState(false);
   const [name, setName] = useState('');
   const [source, setSource] = useState('ai');
+  const [singleMessage, setSingleMessage] = useState({ subject: '', body: 'Hi {{firstName|there}},\n\n', listId: '', accountId: '' });
+  const lists = useWsQuery<Array<{ id: string; name: string; memberCount: number }>>(open && source === 'single' ? '/lists' : null);
+  const mailboxes = useWsQuery<Array<{ id: string; emailAddress: string; status: string; operatorPaused: boolean }>>(open && source === 'single' ? '/email-accounts' : null);
+  const singleReady = !!(singleMessage.subject.trim() && singleMessage.body.trim() && singleMessage.listId && singleMessage.accountId);
   const [uploadId, setUploadId] = useState('');
   const [folder, setFolder] = useState('');
   const [tag, setTag] = useState('');
   const [org, setOrg] = useState<{ id: string; folder: string; tags: string } | null>(null);
   const organize = useWsMutation(() => ({ path: `/campaigns/${org!.id}/organize`, method: 'PATCH', body: { folder: org!.folder.trim() || null, tags: org!.tags.split(',').map((t) => t.trim()).filter(Boolean) } }), { success: 'Saved', onSuccess: () => setOrg(null) });
-  const create = useWsMutation(() => ({ path: '/campaigns', body: { name, contentSource: source, ...(source === 'uploaded' && uploadId ? { emailSequenceUploadId: uploadId } : {}) } }), { success: 'Campaign created', onSuccess: (r: unknown) => router.push(`/w/${ws}/campaigns/${(r as { id: string }).id}`) });
+  const create = useWsMutation(() => ({ path: '/campaigns', body: { name, contentSource: source, ...(source === 'single' ? { singleMessage } : {}), ...(source === 'uploaded' && uploadId ? { emailSequenceUploadId: uploadId } : {}) } }), { success: 'Campaign created', onSuccess: (r: unknown) => router.push(`/w/${ws}/campaigns/${(r as { id: string }).id}`) });
   return (
     <>
       <PageHeader title="Campaigns & sequences" subtitle="Build a sequence, pick lists and mailboxes, submit for approval. Nothing is sent until a manager approves the exact content." actions={<Button onClick={() => setOpen(true)}>New campaign</Button>} />
@@ -50,11 +54,23 @@ export default function Campaigns() {
       <Modal open={!!org} onClose={() => setOrg(null)} title="Folder & tags" footer={<Button loading={organize.isPending} onClick={() => organize.mutate()}>Save</Button>}>
         {org && <><Field label="Folder"><Input value={org.folder} onChange={(e) => setOrg({ ...org, folder: e.target.value })} placeholder="Q1 — US doctors" /></Field><Field label="Tags (comma separated)"><Input value={org.tags} onChange={(e) => setOrg({ ...org, tags: e.target.value })} /></Field><p className="mt-2 text-xs text-slate-500">Organising does not change the campaign’s approval.</p></>}
       </Modal>
-      <Modal open={open} onClose={() => setOpen(false)} title="New campaign" footer={<Button disabled={!name.trim()} loading={create.isPending} onClick={() => create.mutate()}>Create</Button>}>
+      <Modal open={open} onClose={() => setOpen(false)} title="New campaign" footer={<Button disabled={!name.trim() || (source === 'single' && !singleReady)} loading={create.isPending} onClick={() => create.mutate()}>Create</Button>}>
         <Field label="Name"><Input value={name} onChange={(e) => setName(e.target.value)} aria-label="Campaign name" placeholder="UK consultants — podcast growth" /></Field>
         <Field label="Campaign type"><Select value={source} onChange={event => setSource(event.target.value)} options={[
-          { value: 'ai', label: 'AI-generated emails' }, { value: 'uploaded', label: 'Uploaded Email Sheet' },
+          { value: 'single', label: 'Single email (job applications)' }, { value: 'ai', label: 'AI-generated emails' }, { value: 'uploaded', label: 'Uploaded Email Sheet' },
         ]} /></Field>
+        {source === 'single' && <>
+          <Field label="Lead list"><Select value={singleMessage.listId} onChange={e => setSingleMessage({ ...singleMessage, listId: e.target.value })} options={[
+            { value: '', label: 'Select a lead list' }, ...(lists.data ?? []).map(list => ({ value: list.id, label: `${list.name} (${list.memberCount})` })),
+          ]} /></Field>
+          <Field label="Sending mailbox"><Select value={singleMessage.accountId} onChange={e => setSingleMessage({ ...singleMessage, accountId: e.target.value })} options={[
+            { value: '', label: 'Select a sending mailbox' }, ...(mailboxes.data ?? []).filter(mailbox => mailbox.status === 'CONNECTED' && !mailbox.operatorPaused).map(mailbox => ({ value: mailbox.id, label: mailbox.emailAddress })),
+          ]} /></Field>
+          <Field label="Subject"><Input maxLength={300} value={singleMessage.subject} onChange={e => setSingleMessage({ ...singleMessage, subject: e.target.value })} /></Field>
+          <Field label="Message" hint="Use {{firstName|there}} to greet each recipient by first name, with ‘there’ as the fallback. You can paste a link to your CV.">
+            <textarea className="input min-h-32 w-full" maxLength={10000} value={singleMessage.body} onChange={e => setSingleMessage({ ...singleMessage, body: e.target.value })} />
+          </Field>
+        </>}
         {source === 'uploaded' && <><p className="mb-3 text-sm text-slate-600">Create now and add sheets from the campaign, or choose your first sheet below.</p><EmailSheetPicker uploadId={uploadId} onChange={setUploadId} /></>}
       </Modal>
     </>

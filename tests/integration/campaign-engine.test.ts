@@ -60,6 +60,29 @@ async function runPipeline(now: Date) {
 }
 
 describe('campaign lifecycle & approval', () => {
+  it('sends one personalized message for a single email campaign', async () => {
+    const s = await createUserSession('owner@x.com');
+    const mailbox = await addMailbox(s.workspaceId);
+    const lead = await addLead(s.workspaceId, 'recruiter@example.com', { firstName: 'Morgan' });
+    const list = await db().leadList.create({ data: {
+      workspaceId: s.workspaceId, name: 'Recruiters',
+      members: { create: { workspaceId: s.workspaceId, leadId: lead.id } },
+    } });
+    const path = `/api/v1/w/${s.workspaceId}/campaigns`;
+    const h = { 'x-csrf-token': s.csrf };
+    const message = { subject: 'Application', body: 'Hi {{firstName|there}}, here is my CV link: https://example.com/cv', listId: list.id, accountId: mailbox.id };
+    const created = await s.agent.post(path).set(h).send({ name: 'Job applications', contentSource: 'single', singleMessage: message, sendingWindow: ALWAYS });
+    expect(created.status).toBe(201);
+    expect(created.body.singleEmail).toBe(true);
+    const step = { delayDays: 0, variants: [{ label: 'A', subject: message.subject, body: message.body }] };
+    expect((await s.agent.put(`${path}/${created.body.id}/sequence`).set(h).send({ steps: [step, step] })).status).toBe(400);
+    await approveAndStart(s, created.body.id);
+    await runPipeline(MONDAY_10_UTC);
+    await runPipeline(new Date(MONDAY_10_UTC.getTime() + 4 * 86_400_000));
+    expect(fakes.gmail.sent).toHaveLength(1);
+    expect(fakes.gmail.sent[0]).toMatchObject({ to: lead.emailNormalized, subject: 'Application', text: expect.stringContaining('Hi Morgan,') });
+  });
+
   it('blocks submission while required setup is missing', async () => {
     const s = await createUserSession('owner@x.com');
     await db().workspace.update({ where: { id: s.workspaceId }, data: { postalAddress: null } });
