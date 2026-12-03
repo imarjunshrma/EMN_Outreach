@@ -9,7 +9,7 @@ const passwordFile = `${storage}/fixture-password`;
 try { writeFileSync(passwordFile, randomBytes(24).toString('hex'), { flag: 'wx', mode: 0o600 }); }
 catch (error) { if (error.code !== 'EEXIST') throw error; }
 
-const database = 'postgresql://outvexa_browser_e2e@127.0.0.1:5432/outvexa_browser_e2e';
+const database = 'postgresql://outvexa_browser_e2e@127.0.0.1:5432/outvexa_browser_e2e_v2';
 const secret = readFileSync(passwordFile, 'utf8');
 const env = {
   PATH: process.env.PATH, NODE_ENV: 'development', EMN_ENV_FILE: '/dev/null',

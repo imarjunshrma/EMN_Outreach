@@ -1,3 +1,4 @@
+import { config } from '../core/config.js';
 import { blockBrowserE2eDelivery } from '../core/browser-e2e-safety.js';
 import { z } from 'zod';
 import { randomUUID } from 'node:crypto';
@@ -546,16 +547,42 @@ export async function ensureGraphSubscription(accountId: string, forceRecreate =
 }
 
 /** Handle a Graph change notification batch: verify clientState, queue a sync per account. */
-export async function handleGraphNotifications(body: { value?: Array<{ subscriptionId: string; clientState?: string; lifecycleEvent?: string }> }) {
+export async function handleGraphNotifications(body: { value?: Array<{ id?: string; subscriptionId: string; clientState?: string; lifecycleEvent?: string }> }) {
   if (!Array.isArray(body.value)) return;
   const bucket = Math.floor(Date.now() / 15_000);
-  for (const n of body.value) {
+  for (const n of body.value.slice(0, 1000)) {
     if (typeof n?.subscriptionId !== 'string' || typeof n.clientState !== 'string') continue;
     const a = await db().emailAccount.findFirst({ where: { subscriptionId: n.subscriptionId, provider: 'MICROSOFT', status: { in: ['CONNECTED', 'PAUSED'] } } });
     if (!a?.subscriptionSecretHash || !safeEqual(a.subscriptionSecretHash, sha256(n.clientState))) continue;
     if (n.lifecycleEvent === 'reauthorizationRequired' || n.lifecycleEvent === 'subscriptionRemoved') {
       await enqueue(QUEUES.sync, 'graph.renewAccount', { workspaceId: a.workspaceId, accountId: a.id, recreate: n.lifecycleEvent === 'subscriptionRemoved' }, { jobId: `graph-renew-${a.id}-${n.lifecycleEvent}-${bucket}` });
     }
-    await enqueue(QUEUES.sync, 'sync.account', { workspaceId: a.workspaceId, accountId: a.id }, { jobId: `sync-${a.id}-${bucket}` });
+    const notificationId = typeof n.id === 'string' ? sha256(n.id) : String(bucket);
+    await enqueue(QUEUES.sync, 'sync.account', { workspaceId: a.workspaceId, accountId: a.id },
+      { jobId: `graph-sync-${a.id}-${notificationId}`, removeOnComplete: { age: 7 * 86_400, count: 100_000 } });
   }
+}
+
+export async function renewGmailWatches() {
+  const env = config();
+  const topic = env.GMAIL_PUSH_TOPIC;
+  const gmail = adapters().email.GMAIL;
+  if (!topic || !env.GMAIL_PUSH_SUBSCRIPTION || !env.GMAIL_PUSH_AUDIENCE || !env.GMAIL_PUSH_SERVICE_ACCOUNT || !gmail.watchInbox) return { renewed: 0 };
+  const expiry = new Date(Date.now() + 3 * 86_400_000);
+  const rows = await db().emailAccount.findMany({
+    where: { provider: 'GMAIL', status: 'CONNECTED', OR: [{ watchExpiresAt: null }, { watchExpiresAt: { lte: expiry } }] },
+    orderBy: [{ watchExpiresAt: { sort: 'asc', nulls: 'first' } }, { id: 'asc' }], take: 20,
+    select: { id: true },
+  });
+  let renewed = 0;
+  for (const row of rows) {
+    try {
+      const watchExpiresAt = await gmail.watchInbox(await getAuth(row.id), topic);
+      await db().emailAccount.updateMany({ where: { id: row.id, provider: 'GMAIL', status: 'CONNECTED' }, data: { watchExpiresAt } });
+      renewed++;
+    } catch {
+      logger.warn({ accountId: row.id }, 'Gmail watch renewal failed; polling remains active');
+    }
+  }
+  return { renewed };
 }

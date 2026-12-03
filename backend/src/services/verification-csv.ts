@@ -6,13 +6,13 @@ import type { Response } from 'express';
 import { db, Prisma } from '../core/db.js';
 import { store, assertKeyBelongsTo } from '../core/storage.js';
 import { enqueue, QUEUES } from '../core/queues.js';
-import { validateEmailSyntax } from '../../../integrations/src/email-verification.js';
+import { verificationEmailKey } from './first-party-verification.js';
+import { config } from '../core/config.js';
 import { verificationDictionaries } from './email-verification-datasets.js';
 import { NotFound } from '../core/errors.js';
 import { readSettings } from './workspace.js';
 
 type CsvRow = { email: string; row: string[]; sourceRow: number };
-const CHUNK_SIZE = 250;
 const MAX_ROWS = 500_000;
 
 export function csvSafe(value: unknown) {
@@ -36,11 +36,12 @@ export function chooseEmailColumn(headers: string[], requested?: string | null) 
 export async function processVerificationCsvBatch(workspaceId: string, batchId: string) {
   const batch = await db().emailVerificationBatch.findFirst({ where: { id: batchId, workspaceId } });
   if (!batch || !batch.storageKey) throw new Error('CSV verification batch or stored file was not found');
-  if (batch.status === 'CANCELLED') return { skipped: 'batch cancelled' };
+  if (batch.status !== 'INGESTING') return { skipped: `batch ${batch.status.toLowerCase()}` };
   const workspace = await db().workspace.findUnique({ where: { id: workspaceId }, select: { settings: true } });
   const verificationSettings = readSettings(workspace?.settings);
   const dictionaries = await verificationDictionaries(workspaceId, verificationSettings.verificationSmtpProbeEnabled, verificationSettings.verificationSmtpMailFrom);
   assertKeyBelongsTo(batch.storageKey, workspaceId);
+  const chunkSize = config().EMAIL_VERIFY_CSV_CHUNK_SIZE;
   const parser = parse({ bom: true, skip_empty_lines: true, relax_column_count: true, max_record_size: 256 * 1024 });
   const stream = store().stream(batch.storageKey).pipe(parser);
   let headers: string[] = [];
@@ -57,8 +58,7 @@ export async function processVerificationCsvBatch(workspaceId: string, batchId: 
     // De-duplicate within the chunk, keeping the first occurrence (the row the customer sees first in their file).
     const firstByEmail = new Map<string, CsvRow>();
     for (const r of chunk) {
-      const syntax = validateEmailSyntax(r.email);
-      const email = (syntax.valid ? syntax.normalizedEmail : r.email.trim().normalize('NFC')).toLowerCase();
+      const email = verificationEmailKey(r.email);
       if (!firstByEmail.has(email)) firstByEmail.set(email, { ...r, email });
     }
     const unique = [...firstByEmail.values()];
@@ -74,26 +74,25 @@ export async function processVerificationCsvBatch(workspaceId: string, batchId: 
       for (const r of cachedRows) if ((r.details as { datasetVersion?: string } | null)?.datasetVersion === dictionaries.datasetVersion && !cached.has(r.email)) cached.set(r.email, r);
       const data = fresh.map((r) => {
         const previous = cached.get(r.email);
-        const details = previous ? { ...(previous.details as Record<string, unknown>), originalRow: r.row, sourceRow: r.sourceRow } : { state: 'QUEUED', originalRow: r.row, sourceRow: r.sourceRow };
-        return { workspaceId, batchId, ...(leadIdsByEmail.has(r.email) ? { leadId: leadIdsByEmail.get(r.email)! } : {}), email: r.email, provider: 'first-party-dns', result: previous?.result ?? 'UNKNOWN', rawResult: previous?.rawResult ?? 'queued', details: details as Prisma.InputJsonValue, expiresAt: previous?.expiresAt ?? null };
+        const details = previous ? { ...(previous.details as Record<string, unknown>), originalEmail: r.row[emailIndex], originalRow: r.row, sourceRow: r.sourceRow } : { state: 'QUEUED', originalEmail: r.row[emailIndex], originalRow: r.row, sourceRow: r.sourceRow };
+        return { workspaceId, batchId, ...(leadIdsByEmail.has(r.email) ? { leadId: leadIdsByEmail.get(r.email)! } : {}), email: r.email, provider: 'first-party-dns', result: previous?.result ?? 'PENDING', rawResult: previous?.rawResult ?? 'queued', details: details as Prisma.InputJsonValue, expiresAt: previous?.expiresAt ?? null };
       });
-      const cacheHits = fresh.filter((r) => cached.has(r.email)).length;
       await db().$transaction(async (tx) => {
         const state = await tx.$queryRaw<Array<{ status: string }>>`SELECT "status" FROM "EmailVerificationBatch" WHERE "id" = ${batchId}::uuid AND "workspaceId" = ${workspaceId}::uuid FOR UPDATE`;
         if (state[0]?.status !== 'INGESTING') throw new Error('CSV batch is no longer ingesting');
-        const created = await tx.emailVerification.createMany({ data, skipDuplicates: true });
+        const created = await tx.emailVerification.createManyAndReturn({ data, skipDuplicates: true, select: { email: true, expiresAt: true } });
         // A CSV may contain addresses already present as leads. Link each result to the
         // matching tenant lead and apply cache hits immediately; queued rows are updated
         // again by the first-party worker when their checks complete.
-        for (const row of fresh) {
+        for (const row of created) {
           const leadId = leadIdsByEmail.get(row.email);
           const previous = cached.get(row.email);
           if (!leadId || !previous) continue;
           const checkedAtValue = (previous.details as { checkedAt?: string } | null)?.checkedAt;
           const checkedAt = checkedAtValue ? new Date(checkedAtValue) : previous.createdAt;
-          await tx.lead.updateMany({ where: { id: leadId, workspaceId }, data: { emailVerificationStatus: previous.result, emailVerifiedAt: checkedAt } });
+          await tx.lead.updateMany({ where: { id: leadId, workspaceId, emailNormalized: row.email, status: { not: 'BOUNCED' }, OR: [{ emailVerifiedAt: null }, { emailVerifiedAt: { lte: checkedAt } }] }, data: { emailVerificationStatus: previous.result, emailVerifiedAt: checkedAt } });
         }
-        await tx.emailVerificationBatch.update({ where: { id: batchId }, data: { total: { increment: created.count }, processed: { increment: Math.min(created.count, cacheHits) }, emailColumn: String(emailIndex), csvHeaders: headers as unknown as Prisma.InputJsonValue } });
+        await tx.emailVerificationBatch.update({ where: { id: batchId }, data: { total: { increment: created.length }, processed: { increment: created.filter((row) => row.expiresAt).length }, emailColumn: String(emailIndex), csvHeaders: headers as unknown as Prisma.InputJsonValue } });
         return created;
       });
     }
@@ -124,12 +123,12 @@ export async function processVerificationCsvBatch(workspaceId: string, batchId: 
       records++;
       if (records > MAX_ROWS) throw new Error(`CSV exceeds the ${MAX_ROWS.toLocaleString()} non-empty row limit; no rows were silently truncated`);
       chunk.push({ email, row, sourceRow: rowNumber });
-      if (chunk.length >= CHUNK_SIZE) await flush();
+      if (chunk.length >= chunkSize) await flush();
     }
     await flush();
     await db().emailVerificationBatch.updateMany({ where: { id: batchId, workspaceId, status: 'INGESTING' }, data: { status: 'PROCESSING', emailColumn: String(emailIndex), csvHeaders: headers as unknown as Prisma.InputJsonValue } });
     const finalBatch = await db().emailVerificationBatch.findFirstOrThrow({ where: { id: batchId, workspaceId } });
-    if (finalBatch.processed >= finalBatch.total) await db().emailVerificationBatch.update({ where: { id: batchId }, data: { status: 'COMPLETED', completedAt: new Date() } });
+    if (finalBatch.processed >= finalBatch.total) await db().emailVerificationBatch.updateMany({ where: { id: batchId, workspaceId, status: 'PROCESSING' }, data: { status: 'COMPLETED', completedAt: new Date() } });
     return { batchId, total: finalBatch.total, processed: finalBatch.processed, acceptedRows: records, emailColumn: emailIndex };
   } catch (e) {
     stream.destroy(e as Error);
@@ -169,7 +168,7 @@ interface VerificationDetails {
   checkedAt?: string;
 }
 
-export async function streamVerificationBatchCsv(workspaceId: string, batchId: string, response: Response) {
+export async function streamVerificationBatchCsv(workspaceId: string, batchId: string, response: Response, result?: Prisma.EmailVerificationWhereInput['result']) {
   const batch = await db().emailVerificationBatch.findFirst({ where: { id: batchId, workspaceId }, select: { id: true, csvHeaders: true, emailColumn: true } });
   if (!batch) throw NotFound('Verification batch'); // 404 for another workspace's batch, never a 500
   const originals = Array.isArray(batch.csvHeaders) ? batch.csvHeaders.map((x) => String(x)) : [];
@@ -180,7 +179,7 @@ export async function streamVerificationBatchCsv(workspaceId: string, batchId: s
     yield columns;
     let afterId: string | undefined;
     while (true) {
-      const page = await db().emailVerification.findMany({ where: { workspaceId, batchId, ...(afterId ? { id: { gt: afterId } } : {}) }, orderBy: { id: 'asc' }, take: 500 });
+      const page = await db().emailVerification.findMany({ where: { workspaceId, batchId, ...(result ? { result, rawResult: { notIn: ['queued', 'processing', 'failed', 'cancelled'] } } : {}), ...(afterId ? { id: { gt: afterId } } : {}) }, orderBy: { id: 'asc' }, take: 500 });
       if (!page.length) break;
       for (const item of page) {
         const details = item.details as VerificationDetails;

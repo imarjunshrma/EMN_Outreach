@@ -91,7 +91,7 @@ describe('verification waterfall', () => {
     await setSettings(s.workspaceId, { verificationUnknownPolicy: 'allow', verificationDisposablePolicy: 'block' });
     const { canContact } = await import('../../backend/src/services/compliance.js');
     const fresh = await db().lead.findUniqueOrThrow({ where: { id: throwaway.id } });
-    const decision = await canContact(s.workspaceId, fresh, { requireVerified: true });
+    const decision = await canContact(s.workspaceId, fresh, {});
     expect(decision.allowed).toBe(false);
     expect(decision.reasons).toContain('email uses a known disposable domain');
     expect((await db().usageRecord.count({ where: { workspaceId: s.workspaceId, kind: 'verify' } }))).toBe(2); // disposable cost nothing

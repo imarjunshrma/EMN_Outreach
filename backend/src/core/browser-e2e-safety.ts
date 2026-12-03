@@ -15,7 +15,7 @@ export function assertBrowserE2eSafety(env: NodeJS.ProcessEnv = process.env) {
     try {
       const url = new URL(value ?? '');
       return ['postgres:', 'postgresql:'].includes(url.protocol) && url.hostname === '127.0.0.1' &&
-        url.port === '5432' && url.pathname === '/outvexa_browser_e2e' && url.username === 'outvexa_browser_e2e' && !url.search && !url.hash;
+        url.port === '5432' && url.pathname === '/outvexa_browser_e2e_v2' && url.username === 'outvexa_browser_e2e' && !url.search && !url.hash;
     } catch { return false; }
   };
   if (env.OUTVEXA_BROWSER_E2E !== '1' || env.NODE_ENV !== 'development' || env.EMN_ENV_FILE !== '/dev/null' ||

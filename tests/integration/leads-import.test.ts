@@ -94,7 +94,7 @@ describe('CSV import / export', () => {
     await expect(processImport(s.workspaceId, up.body.importId)).resolves.toEqual({ imported: 1, updated: 0, skipped: 1, errors: 1 });
     const lead = await db().lead.findFirstOrThrow({ where: { workspaceId: s.workspaceId, firstName: 'Taylor' } });
     expect(lead).toMatchObject({ email: '', emailVerificationStatus: 'INVALID', lawfulBasis: 'UNKNOWN' });
-    expect(await canContact(s.workspaceId, lead, { requireVerified: false })).toMatchObject({ allowed: false, reasons: ['No email address has been supplied for this prospect.'] });
+    expect(await canContact(s.workspaceId, lead, {})).toMatchObject({ allowed: false, reasons: ['No email address has been supplied for this prospect.'] });
     const update = await s.agent.patch(`/api/v1/w/${s.workspaceId}/leads/${lead.id}`).set(auth).send({ email: 'taylor@company.example' });
     expect(update.body).toMatchObject({ email: 'taylor@company.example', emailVerificationStatus: 'UNVERIFIED' });
   });

@@ -15,17 +15,17 @@ describe('campaign email verification safety policy', () => {
     expect(emailVerificationPolicyReasons({ status: 'UNKNOWN', verifiedAt: fresh }, settings, now)).toContain('email not eligible for sending (UNKNOWN)');
   });
 
-  it('allows unknown only when explicitly configured and the result is fresh', () => {
-    const explicit = { ...settings, verificationUnknownPolicy: 'allow' } as const;
-    expect(emailVerificationPolicyReasons({ status: 'UNKNOWN', verifiedAt: fresh }, explicit, now)).toEqual([]);
-    expect(emailVerificationPolicyReasons({ status: 'UNKNOWN', verifiedAt: null }, explicit, now)).toContain('email verification is stale or has no verification timestamp');
+  it.each(['UNKNOWN', 'PENDING', 'TEMPORARY_FAILURE', 'RISKY', 'UNVERIFIED'])('blocks %s despite a legacy allow setting', (status) => {
+    const legacySettings = { ...settings, verificationUnknownPolicy: 'allow' } as const;
+    expect(emailVerificationPolicyReasons({ status, verifiedAt: fresh }, legacySettings, now))
+      .toContain(`email not eligible for sending (${status})`);
   });
 
-  it('allows catch-all results by default and blocks them when the workspace chooses to', () => {
-    expect(emailVerificationPolicyReasons({ status: 'CATCH_ALL', verifiedAt: fresh }, settings, now)).toEqual([]);
-    expect(emailVerificationPolicyReasons({ status: 'CATCH_ALL', verifiedAt: fresh }, { ...settings, verificationCatchAllPolicy: 'block' }, now))
+  it('holds catch-all by default and permits explicit workspace opt-in', () => {
+    expect(emailVerificationPolicyReasons({ status: 'CATCH_ALL', verifiedAt: fresh }, settings, now))
       .toEqual(['catch-all domains are blocked in email verification settings']);
-    expect(emailVerificationPolicyReasons({ status: 'VALID', verifiedAt: fresh }, { ...settings, verificationCatchAllPolicy: 'block' }, now)).toEqual([]);
+    expect(emailVerificationPolicyReasons({ status: 'CATCH_ALL', verifiedAt: fresh }, { ...settings, verificationCatchAllPolicy: 'allow' }, now)).toEqual([]);
+    expect(emailVerificationPolicyReasons({ status: 'VALID', verifiedAt: fresh }, settings, now)).toEqual([]);
   });
 
   it('blocks invalid and disposable addresses regardless of otherwise eligible status', () => {

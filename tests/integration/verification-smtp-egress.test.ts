@@ -38,7 +38,7 @@ describe('verification when the mail server cannot be reached', () => {
   it('finishes at once with a clear reason when this server cannot use port 25 at all', async () => {
     const s = await workspaceWithProbe();
     const lead = await addLead(s.workspaceId, 'jane@good.test');
-    vi.mocked(smtp.diagnoseSmtpConnectivity).mockResolvedValue({ status: 'UNAVAILABLE', durationMs: 5000, message: 'blocked' });
+    vi.mocked(smtp.diagnoseSmtpConnectivity).mockResolvedValue({ status: 'UNAVAILABLE', stages: { dns: true, tcp: false, greeting: false, ehlo: false, startTls: 'NOT_CHECKED' }, durationMs: 5000, message: 'blocked' });
     const v = await createVerification(s.workspaceId, 'jane@good.test', { leadId: lead.id });
     const result = await processFirstPartyVerification(s.workspaceId, v.id);
     expect(result).toMatchObject({ result: 'UNKNOWN' });
@@ -53,7 +53,7 @@ describe('verification when the mail server cannot be reached', () => {
 
   it('retries when only the prospect server timed out, and records why and when', async () => {
     const s = await workspaceWithProbe();
-    vi.mocked(smtp.diagnoseSmtpConnectivity).mockResolvedValue({ status: 'CONNECTED', mx: 'mx.ourco.example', responseCode: 250, durationMs: 40, message: 'ok' });
+    vi.mocked(smtp.diagnoseSmtpConnectivity).mockResolvedValue({ status: 'CONNECTED', stages: { dns: true, tcp: true, greeting: true, ehlo: true, startTls: 'NOT_ADVERTISED' }, mx: 'mx.ourco.example', responseCode: 250, durationMs: 40, message: 'ok' });
     const v = await createVerification(s.workspaceId, 'jane@good.test');
     const before = Date.now();
     await expect(processFirstPartyVerification(s.workspaceId, v.id)).rejects.toThrow(/scheduled retry 2/);

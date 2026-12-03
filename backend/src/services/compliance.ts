@@ -14,9 +14,13 @@ import { getImportExclusions, prospectExclusionSubject, prospectQualificationSco
 
 export async function isSuppressed(workspaceId: string, email: string): Promise<{ suppressed: boolean; reason?: string }> {
   const e = email.trim().toLowerCase();
-  const domain = e.split('@')[1] ?? '';
-  const hit = await db().suppressionEntry.findFirst({ where: { workspaceId, OR: [{ type: 'EMAIL', value: e }, { type: 'DOMAIN', value: domain }] } });
-  return hit ? { suppressed: true, reason: hit.reason } : { suppressed: false };
+  const domain = e.includes('@') ? e.slice(e.lastIndexOf('@') + 1) : '';
+  const [hit, global] = await Promise.all([
+    db().suppressionEntry.findFirst({ where: { workspaceId, OR: [{ type: 'EMAIL', value: e }, { type: 'DOMAIN', value: domain }] } }),
+    db().globalEmailSuppression.findUnique({ where: { email: e }, select: { email: true } }),
+  ]);
+  if (hit) return { suppressed: true, reason: hit.reason };
+  return global ? { suppressed: true, reason: 'GLOBAL' } : { suppressed: false };
 }
 
 export async function addSuppression(
@@ -53,14 +57,12 @@ export async function removeSuppression(workspaceId: string, id: string, reason:
 export function emailVerificationPolicyReasons(input: {
   status: string; verifiedAt?: Date | null; disposable?: boolean; roleBased?: boolean;
   rawResult?: string | null;
-}, settings: Pick<WorkspaceSettings, 'verificationFreshnessDays' | 'verificationUnknownPolicy' | 'verificationDisposablePolicy' | 'verificationRolePolicy'> & { verificationCatchAllPolicy?: WorkspaceSettings['verificationCatchAllPolicy'] }, now = Date.now()) {
+}, settings: Pick<WorkspaceSettings, 'verificationFreshnessDays' | 'verificationDisposablePolicy' | 'verificationRolePolicy'> & { verificationCatchAllPolicy?: WorkspaceSettings['verificationCatchAllPolicy'] }, now = Date.now()) {
   const reasons: string[] = [];
   if (input.status === 'INVALID') reasons.push('email verified as invalid');
   if (settings.verificationDisposablePolicy === 'block' && (input.disposable || input.rawResult?.toLowerCase().includes('disposable domain'))) reasons.push('email uses a known disposable domain');
   const allowed = input.status === 'VALID'
-    || (input.status === 'CATCH_ALL' && settings.verificationCatchAllPolicy !== 'block')
-    || (input.status === 'UNKNOWN' && settings.verificationUnknownPolicy === 'allow')
-    || (input.status === 'ROLE_BASED' && settings.verificationRolePolicy === 'allow');
+    || (input.status === 'CATCH_ALL' && settings.verificationCatchAllPolicy === 'allow');
   if (!allowed && input.status === 'CATCH_ALL') reasons.push('catch-all domains are blocked in email verification settings');
   else if (!allowed && input.status !== 'INVALID') reasons.push(`email not eligible for sending (${input.status})`);
   if (input.roleBased && settings.verificationRolePolicy !== 'allow') reasons.push(`role-based address policy is ${settings.verificationRolePolicy}`);
@@ -151,14 +153,13 @@ export async function deleteRule(workspaceId: string, id: string, actor: Actor) 
 }
 
 /** Full eligibility check used at enrollment AND again right before every send. */
-export async function canContact(workspaceId: string, lead: { id?: string; emailNormalized: string; country: string | null; lawfulBasis: LawfulBasisValue; status: string; emailVerificationStatus: string; emailVerifiedAt?: Date | null; qualificationReview?: string | null; qualificationReviewScoreId?: string | null }, opts: { requireVerified: boolean; icpId?: string | null }) {
+export async function canContact(workspaceId: string, lead: { id?: string; emailNormalized: string; country: string | null; lawfulBasis: LawfulBasisValue; status: string; emailVerificationStatus: string; emailVerifiedAt?: Date | null; qualificationReview?: string | null; qualificationReviewScoreId?: string | null }, opts: { icpId?: string | null }) {
   if (lead.emailNormalized.startsWith('research-only:')) return { allowed: false, reasons: ['No email address has been supplied for this prospect.'] };
   const reasons: string[] = [];
   if (lead.qualificationReview === 'DISQUALIFIED' || lead.qualificationReview === 'NEEDS_REVIEW') reasons.push('held by qualification review');
-  const sup = await isSuppressed(workspaceId, lead.emailNormalized);
   const hasRules = lead.id && await db().businessKnowledgeRecord.count({ where: { workspaceId, kind: 'EXCLUSION' } });
   if (lead.id && (opts.icpId || hasRules)) {
-    const prospect = hasRules && !sup.suppressed ? await db().lead.findFirst({
+    const prospect = hasRules ? await db().lead.findFirst({
       where: { workspaceId, id: lead.id },
       select: { title: true, country: true, company: { select: { industry: true, country: true, customFields: true } } },
     }) : null;
@@ -174,23 +175,49 @@ export async function canContact(workspaceId: string, lead: { id?: string; email
   } else if (opts.icpId) {
     reasons.push('current campaign ICP qualification requires human review');
   }
-  if (sup.suppressed) reasons.push(`suppressed (${sup.reason})`);
   if (['UNSUBSCRIBED', 'BOUNCED', 'CUSTOMER', 'DISQUALIFIED', 'NOT_INTERESTED'].includes(lead.status)) reasons.push(`lead status ${lead.status}`);
   const ws = await db().workspace.findUnique({ where: { id: workspaceId }, select: { postalAddress: true, settings: true } });
   const { readSettings } = await import('./workspace.js');
   const settings = readSettings(ws?.settings);
-  const recentCheck = await db().emailVerification.findFirst({ where: { workspaceId, email: lead.emailNormalized, provider: { in: ['first-party-dns', 'offline-disposable-list'] }, expiresAt: { gt: new Date() } }, orderBy: { createdAt: 'desc' }, select: { details: true, rawResult: true } });
+  const recentCheck = await db().emailVerification.findFirst({ where: { workspaceId, email: lead.emailNormalized, provider: { in: ['first-party-dns', 'offline-disposable-list'] }, rawResult: { notIn: ['cancelled'] } }, orderBy: { createdAt: 'desc' }, select: { details: true, rawResult: true, result: true, expiresAt: true, createdAt: true } });
   const details = recentCheck?.details as { attributes?: { disposable?: boolean; roleBased?: boolean } } | null;
-  if (opts.requireVerified) {
-    // "Only verified addresses": the workspace verification policy decides eligibility.
-    reasons.push(...emailVerificationPolicyReasons({ status: lead.emailVerificationStatus, verifiedAt: lead.emailVerifiedAt, disposable: details?.attributes?.disposable, roleBased: details?.attributes?.roleBased, rawResult: recentCheck?.rawResult }, settings));
-  } else if (lead.emailVerificationStatus === 'INVALID') {
-    // "All addresses": unverified, unknown, risky and stale results may be sent, but an address
-    // confirmed not to exist would only bounce and damage the sending domain, so it stays blocked.
-    reasons.push('email verified as invalid');
+  if (recentCheck && (!lead.emailVerifiedAt || recentCheck.createdAt > lead.emailVerifiedAt)) {
+    if (['queued', 'processing'].includes(recentCheck.rawResult ?? '')) reasons.push('email verification is pending');
+    if (recentCheck.result === 'TEMPORARY_FAILURE' || recentCheck.rawResult === 'failed') reasons.push('email verification temporarily failed');
   }
+  if (recentCheck?.expiresAt && recentCheck.expiresAt <= new Date() && lead.emailVerifiedAt && recentCheck.createdAt <= lead.emailVerifiedAt
+    && (recentCheck.details as { checkedAt?: string } | null)?.checkedAt === lead.emailVerifiedAt.toISOString()) {
+    reasons.push('email verification is stale or has no verification timestamp');
+  }
+  reasons.push(...emailVerificationPolicyReasons({
+    status: lead.emailVerificationStatus, verifiedAt: lead.emailVerifiedAt,
+    disposable: details?.attributes?.disposable, roleBased: details?.attributes?.roleBased, rawResult: recentCheck?.rawResult,
+  }, settings));
   const rules = await db().complianceRule.findMany({ where: { workspaceId } });
   const decision = evaluateCompliance(rules, { country: lead.country, lawfulBasis: lead.lawfulBasis, workspaceHasPostalAddress: !!ws?.postalAddress?.trim() });
   reasons.push(...decision.reasons);
-  return { allowed: reasons.length === 0, reasons };
+  let retryAt: Date | undefined;
+  if (lead.id && !reasons.length) {
+    const now = Date.now();
+    const windowMs = 30 * 86_400_000;
+    const softBounces = await db().emailEvent.findMany({
+      where: { workspaceId, leadId: lead.id, type: 'BOUNCED_SOFT', occurredAt: { gt: new Date(now - windowMs) },
+        OR: [{ metadata: { path: ['recipient'], equals: lead.emailNormalized } }, { outboundEmail: { toAddress: lead.emailNormalized } }],
+      },
+      select: { occurredAt: true }, orderBy: { occurredAt: 'desc' }, take: settings.verificationSoftBounceLimit,
+    });
+    if (softBounces.length >= settings.verificationSoftBounceLimit) {
+      reasons.push('soft bounce limit reached in the last 30 days');
+      retryAt = new Date(softBounces[softBounces.length - 1].occurredAt.getTime() + windowMs);
+    } else if (softBounces[0]) {
+      const until = softBounces[0].occurredAt.getTime() + settings.verificationSoftBounceCooldownMinutes * 60_000;
+      if (until > now) {
+        reasons.push('soft bounce cooldown is active');
+        retryAt = new Date(until);
+      }
+    }
+  }
+  const sup = await isSuppressed(workspaceId, lead.emailNormalized);
+  if (sup.suppressed) reasons.push(`suppressed (${sup.reason})`);
+  return { allowed: reasons.length === 0, reasons, ...(retryAt && !sup.suppressed ? { retryAt } : {}) };
 }

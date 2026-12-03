@@ -9,6 +9,7 @@ import { mountRoutes, routes } from './http/router.js';
 import { buildOpenApi } from './http/openapi.js';
 import { mountMcp } from './mcp/server.js';
 import { mountMcpOAuth } from './mcp/oauth.js';
+import { handleGmailPush } from './services/gmail-push.js';
 import * as accounts from './services/accounts.js';
 import * as compliance from './services/compliance.js';
 import * as ops from './services/ops.js';
@@ -103,6 +104,13 @@ export function createApp(): Express {
       logger.warn({ err: e }, 'oauth callback failed');
       res.redirect(`${base}/oauth-error?message=${encodeURIComponent((e as Error).message.slice(0, 300))}`);
     }
+  });
+
+  app.post('/api/v1/webhooks/gmail', async (req, res, next) => {
+    try {
+      await handleGmailPush(req.get('authorization') ?? '', req.body);
+      res.status(204).end();
+    } catch (error) { next(error); }
   });
 
   // ---------------- Microsoft Graph change notifications

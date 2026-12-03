@@ -109,6 +109,7 @@ export interface EmailProvider {
   /** Crash recovery: find a message we may already have sent, by our X-EMN-Outbound-Id header. */
   findSentByOutboundId(auth: AuthHandle, q: { outboundId: string; to: string; since: Date }): Promise<SentResult | null>;
   /** Incremental sync. `cursor` null = initial sync from `since`. */
+  watchInbox?(auth: AuthHandle, topic: string): Promise<Date>;
   sync(auth: AuthHandle, cursor: string | null, since: Date): Promise<SyncResult>;
 }
 

@@ -44,6 +44,17 @@ const standard = (rcpt: (addr: string, n: number) => string): Script => (line, s
 const opts = (port: number, controlEmail?: string) => ({ mailFrom: 'verify@sender.test', timeoutMs: 2000, port, controlEmail });
 
 describe('smtpSession', () => {
+  it('does not reveal envelope addresses when an advertised STARTTLS handshake fails', async () => {
+    const mx = await fakeMx((line, socket) => {
+      if (line.startsWith('EHLO')) socket.write('250-mx.test\r\n250 STARTTLS\r\n');
+      if (line === 'STARTTLS') socket.end('220 Begin TLS\r\n');
+    });
+    const result = await smtpSession('127.0.0.1', 'mx.test', 'real@acme.test', opts(mx.port));
+    expect(result).toMatchObject({ classification: 'INCONCLUSIVE', reason: expect.stringContaining('STARTTLS') });
+    expect(mx.seen).toContain('STARTTLS');
+    expect(mx.seen.some((line) => /^(MAIL|RCPT) /.test(line))).toBe(false);
+  });
+
   it('checks the target and the catch-all control in one connection: VALID when the control is rejected', async () => {
     const mx = await fakeMx(standard((addr) => (addr.startsWith('emn-control-') ? '550 5.1.1 <x> User unknown' : '250 2.1.5 OK')));
     const r = await smtpSession('127.0.0.1', 'mx.test', 'real@acme.test', opts(mx.port, 'emn-control-abc@acme.test'));

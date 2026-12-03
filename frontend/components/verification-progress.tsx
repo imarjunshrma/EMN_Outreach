@@ -2,10 +2,13 @@ import { Notice } from '@/components/ui';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 const RESULT_TEXT: Record<string, string> = {
-  VALID: 'The mail server confirmed this mailbox exists and rejected a made-up address, so it checks recipients. Safe to email.',
-  INVALID: 'The mail server says this mailbox does not exist. Do not email it.',
+  VALID: 'The mail server accepted this address and rejected a randomized address. This gives mailbox-specific evidence.',
+  INVALID: 'The check found invalid address syntax, an unusable mail domain, or a definitive recipient rejection.',
   CATCH_ALL: 'This domain accepts every address, so the mailbox cannot be confirmed. Emailing it may bounce.',
-  UNKNOWN: 'The check could not confirm the mailbox. It is held unless you allow unknown results.',
+  PENDING: 'Verification is in progress.',
+  TEMPORARY_FAILURE: 'The verification infrastructure or receiving server gave a temporary failure.',
+  UNKNOWN: 'The check could not confirm the mailbox. Campaign sending is blocked.',
+  RISKY: 'The check found address risk signals. Campaign sending is blocked.',
   ROLE_BASED: 'This is a shared address (like info@ or sales@).',
 };
 
@@ -29,7 +32,7 @@ export function VerificationProgress({ id, data }: { id: string; data: any }) {
     return (
       <Notice kind="warning">
         Waiting to try again (attempt {(d.attempt ?? 1) + 1} of {d.maxAttempts ?? 4}){d.nextRetryAt ? `, around ${time(d.nextRetryAt)}` : ''}. {d.retryReason ?? 'The mail server did not give a final answer.'}
-        <span className="mt-1 block text-xs">Some servers ask senders to come back later (greylisting). If it still has no answer after the last attempt, the result is UNKNOWN.</span>
+        <span className="mt-1 block text-xs">Some servers ask senders to come back later (greylisting). If it still has no answer after the last attempt, the result is a temporary failure.</span>
       </Notice>
     );
   }

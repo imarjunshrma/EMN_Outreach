@@ -412,7 +412,7 @@ export async function validateCampaign(workspaceId: string, id: string) {
       reasons.set('No matching uploaded sequence', (reasons.get('No matching uploaded sequence') ?? 0) + 1);
       continue;
     }
-    const r = await canContact(workspaceId, m.lead, { requireVerified: c.requireVerifiedEmail, icpId: c.icpId });
+    const r = await canContact(workspaceId, m.lead, { icpId: c.icpId });
     if (c.minLeadScore !== null && (m.lead.currentScore ?? -1) < c.minLeadScore) { r.reasons.push(`score below ${c.minLeadScore}`); r.allowed = false; }
     if (r.allowed) eligible++;
     for (const reason of r.reasons) reasons.set(reason, (reasons.get(reason) ?? 0) + 1);
@@ -922,13 +922,13 @@ async function enrollNew(c: FullCampaign, now: Date, uploadedIds?: string[], res
         exclude(`score below ${c.minLeadScore}`);
         continue;
       }
-      const ok = await canContact(c.workspaceId, lead, { requireVerified: c.requireVerifiedEmail, icpId: c.icpId });
+      const ok = await canContact(c.workspaceId, lead, { icpId: c.icpId });
       if (!ok.allowed) {
         for (const reason of ok.reasons) exclude(reason);
         // Queue verification only for potentially eligible addresses. The mail is held from
         // enrollment until the result is known; UNKNOWN and risky outcomes remain held.
         const needsCheck = lead.emailVerificationStatus !== 'INVALID'
-          && (!lead.emailVerifiedAt || now.getTime() - lead.emailVerifiedAt.getTime() > automation.verificationFreshnessDays * 86_400_000);
+          && (!lead.emailVerifiedAt || ok.reasons.includes('email verification is stale or has no verification timestamp'));
         if (needsCheck && automation.emailVerificationMode === 'custom') {
           const fp = await import('./first-party-verification.js');
           const v = await fp.createVerification(c.workspaceId, lead.emailNormalized, { leadId: lead.id });
@@ -1393,7 +1393,8 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
   if (o.campaign.emailSequenceUploadId && !(await uploadedMessages(workspaceId, o.campaign.emailSequenceUploadId, lead.id, o.toAddress))[o.step.order - 1]) {
     return cancel('Uploaded recipient or step no longer matches', 'STOPPED_INELIGIBLE');
   }
-  const eligibility = await canContact(workspaceId, lead, { requireVerified: o.campaign.requireVerifiedEmail, icpId: o.campaign.icpId });
+  const eligibility = await canContact(workspaceId, lead, { icpId: o.campaign.icpId });
+  if (eligibility.retryAt) return defer(eligibility.retryAt, eligibility.reasons.join('; '));
   if (!eligibility.allowed) return cancel(`not eligible: ${eligibility.reasons.join('; ')}`, 'STOPPED_INELIGIBLE');
   const replied = await db().emailEvent.count({ where: { enrollmentId: o.enrollmentId, type: 'REPLIED' } });
   if (replied && o.campaign.stopOnReply) return cancel('prospect replied', 'STOPPED_REPLIED');
@@ -1509,6 +1510,52 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
   let accepted = false;
   try {
     const auth = await getAuth(o.emailAccountId);
+    const current = await db().outboundEmail.findFirst({
+      where: { id: o.id, workspaceId, status: 'SENDING', campaign: { status: 'RUNNING' }, enrollment: { status: 'ACTIVE' } },
+      select: { campaign: { select: { icpId: true } }, enrollment: { select: { lead: true } } },
+    });
+    const recipient = current?.enrollment.lead;
+    const finalEligibility = current && recipient?.emailNormalized === o.toAddress
+      ? await canContact(workspaceId, recipient, { icpId: current.campaign.icpId })
+      : { allowed: false, reasons: ['campaign, enrollment or recipient changed before submission'] };
+    if (!finalEligibility.allowed) {
+      const reason = finalEligibility.reasons.join('; ');
+      await db().outboundEmail.updateMany({
+        where: { id: o.id, workspaceId, status: 'SENDING' },
+        data: finalEligibility.retryAt
+          ? { status: 'QUEUED', sendStartedAt: null, scheduledFor: finalEligibility.retryAt, lastError: reason }
+          : { status: 'CANCELLED', lastError: reason },
+      });
+      return { outcome: finalEligibility.retryAt ? 'deferred' : 'cancelled', detail: reason };
+    }
+    // Read recipient and suppression state in the same database statement as the final send authorization.
+    const authorized = await db().$executeRaw`
+      UPDATE "OutboundEmail" AS outbound SET "sendStartedAt" = ${now}
+      FROM "SequenceEnrollment" AS enrollment, "Campaign" AS campaign, "Lead" AS lead
+      WHERE outbound."id" = ${o.id}::uuid AND outbound."workspaceId" = ${workspaceId}::uuid
+        AND outbound."status" = 'SENDING' AND outbound."enrollmentId" = enrollment."id"
+        AND campaign."id" = outbound."campaignId" AND campaign."status" = 'RUNNING'
+        AND enrollment."status" = 'ACTIVE' AND lead."id" = enrollment."leadId"
+        AND lead."emailNormalized" = outbound."toAddress"
+        AND lead."emailVerificationStatus"::text = ${recipient?.emailVerificationStatus ?? ''}
+        AND lead."emailVerifiedAt" IS NOT DISTINCT FROM ${recipient?.emailVerifiedAt ?? null}::timestamptz
+        AND lead."status"::text = ${recipient?.status ?? ''}
+        AND NOT EXISTS (
+          SELECT 1 FROM "SuppressionEntry" AS suppression
+          WHERE suppression."workspaceId" = outbound."workspaceId"
+            AND ((suppression."type" = 'EMAIL' AND suppression."value" = outbound."toAddress")
+              OR (suppression."type" = 'DOMAIN' AND suppression."value" = reverse(split_part(reverse(outbound."toAddress"), '@', 1))))
+        )
+        AND NOT EXISTS (SELECT 1 FROM "GlobalEmailSuppression" WHERE "email" = outbound."toAddress")
+    `;
+    if (!authorized) {
+      const reason = 'recipient eligibility changed before submission';
+      await db().outboundEmail.updateMany({
+        where: { id: o.id, workspaceId, status: 'SENDING' },
+        data: { status: 'CANCELLED', lastError: reason },
+      });
+      return { outcome: 'cancelled', detail: reason };
+    }
     submissionStarted = true;
     const result = await adapters().email[o.emailAccount.provider].send(auth, msg);
     accepted = true;
@@ -1542,6 +1589,12 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
       const suppressed = o.emailAccount.provider === 'SMTP_IMAP' && err.code === 'RECIPIENT_NOT_FOUND';
       if (suppressed) {
         await addSuppression(workspaceId, { type: 'EMAIL', value: o.toAddress, reason: 'HARD_BOUNCE', source: 'smtp_recipient_rejection' }, WORKER_ACTOR);
+        const dedupeKey = `BOUNCED_HARD:${o.id}:`;
+        await db().emailEvent.upsert({ where: { dedupeKey }, update: {}, create: {
+          workspaceId, type: 'BOUNCED_HARD', leadId: lead.id, campaignId: o.campaignId, enrollmentId: o.enrollmentId,
+          outboundEmailId: o.id, emailAccountId: o.emailAccountId, dedupeKey,
+          metadata: { recipient: o.toAddress, failureClass: 'INVALID_RECIPIENT', diagnostic: err.message.slice(0, 500) },
+        } });
       }
       await db().outboundEmail.update({ where: { id: o.id }, data: { status: 'FAILED', lastError: err.message.slice(0, 500) } });
       await db().emailEvent.create({ data: { workspaceId, type: 'FAILED', leadId: lead.id, campaignId: o.campaignId, enrollmentId: o.enrollmentId, outboundEmailId: o.id, emailAccountId: o.emailAccountId, metadata: { error: err.message.slice(0, 300) } } });
@@ -1644,7 +1697,7 @@ export async function enrollLeadManually(workspaceId: string, campaignId: string
   if (c.emailSequenceUploadId && !(await uploadedMessages(workspaceId, c.emailSequenceUploadId, lead.id, lead.emailNormalized)).length) {
     throw BadRequest('VALIDATION_FAILED', 'Lead has no matching uploaded sequence.');
   }
-  const ok = await canContact(workspaceId, lead, { requireVerified: c.requireVerifiedEmail, icpId: c.icpId });
+  const ok = await canContact(workspaceId, lead, { icpId: c.icpId });
   if (!ok.allowed) throw new AppError('NOT_ELIGIBLE', `Lead not eligible: ${ok.reasons.join('; ')}`, 400);
   const accounts = await eligibleCampaignMailboxes(c);
   if (!accounts.length) throw new AppError('CAMPAIGN_INVALID', 'No connected mailbox on this campaign', 400);

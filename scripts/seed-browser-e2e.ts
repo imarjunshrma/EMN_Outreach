@@ -46,7 +46,7 @@ try {
   if (!await db().campaign.findFirst({ where: { workspaceId: workspace.id, name: draftName } })) {
     await createCampaign(workspace.id, CampaignSettingsSchema.parse({ name: draftName }), { type: 'SYSTEM' });
   }
-  console.log(JSON.stringify({ database: 'outvexa_browser_e2e', workspaceId: workspace.id, login: email }));
+  console.log(JSON.stringify({ database: 'outvexa_browser_e2e_v2', workspaceId: workspace.id, login: email }));
 } finally {
   await disconnectDb();
 }

@@ -183,13 +183,18 @@ async function handleBounce(workspaceId: string, accountId: string, messageId: s
   const marker = internalOutboundId.safeParse(b.outboundId);
   let ob = marker.success ? await db().outboundEmail.findFirst({ where: { id: marker.data, workspaceId, emailAccountId: accountId } }) : null;
   ob ??= b.originalMessageId ? await db().outboundEmail.findFirst({ where: { workspaceId, emailAccountId: accountId, internetMessageId: b.originalMessageId } }) : null;
-  const recipient = b.recipient ?? ob?.toAddress ?? null;
+  const reportedRecipient = b.recipient?.trim().toLowerCase();
+  if (ob && reportedRecipient && reportedRecipient !== ob.toAddress) return;
+  if (!ob) return; // A mailbox notification must correlate to an Outvexa submission.
+  const recipient = ob.toAddress;
   const lead = recipient ? await db().lead.findUnique({ where: { workspaceId_emailNormalized: { workspaceId, emailNormalized: recipient } } }) : null;
-  if (!lead && !ob) return;
   const failureClass = bounceFailureClass(b.status, b.diagnostic);
   const type = b.hard ? 'BOUNCED_HARD' : 'BOUNCED_SOFT';
   const key = `${type}:${ob?.id ?? lead?.id}:${b.hard ? '' : messageId}`;
-  await db().emailEvent.upsert({ where: { dedupeKey: key }, update: {}, create: { workspaceId, type, leadId: lead?.id ?? null, campaignId: ob?.campaignId, enrollmentId: ob?.enrollmentId, outboundEmailId: ob?.id, emailMessageId: messageId, emailAccountId: accountId, dedupeKey: key, metadata: { status: b.status, failureClass, recipient } } });
+  await db().emailEvent.upsert({ where: { dedupeKey: key }, update: {}, create: { workspaceId, type, leadId: lead?.id ?? null, campaignId: ob?.campaignId, enrollmentId: ob?.enrollmentId, outboundEmailId: ob?.id, emailMessageId: messageId, emailAccountId: accountId, dedupeKey: key, metadata: { status: b.status, diagnostic: b.diagnostic?.slice(0, 500) ?? null, failureClass, recipient } } });
+  if (b.hard && failureClass === 'INVALID_RECIPIENT' && recipient) {
+    await addSuppression(workspaceId, { type: 'EMAIL', value: recipient, reason: 'HARD_BOUNCE', source: 'bounce', note: b.status ?? undefined }, WORKER_ACTOR);
+  }
   await maybeAutoPauseMailboxOnBounce(workspaceId, accountId);
   if (!lead) return;
   if (b.hard && failureClass !== 'INVALID_RECIPIENT') {
@@ -198,7 +203,6 @@ async function handleBounce(workspaceId: string, accountId: string, messageId: s
     await stopEnrollmentsForLead(workspaceId, lead.id, 'STOPPED_BOUNCED', `hard bounce ${b.status ?? ''}`.trim(), ob?.campaignId ?? undefined);
   }
   if (b.hard && failureClass === 'INVALID_RECIPIENT') {
-    await addSuppression(workspaceId, { type: 'EMAIL', value: lead.emailNormalized, reason: 'HARD_BOUNCE', source: 'bounce', note: b.status ?? undefined }, WORKER_ACTOR);
     if (lead.status !== 'BOUNCED') await db().lead.update({ where: { id: lead.id }, data: { status: 'BOUNCED', emailVerificationStatus: 'INVALID', statusChanges: { create: { workspaceId, fromStatus: lead.status, toStatus: 'BOUNCED', reason: `bounce ${b.status ?? ''}` } } } });
     await emitEvent(workspaceId, 'email.bounced', `bounce:${lead.id}`, { leadId: lead.id, status: b.status, campaignId: ob?.campaignId });
   }

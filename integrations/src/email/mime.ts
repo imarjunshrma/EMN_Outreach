@@ -80,9 +80,13 @@ export function detectBounce(mail: ParsedMail, rawText: string): BounceInfo | nu
     ?? findIn(all, /^\s*Status:\s*([245]\.\d{1,3}\.\d{1,3})/im)
     ?? findIn(body, /\b[45]\d\d[\s-]+#?([45]\.\d{1,3}\.\d{1,3})\b/)
     ?? findIn(body, /[#(]([45]\.\d{1,3}\.\d{1,3})\b/);
+  if (status?.startsWith('2.')) return null;
   const recipient = findIn(all, /Final-Recipient:\s*rfc822;\s*<?([^\s>]+)>?/i) ?? findIn(all, /Original-Recipient:\s*rfc822;\s*<?([^\s>]+)>?/i);
   const outboundId = findIn(all, new RegExp(`${OUTBOUND_HEADER}:\\s*([0-9a-f-]{36})`, 'i'));
-  const originalMessageId = findIn(all, /^Message-ID:\s*(<[^>]+>)/im);
+  const embedded = parts.slice(1).join('\n');
+  const originalMessageId = findIn(report, /^Original-Message-ID:\s*(<[^>]+>)/im)
+    ?? findIn(embedded, /^Message-ID:\s*(<[^>]+>)/im)
+    ?? findIn(rawText.slice(rawText.search(/\r?\n\r?\n/) + 1), /^Message-ID:\s*(<[^>]+>)/im);
   const diagnosticCode = findIn(all, /^\s*Diagnostic-Code:\s*(?:smtp|x-[a-z-]+);\s*(.+(?:\r?\n[ \t]+.+)*)/im);
   const diagnostic = (diagnosticCode ?? body).replace(/\s+/g, ' ').trim().slice(0, 500) || null;
   // Without a status code, a bounce that says it will keep trying is a delay notice, not a permanent failure.

@@ -1,4 +1,5 @@
-import { connect, isIP } from 'node:net';
+import { connect, isIP, type Socket } from 'node:net';
+import { connect as connectTls } from 'node:tls';
 import { Resolver as DefaultResolver, type Resolver } from 'node:dns/promises';
 import { domainToASCII } from 'node:url';
 import { validateEmailSyntax } from './email-verification.js';
@@ -8,6 +9,7 @@ export type SmtpResult = {
   classification: SmtpClassification; code?: number; enhancedCode?: string; response?: string; mx?: string; durationMs: number; reason?: string;
   /** Catch-all control recipient, checked in the same SMTP session right after an accepted target (when requested). */
   control?: SmtpResult;
+  cached?: boolean;
 };
 export type MailboxEvidenceStatus = 'VALID' | 'INVALID' | 'CATCH_ALL' | 'UNKNOWN';
 
@@ -20,7 +22,7 @@ export function classifyMailboxEvidence(target: SmtpResult, control?: SmtpResult
   if (target.classification === 'USER_UNKNOWN') return 'INVALID';
   if (target.classification !== 'ACCEPTED_BUT_UNCONFIRMED') return 'UNKNOWN';
   if (control?.classification === 'ACCEPTED_BUT_UNCONFIRMED') return 'CATCH_ALL';
-  if (control?.classification === 'USER_UNKNOWN') return 'VALID';
+  if (control?.classification === 'USER_UNKNOWN' && target.code !== 252) return 'VALID';
   return 'UNKNOWN';
 }
 
@@ -90,32 +92,80 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T
   } finally { if (timer) clearTimeout(timer); }
 }
 
-type Reply = { code: number; text: string };
+type Reply = { code: number; text: string; lines?: string[] };
 class SmtpConversation {
   private buffer = '';
+  private replyLines: string[] = [];
   private replies: Array<{ reply: Reply; resolve: (r: Reply) => void; reject: (e: Error) => void }> = [];
   /** Replies that arrived before anyone asked for them (fast servers, multi-line bursts); never dropped. */
   private ready: Reply[] = [];
   private error: Error | null = null;
-  private socket;
+  private socket: Socket;
+  private readonly deadline: ReturnType<typeof setTimeout>;
   private closed = false;
-  constructor(host: string, port: number, timeoutMs: number) {
+  private readonly onData = (chunk: Buffer) => {
+    this.buffer += chunk.toString('utf8');
+    if (this.buffer.length > 32_768) return this.socket.destroy(new Error('SMTP reply exceeds size limit'));
+    this.drain();
+  };
+
+  constructor(host: string, port: number, private readonly timeoutMs: number, onConnect?: () => void) {
     this.socket = connect({ host, port });
-    this.socket.setTimeout(timeoutMs);
-    this.socket.on('data', (chunk: Buffer) => { this.buffer += chunk.toString('utf8'); this.drain(); });
-    this.socket.on('timeout', () => this.fail(Object.assign(new Error('SMTP connection timed out'), { code: 'ETIMEDOUT' })));
-    this.socket.on('error', (e) => this.fail(e));
-    this.socket.on('close', () => { if (!this.closed) this.fail(Object.assign(new Error('SMTP connection closed'), { code: 'ECONNRESET' })); });
+    if (onConnect) this.socket.once('connect', onConnect);
+    this.attach(this.socket);
+    this.deadline = setTimeout(() => {
+      this.socket.destroy(Object.assign(new Error('SMTP session exceeded its time limit'), { code: 'ETIMEDOUT' }));
+    }, timeoutMs * 6);
+    this.deadline.unref();
   }
+
+  private attach(socket: Socket) {
+    socket.setTimeout(this.timeoutMs);
+    socket.on('data', this.onData);
+    socket.on('timeout', () => socket.destroy(Object.assign(new Error('SMTP connection timed out'), { code: 'ETIMEDOUT' })));
+    socket.on('error', (error) => this.fail(error));
+    socket.on('close', () => { if (!this.closed) this.fail(Object.assign(new Error('SMTP connection closed'), { code: 'ECONNRESET' })); });
+  }
+
+  async startTls(servername: string) {
+    const plain = this.socket;
+    plain.off('data', this.onData);
+    plain.setTimeout(0);
+    this.buffer = '';
+    this.ready.length = 0;
+    this.replyLines.length = 0;
+    const secure = connectTls({ socket: plain, servername, rejectUnauthorized: true });
+    this.socket = secure;
+    this.attach(secure);
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => secure.destroy(Object.assign(new Error('STARTTLS negotiation timed out'), { code: 'ETIMEDOUT' })), this.timeoutMs);
+      secure.once('error', reject);
+      secure.once('close', () => reject(new Error('Connection closed during STARTTLS')));
+      secure.once('secureConnect', resolve);
+      secure.once('close', () => clearTimeout(timer));
+      secure.once('secureConnect', () => clearTimeout(timer));
+    });
+  }
+
   private fail(e: Error) { this.error ??= e; const pending = this.replies.splice(0); for (const x of pending) x.reject(e); }
   private drain() {
     const lines = this.buffer.split(/\r?\n/); this.buffer = lines.pop() ?? '';
     for (const line of lines) {
       const match = line.match(/^(\d{3})([ -])(.*)$/); if (!match) continue;
       const code = Number(match[1]);
-      if (match[2] === '-') continue;
-      const reply = { code, text: `${code} ${match[3]}` };
-      const pending = this.replies.shift(); if (pending) pending.resolve(reply); else this.ready.push(reply);
+      if (match[2] === '-') {
+        if (this.replyLines.length >= 64) {
+          this.socket.destroy(new Error('SMTP reply has too many lines'));
+          return;
+        }
+        this.replyLines.push(match[3]);
+        continue;
+      }
+      const lines = [...this.replyLines, match[3]];
+      this.replyLines.length = 0;
+      const reply = { code, text: `${code} ${lines.join(' ')}`, lines };
+      const pending = this.replies.shift(); if (pending) pending.resolve(reply); else if (this.ready.length < 10) this.ready.push(reply);
+      else { this.socket.destroy(new Error('Too many unsolicited SMTP replies')); return; }
     }
   }
   async read(): Promise<Reply> {
@@ -125,14 +175,14 @@ class SmtpConversation {
     return new Promise((resolve, reject) => this.replies.push({ reply: { code: 0, text: '' }, resolve, reject }));
   }
   write(command: string) { if (!this.socket.destroyed) this.socket.write(`${command}\r\n`); }
-  end() { this.closed = true; this.socket.end(); this.socket.destroy(); }
+  end() { this.closed = true; clearTimeout(this.deadline); this.socket.end(); this.socket.destroy(); }
 }
 
 type ExchangeOptions = { mailFrom: string; timeoutMs: number; controlEmail?: string; heloName?: string; port?: number };
 
 /** Name we greet with: the sender's own domain (servers that check HELO want a real hostname, not ".invalid"). */
 function heloNameFor(mailFrom: string, override?: string) {
-  const d = (override || mailFrom.split('@')[1] || '').trim().toLowerCase();
+  const d = (override || mailFrom.split('@').at(-1) || '').trim().toLowerCase();
   return /^[a-z0-9.-]+\.[a-z]{2,}$/.test(d) ? d : 'localhost';
 }
 
@@ -161,6 +211,19 @@ export async function smtpSession(host: string, mx: string, email: string, opts:
     let reply = await smtp.read();
     if ([500, 501, 502, 504].includes(reply.code)) { smtp.write(`HELO ${helo}`); reply = await smtp.read(); }
     if (reply.code !== 250) return { ...classifyNonRecipientReply(reply.text), mx, durationMs: Date.now() - started, reason: `HELO/EHLO refused by ${mx}` };
+    if (reply.lines?.some((line) => /^STARTTLS(?:\s|$)/i.test(line))) {
+      smtp.write('STARTTLS');
+      const tlsReply = await smtp.read();
+      if (tlsReply.code !== 220) return { ...classifyNonRecipientReply(tlsReply.text), mx, durationMs: Date.now() - started, reason: 'STARTTLS was refused' };
+      try {
+        await smtp.startTls(mx);
+      } catch (error) {
+        return { ...connectionFailure(error, mx, started), classification: 'INCONCLUSIVE', reason: `STARTTLS negotiation failed at ${mx}` };
+      }
+      smtp.write(`EHLO ${helo}`);
+      reply = await smtp.read();
+      if (reply.code !== 250) return { ...classifyNonRecipientReply(reply.text), mx, durationMs: Date.now() - started, reason: 'EHLO after STARTTLS was refused' };
+    }
     smtp.write(`MAIL FROM:<${opts.mailFrom}>`);
     reply = await smtp.read();
     if (reply.code < 200 || reply.code >= 300) return { ...classifyNonRecipientReply(reply.text), mx, durationMs: Date.now() - started, reason: `Sender refused by ${mx}` };
@@ -188,7 +251,7 @@ export async function smtpSession(host: string, mx: string, email: string, opts:
 const CONNECTION_LEVEL = ['SMTP_UNAVAILABLE', 'CONNECTION_REFUSED', 'CONNECTION_RESET', 'CONNECTION_TIMEOUT'];
 
 /** Opt-in probe; only connects to publicly routable addresses returned for the recipient's MX records. Never sends DATA. */
-export async function probeRecipientSmtp(input: { email: string; domain: string; mx: Array<{ exchange: string; priority: number; addresses: string[] }> }, options: { enabled: boolean; mailFrom?: string; timeoutMs?: number; resolver?: Pick<Resolver, 'resolveMx' | 'resolve4' | 'resolve6'>; controlEmail?: string; heloName?: string }): Promise<SmtpResult> {
+export async function probeRecipientSmtp(input: { email: string; domain: string; mx: Array<{ exchange: string; priority: number; addresses: string[] }> }, options: { enabled: boolean; mailFrom?: string; timeoutMs?: number; resolver?: Pick<Resolver, 'resolveMx' | 'resolve4' | 'resolve6'>; controlEmail?: string; cachedCatchAllMx?: string; heloName?: string }): Promise<SmtpResult> {
   if (!options.enabled || !options.mailFrom) return { classification: 'SMTP_UNAVAILABLE', reason: 'SMTP verification is disabled or EMAIL_VERIFY_MAIL_FROM is not configured', durationMs: 0 };
   const recipient = validateEmailSyntax(input.email);
   const sender = validateEmailSyntax(options.mailFrom);
@@ -209,7 +272,13 @@ export async function probeRecipientSmtp(input: { email: string; domain: string;
   for (const { record, address } of candidates) {
     if (!isPublicMxAddress(address)) continue;
     if (attempts++ >= 4) break;
-    const result = await smtpSession(address, record.exchange, recipient.normalizedEmail, { mailFrom: sender.normalizedEmail, timeoutMs: options.timeoutMs ?? 5000, controlEmail: control, heloName: options.heloName });
+    const cachedCatchAll = control && options.cachedCatchAllMx === record.exchange;
+    const result = await smtpSession(address, record.exchange, recipient.normalizedEmail, {
+      mailFrom: sender.normalizedEmail, timeoutMs: options.timeoutMs ?? 5000, controlEmail: cachedCatchAll ? undefined : control, heloName: options.heloName,
+    });
+    if (cachedCatchAll && result.classification === 'ACCEPTED_BUT_UNCONFIRMED') {
+      result.control = { classification: 'ACCEPTED_BUT_UNCONFIRMED', mx: record.exchange, durationMs: 0, cached: true };
+    }
     if (!CONNECTION_LEVEL.includes(result.classification)) return result;
     failures.push(result);
   }
@@ -221,38 +290,59 @@ export async function probeRecipientSmtp(input: { email: string; domain: string;
 
 export async function diagnoseSmtpConnectivity(mailFrom: string | undefined, options: { enabled: boolean; timeoutMs?: number; resolver?: Pick<Resolver, 'resolveMx' | 'resolve4' | 'resolve6'> }) {
   if (!options.enabled || !mailFrom) return { status: 'DISABLED' as const, message: 'SMTP verification is disabled or no MAIL FROM address is configured' };
-  const domain = mailFrom.split('@')[1]?.toLowerCase();
-  if (!domain) return { status: 'CONFIGURATION_ERROR' as const, message: 'MAIL FROM must be an email address' };
-  const resolver = options.resolver ?? new DefaultResolver();
-  const started = Date.now();
+  const sender = validateEmailSyntax(mailFrom);
+  if (!sender.valid) return { status: 'CONFIGURATION_ERROR' as const, message: 'MAIL FROM must be an email address' };
   const timeoutMs = options.timeoutMs ?? 5000;
+  const resolver = options.resolver ?? new DefaultResolver({ timeout: timeoutMs, tries: 1 });
+  const started = Date.now();
+  const stages = { dns: false, tcp: false, greeting: false, ehlo: false, startTls: 'NOT_CHECKED' as 'NOT_CHECKED' | 'NOT_ADVERTISED' | 'VERIFIED' | 'FAILED' };
   try {
-    const records = (await withTimeout(resolver.resolveMx(domain), timeoutMs)).filter((x) => x.exchange !== '.').sort((a,b) => a.priority-b.priority).slice(0, 3);
+    const records = (await withTimeout(resolver.resolveMx(sender.domain), timeoutMs))
+      .filter((record) => record.exchange && record.exchange !== '.').sort((a, b) => a.priority - b.priority).slice(0, 3);
+    stages.dns = records.length > 0;
     for (const record of records) {
       const addresses = await Promise.allSettled([withTimeout(resolver.resolve4(record.exchange), timeoutMs), withTimeout(resolver.resolve6(record.exchange), timeoutMs)]);
-      const ips = addresses.flatMap((x) => x.status === 'fulfilled' ? x.value : []).filter(isPublicMxAddress).slice(0, 2);
+      const ips = addresses.flatMap((result) => result.status === 'fulfilled' ? result.value : []).filter(isPublicMxAddress).slice(0, 2);
       for (const ip of ips) {
-        let smtp: SmtpConversation | undefined;
+        const smtp = new SmtpConversation(ip, 25, timeoutMs, () => { stages.tcp = true; });
         try {
-          smtp = new SmtpConversation(ip, 25, timeoutMs);
           const greeting = await smtp.read();
           if (greeting.code !== 220) continue;
-          smtp.write(`EHLO ${heloNameFor(mailFrom)}`);
+          stages.greeting = true;
+          const helo = heloNameFor(sender.normalizedEmail);
+          smtp.write(`EHLO ${helo}`);
           const ehlo = await smtp.read();
-          if (ehlo.code === 250) return { status: 'CONNECTED' as const, mx: record.exchange, responseCode: ehlo.code, durationMs: Date.now() - started, message: 'Outbound port 25 reached the configured sender domain MX; no recipient command or email was sent' };
-        } catch { /* try next public MX address */ }
-        finally { if (smtp) { try { smtp.write('QUIT'); } catch { /* socket may be closed */ } smtp.end(); } }
+          if (ehlo.code !== 250) continue;
+          stages.ehlo = true;
+          stages.startTls = 'NOT_ADVERTISED';
+          if (ehlo.lines?.some((line) => /^STARTTLS(?:\s|$)/i.test(line))) {
+            stages.startTls = 'FAILED';
+            try {
+              smtp.write('STARTTLS');
+              if ((await smtp.read()).code === 220) {
+                await smtp.startTls(record.exchange);
+                smtp.write(`EHLO ${helo}`);
+                if ((await smtp.read()).code === 250) stages.startTls = 'VERIFIED';
+              }
+            } catch { /* Report a failed TLS check separately from port connectivity. */ }
+          }
+          return {
+            status: 'CONNECTED' as const, mx: record.exchange, responseCode: ehlo.code, stages,
+            durationMs: Date.now() - started, message: 'Connected to the configured sender domain MX on port 25. No envelope commands or email were sent.',
+          };
+        } catch { /* Try the next public MX address. */ }
+        finally { smtp.end(); }
       }
     }
-    return { status: 'UNAVAILABLE' as const, durationMs: Date.now() - started, message: 'No public MX host accepted an SMTP handshake; outbound port 25 may be blocked or the provider may refuse diagnostics' };
-  } catch (e) {
-    const code = (e as NodeJS.ErrnoException).code;
-    return { status: 'DNS_ERROR' as const, durationMs: Date.now() - started, message: code === 'ENOTFOUND' ? 'Configured MAIL FROM domain did not resolve' : code === 'ETIMEOUT' ? 'DNS lookup timed out while resolving the configured MAIL FROM domain' : 'Could not resolve the configured MAIL FROM domain MX records' };
+    return { status: 'UNAVAILABLE' as const, stages, durationMs: Date.now() - started, message: 'The configured sender domain did not complete an SMTP handshake on port 25.' };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return { status: 'DNS_ERROR' as const, stages, durationMs: Date.now() - started, message: code === 'ETIMEOUT' ? 'MX lookup timed out' : 'Could not resolve the configured sender domain MX records' };
   }
 }
 
 /** True when the part before '@' is non-empty plain ASCII (SMTPUTF8 addresses are not probed). */
 function isAsciiLocalPart(email: string) {
-  const local = email.split('@')[0];
+  const local = email.slice(0, email.lastIndexOf('@'));
   return local.length > 0 && [...local].every((c) => c.charCodeAt(0) < 0x80);
 }

@@ -126,7 +126,7 @@ export const LeadQuerySchema = z.object({
   qualificationReview: QualificationReviewSchema.optional(),
   research: z.enum(['NOT_RESEARCHED', 'FAILED']).optional(),
   selectedIds: z.string().max(7400).transform(value => value.split(',')).pipe(z.array(z.uuid()).min(1).max(200)).optional(),
-  verification: z.enum(['UNVERIFIED', 'VALID', 'INVALID', 'RISKY', 'CATCH_ALL', 'UNKNOWN']).optional(),
+  verification: z.enum(['UNVERIFIED', 'VALID', 'INVALID', 'RISKY', 'CATCH_ALL', 'UNKNOWN', 'PENDING', 'TEMPORARY_FAILURE', 'EXCLUDE_UNKNOWN_INVALID', 'UNKNOWN_OR_INVALID']).optional(),
   minScore: z.coerce.number().int().optional(),
   country: z.string().optional(),
   tag: z.string().optional(),
@@ -144,7 +144,9 @@ export function leadWhere(workspaceId: string, q: Partial<z.infer<typeof LeadQue
       : q.qualificationReview ? { qualificationReview: q.qualificationReview } : {}),
     ...(q.research === 'NOT_RESEARCHED' ? { researchReports: { none: { status: 'COMPLETED' } } }
       : q.research === 'FAILED' ? { researchReports: { some: { status: 'FAILED' }, none: { status: 'COMPLETED' } } } : {}),
-    ...(q.verification ? { emailVerificationStatus: q.verification } : {}),
+    ...(q.verification === 'EXCLUDE_UNKNOWN_INVALID' ? { emailVerificationStatus: { notIn: ['UNKNOWN', 'INVALID'] } }
+      : q.verification === 'UNKNOWN_OR_INVALID' ? { emailVerificationStatus: { in: ['UNKNOWN', 'INVALID'] } }
+      : q.verification ? { emailVerificationStatus: q.verification } : {}),
     ...(q.minScore !== undefined ? { currentScore: { gte: q.minScore } } : {}),
     ...(q.country ? { country: q.country.toUpperCase() } : {}),
     ...(q.tag ? { tags: { has: q.tag } } : {}),

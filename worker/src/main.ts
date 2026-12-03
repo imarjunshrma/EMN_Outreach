@@ -4,11 +4,12 @@ import { requireDatabaseExtensions } from '../../backend/src/core/database-prefl
 import { Worker } from 'bullmq';
 import { config } from '../../backend/src/core/config.js';
 import { logger } from '../../backend/src/core/logger.js';
-import { newRedis, closeRedis } from '../../backend/src/core/redis.js';
+import { newRedis, closeRedis, redis } from '../../backend/src/core/redis.js';
 import { disconnectDb } from '../../backend/src/core/db.js';
 import { closeQueues, queue, QUEUES, type QueueName } from '../../backend/src/core/queues.js';
 import { keyring } from '../../backend/src/core/crypto.js';
 import { processorFor, HANDLERS } from './processors.js';
+import { verificationRuntimeSettings, verificationWorkerHealthKey } from '../../backend/src/services/first-party-verification.js';
 
 process.env.EMN_SERVICE ??= 'emn-worker';
 assertWarmupTestSafety();
@@ -62,6 +63,18 @@ for (const name of Object.keys(HANDLERS) as QueueName[]) {
   workers.push(w);
 }
 
+async function reportVerificationWorkerHealth() {
+  await redis().set(verificationWorkerHealthKey(), JSON.stringify({
+    ...verificationRuntimeSettings(), observedAt: new Date().toISOString(),
+  }), 'EX', 60).catch((err) => logger.warn({ err }, 'verification worker heartbeat failed'));
+}
+
+const verificationHeartbeat = warmupTest ? undefined : setInterval(() => {
+  void reportVerificationWorkerHealth();
+}, 20_000);
+verificationHeartbeat?.unref();
+if (!warmupTest) void reportVerificationWorkerHealth();
+
 // Repeatable schedules (idempotent upserts)
 async function schedules() {
   await queue(QUEUES.warmup).upsertJobScheduler('warmup-tick', { every: 60_000 }, { name: 'warmup.tick', data: {} });
@@ -69,6 +82,7 @@ async function schedules() {
   await queue(QUEUES.scheduler).removeJobScheduler('warmup-tick');
   await queue(QUEUES.scheduler).upsertJobScheduler('campaign-tick', { every: 60_000 }, { name: 'campaign.tick', data: {} });
   await queue(QUEUES.sync).upsertJobScheduler('mailbox-poll', { every: 120_000 }, { name: 'sync.pollAll', data: {} });
+  if (cfg.GMAIL_PUSH_TOPIC) await queue(QUEUES.sync).upsertJobScheduler('gmail-renew', { every: 15 * 60_000 }, { name: 'gmail.renew', data: {} });
   await queue(QUEUES.sync).upsertJobScheduler('graph-renew', { every: 12 * 3600_000 }, { name: 'graph.renew', data: {} });
   await queue(QUEUES.domain).upsertJobScheduler('domain-daily', { pattern: '17 3 * * *' }, { name: 'domain.checkAll', data: {} });
   await queue(QUEUES.automation).upsertJobScheduler('workflow-daily', { pattern: '11 6 * * *' }, { name: 'workflow.daily', data: {} });
@@ -81,6 +95,7 @@ async function schedules() {
   await queue(QUEUES.maintenance).upsertJobScheduler('ai-subscription-limits', { pattern: '*/5 * * * *' }, { name: 'aiSubscriptions.refreshLimits', data: {} });
   await queue(QUEUES.maintenance).upsertJobScheduler('tenant-purge', { pattern: '23 1 * * *' }, { name: 'tenant.purge', data: {} });
   await queue(QUEUES.maintenance).upsertJobScheduler('task-reminders', { every: 300_000 }, { name: 'maintenance.taskReminders', data: {} });
+  await queue(QUEUES.maintenance).upsertJobScheduler('smartlead-export-reconciliation', { every: 60_000 }, { name: 'smartlead.reconcile', data: {} });
   await queue(QUEUES.maintenance).upsertJobScheduler('verification-datasets-daily', { pattern: '41 2 * * *' }, { name: 'emailVerification.datasets.refresh', data: {} });
   await queue(QUEUES.maintenance).upsertJobScheduler('mailbox-readiness-daily', { pattern: '31 5 * * *' }, { name: 'maintenance.mailboxReadiness', data: {} });
   await queue(QUEUES.maintenance).upsertJobScheduler('knowledge-import-recovery', { every: 60_000 }, { name: 'knowledge.import.recover', data: {} });
@@ -96,6 +111,7 @@ let stopping = false;
 async function shutdown(signal: string) {
   if (stopping) return;
   stopping = true;
+  clearInterval(verificationHeartbeat);
   logger.info({ signal }, 'worker draining active jobs');
   const force = setTimeout(() => process.exit(1), 60_000);
   await Promise.allSettled(workers.map((w) => w.close()));

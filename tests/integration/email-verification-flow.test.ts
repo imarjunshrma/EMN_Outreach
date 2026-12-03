@@ -35,6 +35,7 @@ describe('first-party email verification', () => {
     const q = await s.agent.post(`${base}/verify`).set('x-csrf-token', s.csrf).send({ email: ' Jane.Doe@Good.test ' });
     expect(q.status).toBe(202);
     expect(q.body.cached).toBe(false);
+    expect(q.body.status).toBe('PENDING');
     expect(await drain(s.workspaceId)).toBe(1);
     const r = await s.agent.get(`${base}/${q.body.id}`);
     expect(r.status).toBe(200);
@@ -42,6 +43,9 @@ describe('first-party email verification', () => {
     expect(r.body.details.dns.status).toBe('MX');
     expect(r.body.details.smtp.classification).toBe('DISABLED'); // no SMTP probing unless explicitly enabled
     expect(r.body.expiresAt).toBeTruthy();
+    const attempts = await s.agent.get(`${base}/${q.body.id}/attempts`);
+    expect(attempts.status).toBe(200);
+    expect(attempts.body).toMatchObject([{ attempt: 1, method: 'DNS', evidence: { dns: { status: 'MX' } } }]);
     // Second request inside the freshness window reuses the result instead of queueing work.
     const again = await s.agent.post(`${base}/verify`).set('x-csrf-token', s.csrf).send({ email: 'jane.doe@good.test' });
     expect(again.body.cached).toBe(true);
@@ -49,6 +53,32 @@ describe('first-party email verification', () => {
     // History search is tenant-scoped.
     const h = await s.agent.get(`${base}/history?email=jane`);
     expect(h.body.total).toBe(1);
+  });
+
+  it('treats Unicode and ASCII spellings of the same domain as one batch address', async () => {
+    const s = await createUserSession('v-owner@example.test');
+    const base = `/api/v1/w/${s.workspaceId}/email-verification`;
+    const queued = await s.agent.post(`${base}/bulk`).set('x-csrf-token', s.csrf).send({ emails: ['A@bücher.de', 'a@xn--bcher-kva.de'] });
+    expect(queued.body).toMatchObject({ total: 1, queued: 1 });
+    await drain(s.workspaceId, queued.body.batchId);
+    const batch = await s.agent.get(`${base}/batches/${queued.body.batchId}`);
+    expect(batch.body).toMatchObject({ processed: 1, status: 'COMPLETED', verifications: [{ email: 'a@xn--bcher-kva.de' }] });
+  });
+
+  it('records transient DNS attempts and never turns resolver failure into INVALID', async () => {
+    const s = await createUserSession('v-owner@example.test');
+    const base = `/api/v1/w/${s.workspaceId}/email-verification`;
+    vi.mocked(Resolver.prototype.resolveMx).mockRejectedValueOnce(Object.assign(new Error('overloaded'), { code: 'ESERVFAIL' }))
+      .mockRejectedValueOnce(Object.assign(new Error('overloaded'), { code: 'ESERVFAIL' }));
+    const queued = await s.agent.post(`${base}/verify`).set('x-csrf-token', s.csrf).send({ email: 'user@retry-dns.test' });
+    await expect(processFirstPartyVerification(s.workspaceId, queued.body.id, 1)).rejects.toThrow('DNS resolver failure');
+    expect(await processFirstPartyVerification(s.workspaceId, queued.body.id, 4)).toMatchObject({ result: 'TEMPORARY_FAILURE' });
+    const attempts = await s.agent.get(`${base}/${queued.body.id}/attempts`);
+    expect(attempts.body).toHaveLength(2);
+    expect(attempts.body).toEqual(expect.arrayContaining([
+      expect.objectContaining({ attempt: 1, evidence: expect.objectContaining({ dns: expect.objectContaining({ status: 'DNS_ERROR' }) }) }),
+      expect.objectContaining({ attempt: 4 }),
+    ]));
   });
 
   it('classifies null-MX, unknown domains and bad syntax as not deliverable', async () => {
@@ -99,6 +129,16 @@ describe('first-party email verification', () => {
     expect(ada).toBeTruthy();
     expect(ada).toMatch(/^Ada,ada@good\.test,"?'=HYPERLINK/); // first occurrence kept, formula neutralised
     expect(lines.find((l) => l.startsWith('Ben,'))!.split(',')[header.indexOf('dns_status')]).toBe('MX');
+    const filtered = await s.agent.get(`${base}/batches/${up.body.batchId}?result=INVALID`);
+    expect(filtered.body.resultCount).toBe(1);
+    expect(filtered.body.verifications[0]).toMatchObject({ email: 'nope', result: 'INVALID' });
+    const onlyInvalid = await s.agent.get(`${base}/batches/${up.body.batchId}/export.csv?result=INVALID`).buffer(true).parse((res, cb) => {
+      let body = '';
+      res.on('data', (chunk: Buffer) => { body += chunk.toString(); });
+      res.on('end', () => cb(null, body));
+    });
+    expect(onlyInvalid.body).toContain('nope');
+    expect(onlyInvalid.body).not.toContain('ada@good.test');
   });
 
   it('a malformed CSV fails the import cleanly instead of half-importing', async () => {

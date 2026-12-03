@@ -79,6 +79,7 @@ export const HANDLERS: Record<QueueName, Record<string, Handler>> = {
     'reply.send': async (j) => inbox.sendReply(s(j.data.workspaceId), s(j.data.conversationId), s(j.data.bodyText), (j.data.userId as string) ?? null),
   },
   [QUEUES.sync]: {
+    'gmail.renew': async () => accounts.renewGmailWatches(),
     'sync.account': async (j) => accounts.syncAccount(s(j.data.accountId)),
     'sync.pollAll': async () => {
       const list = await db().emailAccount.findMany({ where: { status: { in: ['CONNECTED', 'PAUSED'] } }, select: { id: true, workspaceId: true } });
@@ -135,10 +136,11 @@ export const HANDLERS: Record<QueueName, Record<string, Handler>> = {
   },
   [QUEUES.knowledgeImport]: knowledgeImportHandlers(),
   [QUEUES.verify]: {
+    'verify.connectivity': async (j) => (await import('../../backend/src/services/verification-readiness.js')).checkVerificationWorkerConnectivity(s(j.data.workspaceId)),
     'verify.lead': async (j) => enrichment.verifyQueued(s(j.data.workspaceId), s(j.data.leadId), { force: !!j.data.force, ...(typeof j.data.freshDays === 'number' ? { freshDays: j.data.freshDays } : {}) }),
     'verify.address': async (j) => {
       const verifier = await import('../../backend/src/services/first-party-verification.js');
-      const attempt = Math.max(j.attemptsMade, j.stalledCounter) + 1;
+      const attempt = j.attemptsMade + j.stalledCounter + 1;
       try { return await verifier.processFirstPartyVerification(s(j.data.workspaceId), s(j.data.verificationId), attempt); }
       catch (e) {
         if (attempt >= (j.opts.attempts ?? 1)) await verifier.failFirstPartyVerification(s(j.data.workspaceId), s(j.data.verificationId), (e as Error).message);
@@ -169,6 +171,7 @@ export const HANDLERS: Record<QueueName, Record<string, Handler>> = {
   [QUEUES.aiCodex]: AI_WORKFLOW_HANDLERS(),
   [QUEUES.aiApi]: AI_WORKFLOW_HANDLERS(),
   [QUEUES.maintenance]: {
+    'smartlead.reconcile': async () => (await import('../../backend/src/services/smartlead-sync.js')).reconcileSmartleadExports(),
     'aiSubscriptions.refreshLimits': async () => (await import('../../backend/src/services/ai-subscriptions.js')).refreshLimits(),
     'reports.daily': async () => insights.runScheduledReports(),
     'personalize.recover': async () => personalization.recoverAutonomousPreparation(),

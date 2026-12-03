@@ -1,4 +1,4 @@
-import { calculateEmailRisk, inspectEmail, validateEmailSyntax } from '../../../integrations/src/email-verification.js';
+import { calculateEmailRisk, inspectEmail, validateEmailSyntax, type EmailCheck } from '../../../integrations/src/email-verification.js';
 import { db, Prisma } from '../core/db.js';
 import { config } from '../core/config.js';
 import { acquireLock, redis } from '../core/redis.js';
@@ -9,10 +9,30 @@ import { isSuppressed } from './compliance.js';
 import { verificationDictionaries } from './email-verification-datasets.js';
 import { readSettings } from './workspace.js';
 
+export const verificationWorkerHealthKey = () => `${process.env.QUEUE_PREFIX ?? 'emn'}:verification:worker-health`;
+
+export function verificationRuntimeSettings() {
+  const env = config();
+  return {
+    smtpEnabled: env.EMAIL_VERIFY_SMTP_ENABLED,
+    catchAllProbeEnabled: env.EMAIL_VERIFY_CATCH_ALL_ENABLED,
+    mailFromConfigured: !!env.EMAIL_VERIFY_MAIL_FROM,
+    dnsTimeoutMs: env.EMAIL_VERIFY_DNS_TIMEOUT_MS,
+    dnsCacheTtlSeconds: env.EMAIL_VERIFY_DNS_CACHE_TTL_SECONDS,
+    smtpTimeoutMs: env.EMAIL_VERIFY_SMTP_TIMEOUT_MS,
+    concurrency: env.EMAIL_VERIFY_WORKER_CONCURRENCY,
+    perDomainPerMinute: env.EMAIL_VERIFY_PER_DOMAIN_PER_MINUTE,
+    globalPerMinute: env.EMAIL_VERIFY_GLOBAL_PER_MINUTE,
+  };
+}
+
+export function verificationEmailKey(email: string) {
+  const syntax = validateEmailSyntax(email);
+  return syntax.normalizedEmail.toLowerCase();
+}
+
 export async function createVerification(workspaceId: string, email: string, opts: { batchId?: string; leadId?: string; force?: boolean } = {}) {
-  const input = email.trim().normalize('NFC');
-  const syntax = validateEmailSyntax(input);
-  const normalized = (syntax.valid ? syntax.normalizedEmail : input).toLowerCase();
+  const normalized = verificationEmailKey(email);
   const ws = await db().workspace.findUnique({ where: { id: workspaceId }, select: { settings: true } });
   const workspaceSettings = readSettings(ws?.settings);
   const dictionaries = await verificationDictionaries(workspaceId, workspaceSettings.verificationSmtpProbeEnabled, workspaceSettings.verificationSmtpMailFrom);
@@ -27,9 +47,9 @@ export async function createVerification(workspaceId: string, email: string, opt
     await tx.$queryRaw`WITH verification_lock AS MATERIALIZED (SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))) SELECT 1 FROM verification_lock`;
     if (opts.batchId) {
       const existing = await tx.emailVerification.findFirst({ where: { workspaceId, batchId: opts.batchId, email: normalized, provider: 'first-party-dns' } });
-      if (existing) return { id: existing.id, status: existing.result, cached: existing.rawResult !== 'queued', details: existing.details };
+      if (existing) return { id: existing.id, status: existing.result, cached: !['queued', 'processing'].includes(existing.rawResult ?? ''), details: existing.details };
     } else {
-      const pending = await tx.emailVerification.findFirst({ where: { workspaceId, email: normalized, provider: 'first-party-dns', rawResult: 'queued', ...(opts.leadId ? { leadId: opts.leadId } : { leadId: null }) }, orderBy: { createdAt: 'desc' } });
+      const pending = await tx.emailVerification.findFirst({ where: { workspaceId, email: normalized, provider: 'first-party-dns', rawResult: { in: ['queued', 'processing'] }, ...(opts.leadId ? { leadId: opts.leadId } : { leadId: null }) }, orderBy: { createdAt: 'desc' } });
       if (pending) return { id: pending.id, status: pending.result, cached: false, details: pending.details };
     }
     const cached = await tx.emailVerification.findFirst({
@@ -44,8 +64,8 @@ export async function createVerification(workspaceId: string, email: string, opt
       return { id: copy.id, status: copy.result, cached: true, details: copy.details };
     }
     const row = await tx.emailVerification.create({ data: {
-      workspaceId, email: normalized, provider: 'first-party-dns', result: 'UNKNOWN',
-      rawResult: 'queued', details: { state: 'QUEUED' },
+      workspaceId, email: normalized, provider: 'first-party-dns', result: 'PENDING',
+      rawResult: 'queued', details: { state: 'QUEUED', originalEmail: email, ...(opts.force ? { manualRetry: true } : {}) },
       ...(opts.batchId ? { batchId: opts.batchId } : {}), ...(opts.leadId ? { leadId: opts.leadId } : {}),
     } });
     return { id: row.id, status: row.result, cached: false, details: row.details };
@@ -62,10 +82,10 @@ export function isSenderIpBlocked(response?: string): boolean {
 /** The uploaded CSV row kept with each result, so exports can return the customer's own columns. Never dropped. */
 export function sourceColumns(details: unknown): Record<string, unknown> {
   const d = (details ?? {}) as Record<string, unknown>;
-  return { ...(d.originalRow !== undefined ? { originalRow: d.originalRow } : {}), ...(d.sourceRow !== undefined ? { sourceRow: d.sourceRow } : {}) };
+  return { ...(d.originalEmail !== undefined ? { originalEmail: d.originalEmail } : {}), ...(d.originalRow !== undefined ? { originalRow: d.originalRow } : {}), ...(d.sourceRow !== undefined ? { sourceRow: d.sourceRow } : {}) };
 }
 
-export const SERVER_PORT_25_BLOCKED = 'This server cannot connect to mail servers on port 25 (many hosting providers block it), so mailbox checks cannot run. Ask your host to open outbound port 25, or switch Email verification to an external provider.';
+export const SERVER_PORT_25_BLOCKED = 'The worker could not reach either the recipient MX or the configured sender-domain MX on port 25. Check outbound port 25 and mail-server reachability from the worker host.';
 const EGRESS_KEY = 'email-verify-egress';
 
 /**
@@ -74,13 +94,22 @@ const EGRESS_KEY = 'email-verify-egress';
  * server's own outbound port 25 works; otherwise every retry fails the same way for hours.
  */
 export async function smtpEgressAvailable(mailFrom: string, timeoutMs: number) {
-  const known = await redis().get(EGRESS_KEY).catch(() => null);
+  const key = `${EGRESS_KEY}:${mailFrom.slice(mailFrom.lastIndexOf('@') + 1).toLowerCase()}`;
+  const known = await redis().get(key).catch(() => null);
   if (known !== null) return known === '1';
   const check = await diagnoseSmtpConnectivity(mailFrom, { enabled: true, timeoutMs });
   // DNS or configuration problems say nothing about the network: keep the normal retries in that case.
   const available = check.status !== 'UNAVAILABLE';
-  await redis().set(EGRESS_KEY, available ? '1' : '0', 'EX', 600).catch(() => undefined);
+  await redis().set(key, available ? '1' : '0', 'EX', 600).catch(() => undefined);
   return available;
+}
+
+export function classifyVerification(check: EmailCheck, transientFailure: boolean, hardBounce: boolean) {
+  if (hardBounce || check.primaryStatus === 'INVALID') return 'INVALID';
+  if (check.primaryStatus === 'CATCH_ALL') return 'CATCH_ALL';
+  if (transientFailure) return 'TEMPORARY_FAILURE';
+  if (check.attributes.disposable || check.attributes.roleBased) return 'RISKY';
+  return check.primaryStatus;
 }
 
 export async function processFirstPartyVerification(workspaceId: string, verificationId: string, attempt = 1) {
@@ -88,9 +117,9 @@ export async function processFirstPartyVerification(workspaceId: string, verific
   if (!row) return { skipped: 'verification record not found' };
   const workspace = await db().workspace.findUnique({ where: { id: workspaceId }, select: { settings: true } });
   const workspaceSettings = readSettings(workspace?.settings);
-  const cacheMs = workspaceSettings.verificationFreshnessDays * 86_400_000;
+
   // BullMQ can redeliver a job after a worker disappears while the row is processing.
-  if (row.rawResult !== 'queued' && !(row.rawResult === 'processing' && attempt > 1)) return { skipped: 'already processed' };
+  if (row.rawResult !== 'queued' && !(row.rawResult === 'processing' && attempt > row.step)) return { skipped: 'already processed' };
   if (row.batchId) {
     const batch = await db().emailVerificationBatch.findFirst({ where: { id: row.batchId, workspaceId }, select: { status: true } });
     if (batch?.status === 'PAUSED' || batch?.status === 'CANCELLED') {
@@ -99,16 +128,21 @@ export async function processFirstPartyVerification(workspaceId: string, verific
     }
   }
   const claim = await db().emailVerification.updateMany({
-    where: { id: row.id, workspaceId, provider: 'first-party-dns', rawResult: row.rawResult },
-    data: { rawResult: 'processing', step: attempt, details: { ...(row.details as Record<string, unknown>), state: 'PROCESSING', attempt, processingAt: new Date().toISOString() } },
+    where: { id: row.id, workspaceId, provider: 'first-party-dns', rawResult: row.rawResult, step: row.step },
+    data: { rawResult: 'processing', result: 'PENDING', step: attempt, details: { ...(row.details as Record<string, unknown>), state: 'PROCESSING', attempt, processingAt: new Date().toISOString() } },
   });
   if (!claim.count) return { skipped: 'another worker claimed this verification' };
-  const result = await inspectEmail(row.email, undefined, 2500, await verificationDictionaries(workspaceId, workspaceSettings.verificationSmtpProbeEnabled, workspaceSettings.verificationSmtpMailFrom));
+  const startedAt = Date.now();
   const env = config();
+  const dictionaries = await verificationDictionaries(workspaceId, workspaceSettings.verificationSmtpProbeEnabled, workspaceSettings.verificationSmtpMailFrom);
+  const { manualRetry, originalEmail } = (row.details ?? {}) as { manualRetry?: boolean; originalEmail?: string };
+  const address = originalEmail && verificationEmailKey(originalEmail) === row.email ? originalEmail : row.email;
+  const result = await inspectEmail(address, undefined, env.EMAIL_VERIFY_DNS_TIMEOUT_MS, dictionaries, manualRetry ? 0 : env.EMAIL_VERIFY_DNS_CACHE_TTL_SECONDS);
   const mailFrom = workspaceSettings.verificationSmtpMailFrom || env.EMAIL_VERIFY_MAIL_FROM;
   let controlResult: SmtpResult | undefined;
+  let transientFailure = result.dns.status === 'DNS_ERROR';
   if (result.syntax.valid && result.dns.mx.length && workspaceSettings.verificationSmtpProbeEnabled && env.EMAIL_VERIFY_SMTP_ENABLED && mailFrom) {
-    const release = await acquireLock(`email-verify-domain:${result.domain}`, 300_000);
+    const release = await acquireLock(`email-verify-domain:${result.domain}`, 300_000, { renewEveryMs: 30_000 });
     if (!release) throw new Error('SMTP domain cooldown is active; retry later');
     try {
       const mx = result.dns.mx.flatMap((m) => m.addresses.slice(0, 2).map((address) => ({ exchange: m.exchange, priority: m.priority, addresses: [address] }))).slice(0, 4);
@@ -119,10 +153,14 @@ export async function processFirstPartyVerification(workspaceId: string, verific
       if (!await claimSmtpProbe()) throw new Error('SMTP verification rate limit reached; retry scheduled');
       // Catch-all check: a random address at the same domain, asked in the SAME SMTP session right after the target.
       const controlAddress = env.EMAIL_VERIFY_CATCH_ALL_ENABLED ? `emn-control-${randomUUID().replace(/-/g, '').slice(0, 20)}@${result.domain}` : undefined;
-      const probed = await probeRecipientSmtp({ email: result.normalizedEmail, domain: result.domain, mx }, { enabled: true, mailFrom, timeoutMs: env.EMAIL_VERIFY_SMTP_TIMEOUT_MS, controlEmail: controlAddress });
+      const catchAllKey = `email-verify:catch-all:${dictionaries.datasetVersion}:${result.domain}`;
+      const cachedMx = controlAddress && !manualRetry ? await redis().get(catchAllKey) : null;
+      const probed = await probeRecipientSmtp({ email: result.normalizedEmail, domain: result.domain, mx }, {
+        enabled: true, mailFrom, timeoutMs: env.EMAIL_VERIFY_SMTP_TIMEOUT_MS, controlEmail: controlAddress, cachedCatchAllMx: cachedMx ?? undefined,
+      });
       const { control, ...target } = probed;
-      result.smtp = target.classification === 'POLICY_REJECTION' && isSenderIpBlocked(target.response)
-        ? { ...target, reason: SENDER_IP_BLOCKED_REASON }
+      result.smtp = (target.code ?? 0) >= 500 && isSenderIpBlocked(target.response)
+        ? { ...target, classification: 'POLICY_REJECTION', reason: SENDER_IP_BLOCKED_REASON }
         : target;
       if (['CONNECTION_TIMEOUT', 'CONNECTION_REFUSED', 'CONNECTION_RESET', 'SMTP_UNAVAILABLE'].includes(target.classification)
         && !await smtpEgressAvailable(mailFrom, env.EMAIL_VERIFY_SMTP_TIMEOUT_MS)) {
@@ -132,9 +170,14 @@ export async function processFirstPartyVerification(workspaceId: string, verific
       if (controlAddress && target.classification === 'ACCEPTED_BUT_UNCONFIRMED') {
         controlResult = control ?? { classification: 'INCONCLUSIVE', durationMs: 0, reason: 'The server ended the session before the control recipient was checked' };
         const c = controlResult.classification;
+        if (target.mx && c === 'ACCEPTED_BUT_UNCONFIRMED' && !controlResult.cached) {
+          await redis().set(catchAllKey, target.mx, 'EX', env.EMAIL_VERIFY_CATCH_ALL_TTL_DAYS * 86_400).catch(() => undefined);
+        } else if (target.mx === cachedMx && c === 'USER_UNKNOWN') {
+          await redis().del(catchAllKey).catch(() => undefined);
+        }
         result.catchAll = {
           status: c === 'ACCEPTED_BUT_UNCONFIRMED' ? 'SUSPECTED' : c === 'USER_UNKNOWN' ? 'NOT_CATCH_ALL' : 'UNKNOWN',
-          reason: c === 'ACCEPTED_BUT_UNCONFIRMED' ? 'A random address at this domain was also accepted, so the server accepts every address (catch-all)'
+          reason: c === 'ACCEPTED_BUT_UNCONFIRMED' ? (controlResult.cached ? 'This MX previously accepted a randomized address (cached catch-all evidence)' : 'This MX accepted a randomized address (suspected catch-all)')
             : c === 'USER_UNKNOWN' ? 'A random address at this domain was rejected, so the server checks recipients'
             : `Control result was ${c}${controlResult.response ? ` (${controlResult.response.slice(0, 160)})` : controlResult.reason ? ` (${controlResult.reason})` : ''}`,
           controlClassification: c,
@@ -152,16 +195,8 @@ export async function processFirstPartyVerification(workspaceId: string, verific
       const transient = ['TEMPORARY_FAILURE','GREYLISTED','CONNECTION_TIMEOUT','CONNECTION_RESET'];
       // Retry later both when the target got a temporary answer and when the target was accepted but the catch-all
       // control could not be answered (temporary/greylisted/dropped): otherwise the address is stuck at UNKNOWN.
-      if ((transient.includes(result.smtp.classification) || (controlResult && [...transient, 'SMTP_UNAVAILABLE', 'INCONCLUSIVE'].includes(controlResult.classification))) && attempt < 4) {
-        const delay = env.EMAIL_VERIFY_RETRY_DELAYS_MS[Math.min(attempt, env.EMAIL_VERIFY_RETRY_DELAYS_MS.length) - 1];
-        const retryReason = controlResult && result.smtp.classification === 'ACCEPTED_BUT_UNCONFIRMED'
-          ? `The mail server answered for this address but not for the catch-all check (${controlResult.classification})`
-          : `The mail server did not give a final answer (${result.smtp.classification})`;
-        await db().emailVerification.updateMany({ where: { id: row.id, workspaceId, rawResult: 'processing' }, data: { rawResult: 'queued', step: attempt, details: {
-          ...result, ...sourceColumns(row.details), state: 'RETRYING', attempt, maxAttempts: 4, retryReason, nextRetryAt: new Date(Date.now() + delay).toISOString(),
-        } } });
-        throw new Error(`Temporary SMTP result ${controlResult && result.smtp.classification === 'ACCEPTED_BUT_UNCONFIRMED' ? `for the catch-all check (${controlResult.classification})` : result.smtp.classification}; scheduled retry ${attempt + 1}`);
-      }
+      transientFailure ||= transient.includes(result.smtp.classification)
+        || !!(controlResult && [...transient, 'SMTP_UNAVAILABLE', 'INCONCLUSIVE'].includes(controlResult.classification));
     } finally { await release(); }
   } else {
     const reason = !workspaceSettings.verificationSmtpProbeEnabled
@@ -173,6 +208,26 @@ export async function processFirstPartyVerification(workspaceId: string, verific
           : 'SMTP recipient probing requires a valid MX record';
     result.smtp = { classification: 'DISABLED', reason };
   }
+  const method = result.smtp?.classification === 'DISABLED' ? 'DNS' : 'SMTP';
+  if (transientFailure && attempt < 4) {
+    const delay = env.EMAIL_VERIFY_RETRY_DELAYS_MS[attempt - 1];
+    const classification = controlResult?.classification ?? result.smtp?.classification;
+    const responseReason = controlResult?.reason ?? result.smtp?.reason;
+    const retryReason = result.dns.error ?? `Temporary mail server result (${classification})${responseReason ? `: ${responseReason}` : ''}`;
+    await db().$transaction(async (tx) => {
+      const updated = await tx.emailVerification.updateMany({
+        where: { id: row.id, workspaceId, rawResult: 'processing', step: attempt },
+        data: { rawResult: 'queued', details: {
+          ...result, ...sourceColumns(row.details), state: 'RETRYING', attempt, maxAttempts: 4,
+          retryReason, nextRetryAt: new Date(Date.now() + delay).toISOString(),
+        } },
+      });
+      if (updated.count) await tx.emailVerificationAttempt.create({ data: {
+        verificationId: row.id, attempt, method, evidence: result, durationMs: Date.now() - startedAt,
+      } });
+    });
+    throw new Error(`${retryReason}; scheduled retry ${attempt + 1}`);
+  }
   const [suppression, lead] = await Promise.all([
     isSuppressed(workspaceId, row.email),
     db().lead.findFirst({ where: { workspaceId, emailNormalized: row.email }, select: { status: true } }),
@@ -182,15 +237,30 @@ export async function processFirstPartyVerification(workspaceId: string, verific
     ...(lead?.status === 'BOUNCED' ? ['This workspace has a prior bounce for the address'] : []),
   ];
   result.risk = calculateEmailRisk(result, internalSignals);
-  const stored = { ...result, ...sourceColumns(row.details), state: 'COMPLETE', checkedAt: new Date().toISOString() };
+  const classification = classifyVerification(result, transientFailure, lead?.status === 'BOUNCED' || suppression.reason === 'HARD_BOUNCE');
+  const ttlDays = classification === 'VALID' ? env.EMAIL_VERIFY_VALID_TTL_DAYS
+    : classification === 'CATCH_ALL' ? env.EMAIL_VERIFY_CATCH_ALL_TTL_DAYS
+      : classification === 'INVALID' ? workspaceSettings.verificationFreshnessDays : env.EMAIL_VERIFY_UNCERTAIN_TTL_DAYS;
+  const cacheMs = Math.min(ttlDays, workspaceSettings.verificationFreshnessDays) * 86_400_000;
+  const checkedAt = new Date();
+  const evidenceStrength = classification === 'VALID' || classification === 'INVALID' ? 'STRONG'
+    : classification === 'CATCH_ALL' || classification === 'RISKY' ? 'LIMITED' : 'INCONCLUSIVE';
+  const stored = {
+    ...result, primaryStatus: classification, evidenceStrength, verificationMethod: method,
+    ...sourceColumns(row.details), state: 'COMPLETE', checkedAt: checkedAt.toISOString(),
+  };
   await db().$transaction(async (tx) => {
-    const updated = await tx.emailVerification.updateMany({ where: { id: row.id, workspaceId, rawResult: 'processing' }, data: {
-      result: result.primaryStatus, rawResult: JSON.stringify(stored), details: stored, expiresAt: new Date(Date.now() + cacheMs),
+    const updated = await tx.emailVerification.updateMany({ where: { id: row.id, workspaceId, rawResult: 'processing', step: attempt }, data: {
+      result: classification, rawResult: JSON.stringify(stored), details: stored, expiresAt: new Date(Date.now() + cacheMs),
     } });
     if (!updated.count) return;
+    await tx.emailVerificationAttempt.create({ data: {
+      verificationId: row.id, attempt, method,
+      evidence: result, durationMs: Date.now() - startedAt,
+    } });
     const linkedLeadId = row.leadId ?? (await tx.lead.findUnique({ where: { workspaceId_emailNormalized: { workspaceId, emailNormalized: row.email } }, select: { id: true } }))?.id;
     if (linkedLeadId) {
-      await tx.lead.updateMany({ where: { id: linkedLeadId, workspaceId }, data: { emailVerificationStatus: result.primaryStatus, emailVerifiedAt: new Date() } });
+      await tx.lead.updateMany({ where: { id: linkedLeadId, workspaceId, emailNormalized: row.email, status: { not: 'BOUNCED' }, OR: [{ emailVerifiedAt: null }, { emailVerifiedAt: { lte: new Date(startedAt) } }] }, data: { emailVerificationStatus: classification, emailVerifiedAt: checkedAt } });
       if (!row.leadId) await tx.emailVerification.updateMany({ where: { id: row.id, workspaceId, leadId: null }, data: { leadId: linkedLeadId } });
     }
     if (row.batchId) {
@@ -202,7 +272,7 @@ export async function processFirstPartyVerification(workspaceId: string, verific
       }
     }
   });
-  return { id: row.id, result: result.primaryStatus, details: stored };
+  return { id: row.id, result: classification, details: stored };
 }
 
 export async function releaseFirstPartyVerification(workspaceId: string, verificationId: string) {
@@ -220,10 +290,22 @@ export async function releaseFirstPartyVerification(workspaceId: string, verific
 
 export async function failFirstPartyVerification(workspaceId: string, verificationId: string, error: string) {
   const safe = error.replace(/[\r\n\t]+/g, ' ').slice(0, 160) || 'Verification failed';
+  const checkedAt = new Date();
+  const expiresAt = new Date(checkedAt.getTime() + config().EMAIL_VERIFY_UNCERTAIN_TTL_DAYS * 86_400_000);
   await db().$transaction(async (tx) => {
-    const row = await tx.emailVerification.findFirst({ where: { id: verificationId, workspaceId, provider: 'first-party-dns', rawResult: { in: ['queued', 'processing'] } }, select: { id: true, batchId: true, details: true } });
+    const row = await tx.emailVerification.findFirst({ where: { id: verificationId, workspaceId, provider: 'first-party-dns', rawResult: { in: ['queued', 'processing'] } }, select: { id: true, batchId: true, details: true, step: true, email: true, createdAt: true } });
     if (!row) return;
-    await tx.emailVerification.updateMany({ where: { id: row.id, workspaceId, rawResult: { in: ['queued', 'processing'] } }, data: { rawResult: 'failed', details: { ...sourceColumns(row.details), state: 'FAILED', error: safe } as Prisma.InputJsonValue } });
+    const failed = await tx.emailVerification.updateMany({ where: { id: row.id, workspaceId, rawResult: { in: ['queued', 'processing'] } }, data: { rawResult: 'failed', result: 'TEMPORARY_FAILURE', expiresAt, details: { ...sourceColumns(row.details), state: 'FAILED', error: safe, checkedAt: checkedAt.toISOString() } as Prisma.InputJsonValue } });
+    if (!failed.count) return;
+    await tx.emailVerificationAttempt.create({ data: {
+      verificationId: row.id, attempt: row.step, method: 'WORKER', evidence: { error: safe }, durationMs: 0,
+    } });
+    await tx.lead.updateMany({
+      where: { workspaceId, emailNormalized: row.email, status: { not: 'BOUNCED' },
+        OR: [{ emailVerifiedAt: null }, { emailVerifiedAt: { lte: row.createdAt } }],
+      },
+      data: { emailVerificationStatus: 'TEMPORARY_FAILURE', emailVerifiedAt: checkedAt },
+    });
     if (row.batchId) {
       const batch = await tx.emailVerificationBatch.findFirst({ where: { id: row.batchId, workspaceId } });
       if (!batch || batch.status === 'CANCELLED') return;

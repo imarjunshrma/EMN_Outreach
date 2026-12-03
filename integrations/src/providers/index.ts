@@ -1,4 +1,4 @@
-import { httpJson, ProviderError, type FetchLike } from '../http.js';
+import { httpJson, httpRequest, ProviderError, type FetchLike } from '../http.js';
 
 // Licensed data-provider adapters. All require live verification with real API keys; endpoint
 // paths are configurable because vendors change them. Never scrape sites whose terms forbid it.
@@ -190,13 +190,61 @@ export class SmartleadAdapter {
     const out = { uploaded: 0 };
     for (let i = 0; i < leads.length; i += 100) {
       const chunk = leads.slice(i, i + 100);
-      await httpJson(`${this.baseUrl}/campaigns/${encodeURIComponent(campaignId)}/leads?api_key=${encodeURIComponent(apiKey)}`, {
-        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ lead_list: chunk }),
-      }, { provider: 'smartlead', fetchImpl: this.fetchImpl });
-      out.uploaded += chunk.length;
+      const response = await httpJson<{ ok?: boolean; upload_count?: number }>(`${this.baseUrl}/campaigns/${encodeURIComponent(campaignId)}/leads?api_key=${encodeURIComponent(apiKey)}`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ lead_list: chunk, settings: {
+          ignore_global_block_list: false, ignore_unsubscribe_list: false,
+          ignore_duplicate_leads_in_other_campaign: false, ignore_community_bounce_list: false, return_lead_ids: true,
+        } }),
+      }, { provider: 'smartlead', fetchImpl: this.fetchImpl, retries: 0 });
+      if (response.ok === false || !Number.isSafeInteger(response.upload_count)) throw new Error('Smartlead did not confirm the upload count');
+      out.uploaded += response.upload_count!;
+
     }
     return out;
   }
+  async findLead(apiKey: string, email: string) {
+    const row = await this.request<{ id?: number; email?: string; lead_campaign_data?: Array<{ campaign_id: number; client_id: number | null }> }>(
+      '/leads/', apiKey, {}, { email },
+    );
+    if (!row.id && Object.keys(row).length === 0) return null;
+    if (!Number.isSafeInteger(row.id) || row.email?.toLowerCase() !== email || !Array.isArray(row.lead_campaign_data)) {
+      throw new Error('Unexpected Smartlead lead lookup response');
+    }
+    return { id: row.id!, campaigns: row.lead_campaign_data };
+  }
+
+  async blockAddress(apiKey: string, email: string, clientId: number | null) {
+    const found = await this.request<Array<{ domain?: string; email_or_domain?: string; client_id?: number | null }>>(
+      '/leads/get-domain-block-list', apiKey, {}, { filter_email_or_domain: email, limit: '100', offset: '0' },
+    );
+    if (!Array.isArray(found)) throw new Error('Unexpected Smartlead block list response');
+    if (found.some(row => (row.domain ?? row.email_or_domain) === email && row.client_id === clientId)) return;
+    const result = await this.request<{ success?: boolean }>('/leads/add-domain-block-list', apiKey, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ domain_block_list: [email], client_id: clientId }),
+    });
+    if (result.success !== true) throw new Error('Smartlead did not confirm the block');
+  }
+
+  async removeFromCampaign(apiKey: string, campaignId: string, leadId: number) {
+    const endpoint = `/campaigns/${encodeURIComponent(campaignId)}/leads/${leadId}`;
+    try {
+      const url = `${this.baseUrl}${endpoint}?${new URLSearchParams({ api_key: apiKey })}`;
+      const response = await httpRequest(url, { method: 'DELETE' }, { provider: 'smartlead', fetchImpl: this.fetchImpl, retries: 0, timeoutMs: 10_000 });
+      const body = (await response.text()).trim();
+      if (body !== 'success' && JSON.parse(body)?.ok !== true) throw new Error('Smartlead did not confirm removal');
+    } catch (error) {
+      if (!(error instanceof ProviderError) || error.status !== 403 || error.code !== 'API_DISABLED_FOR_ACCOUNT') throw error;
+      // The bulk removal endpoint can delete the underlying lead. Pause this campaign membership instead.
+      const result = await this.request<{ ok?: boolean }>(`${endpoint}/pause`, apiKey, { method: 'POST' });
+      if (result.ok !== true) throw new Error('Smartlead did not confirm the campaign pause', { cause: error });
+    }
+  }
+
+  private request<T>(endpoint: string, apiKey: string, init: RequestInit, params: Record<string, string> = {}) {
+    return httpJson<T>(`${this.baseUrl}${endpoint}?${new URLSearchParams({ ...params, api_key: apiKey })}`, init,
+      { provider: 'smartlead', fetchImpl: this.fetchImpl, retries: 0, timeoutMs: 10_000 });
+  }
+
   async test(apiKey: string) {
     try {
       await httpJson(`${this.baseUrl}/campaigns?api_key=${encodeURIComponent(apiKey)}`, {}, { provider: 'smartlead', fetchImpl: this.fetchImpl, retries: 0 });

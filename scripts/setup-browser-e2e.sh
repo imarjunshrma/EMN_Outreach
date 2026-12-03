@@ -10,10 +10,10 @@ chmod 700 "$fixture_root"
 psql -X -h 127.0.0.1 -p 5432 -d postgres -w -v ON_ERROR_STOP=1 <<'SQL'
 SELECT 'CREATE ROLE outvexa_browser_e2e LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE'
 WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'outvexa_browser_e2e') \gexec
-SELECT 'CREATE DATABASE outvexa_browser_e2e OWNER outvexa_browser_e2e'
-WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'outvexa_browser_e2e') \gexec
+SELECT 'CREATE DATABASE outvexa_browser_e2e_v2 OWNER outvexa_browser_e2e'
+WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'outvexa_browser_e2e_v2') \gexec
 SQL
-psql -X -h 127.0.0.1 -p 5432 -d outvexa_browser_e2e -w -v ON_ERROR_STOP=1 \
+psql -X -h 127.0.0.1 -p 5432 -d outvexa_browser_e2e_v2 -w -v ON_ERROR_STOP=1 \
   -c 'CREATE EXTENSION IF NOT EXISTS vector' \
   -c 'CREATE EXTENSION IF NOT EXISTS pg_trgm' \
   -c 'CREATE EXTENSION IF NOT EXISTS unaccent'

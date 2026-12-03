@@ -20,7 +20,7 @@ import * as compliance from '../services/compliance.js';
 import * as automation from '../services/automation.js';
 import * as webhooks from '../services/webhooks.js';
 import * as leads from '../services/leads.js';
-import { adapters } from '../core/container.js';
+import { exportSmartleadRecipients } from '../services/smartlead-sync.js';
 import { requireSecret } from '../services/integrations.js';
 
 // ---------------------------------------------------------------- campaigns
@@ -77,7 +77,7 @@ route({ method: 'get', path: '/w/:workspaceId/campaigns/:id/recipients', tag: 'C
 route({ method: 'post', path: '/w/:workspaceId/campaigns/:id/enroll', tag: 'Campaigns', summary: 'Manually enroll one lead', auth: 'workspace', role: 'MEMBER', status: 200, body: z.object({ leadId: z.string().uuid() }), handler: async (c) => ({ result: await engine.enrollLeadManually(c.workspaceId, c.params.id, c.body.leadId) }) });
 route({ method: 'post', path: '/w/:workspaceId/enrollments/:id/stop', tag: 'Campaigns', summary: 'Stop one prospect’s sequence', auth: 'workspace', role: 'MEMBER', status: 200, handler: async (c) => { await engine.stopEnrollment(c.workspaceId, c.params.id, c.actor); return { ok: true }; } });
 route({ method: 'get', path: '/w/:workspaceId/campaigns/:id/steps', tag: 'Analytics', summary: 'Per-step / per-variant (A/B) performance', auth: 'workspace', role: 'VIEWER', handler: (c) => analytics.stepPerformance(c.workspaceId, c.params.id) });
-route({ method: 'post', path: '/w/:workspaceId/campaigns/:id/export-smartlead', tag: 'Campaigns', summary: 'Optional: push this campaign’s eligible leads to a Smartlead campaign', auth: 'workspace', role: 'MANAGER', status: 200, body: z.object({ smartleadCampaignId: z.string().min(1) }),
+route({ method: 'post', path: '/w/:workspaceId/campaigns/:id/export-smartlead', tag: 'Campaigns', summary: 'Optional: push this campaign’s eligible leads to a Smartlead campaign', auth: 'workspace', role: 'MANAGER', status: 200, body: z.object({ smartleadCampaignId: z.string().regex(/^[1-9][0-9]{0,15}$/) }),
   handler: async (c) => {
     blockBrowserE2eDelivery('campaign.external-export');
     const camp = await engine.getCampaign(c.workspaceId, c.params.id);
@@ -86,9 +86,26 @@ route({ method: 'post', path: '/w/:workspaceId/campaigns/:id/export-smartlead', 
     const { secret } = await requireSecret(c.workspaceId, 'smartlead');
     const members = await db().leadListMember.findMany({ where: { workspaceId: c.workspaceId, listId: { in: camp.lists.map((l) => l.listId) } }, include: { lead: { include: { company: true } } }, distinct: ['leadId'] });
     const eligible = [];
-    for (const m of members) if ((await compliance.canContact(c.workspaceId, m.lead, { requireVerified: camp.requireVerifiedEmail })).allowed) eligible.push(m.lead);
-    return adapters().smartlead.addLeads(secret, c.body.smartleadCampaignId, eligible.map((l) => ({ email: l.emailNormalized, first_name: l.firstName, last_name: l.lastName, company_name: l.company?.name ?? null })));
+    for (const m of members) if ((await compliance.canContact(c.workspaceId, m.lead, { icpId: camp.icpId })).allowed) eligible.push(m.lead);
+    return exportSmartleadRecipients(c.workspaceId, secret, c.body.smartleadCampaignId, eligible.map((l) => ({ email: l.emailNormalized, first_name: l.firstName, last_name: l.lastName, company_name: l.company?.name ?? null })));
   } });
+
+route({
+  method: 'get', path: '/w/:workspaceId/smartlead/exports', tag: 'Campaigns',
+  summary: 'List reconciled and unresolved Smartlead export recipients', auth: 'workspace', role: 'MANAGER',
+  query: Paging.extend({ campaignId: z.string().regex(/^[1-9][0-9]{0,15}$/).optional() }),
+  handler: async (c) => {
+    const where = { workspaceId: c.workspaceId, ...(c.query.campaignId ? { campaignId: c.query.campaignId } : {}) };
+    const [rows, total] = await Promise.all([
+      db().smartleadExportRecipient.findMany({
+        where, orderBy: [{ createdAt: 'desc' }, { campaignId: 'asc' }, { email: 'asc' }],
+        skip: (c.query.page - 1) * c.query.pageSize, take: c.query.pageSize,
+      }),
+      db().smartleadExportRecipient.count({ where }),
+    ]);
+    return paged(rows, total, c.query.page, c.query.pageSize);
+  },
+});
 
 // ---------------------------------------------------------------- outbound messages (send history / review queue)
 route({ method: 'get', path: '/w/:workspaceId/outbound', tag: 'Sending', summary: 'Send history and message status', auth: 'workspace', role: 'VIEWER', query: Paging.extend({ campaignId: z.string().uuid().optional(), status: z.string().optional(), awaitingApproval: z.enum(['true', 'false']).transform((v) => v === 'true').optional() }),
@@ -172,7 +189,7 @@ route({ method: 'get', path: '/w/:workspaceId/compliance/rules', tag: 'Complianc
 route({ method: 'put', path: '/w/:workspaceId/compliance/rules', tag: 'Compliance', summary: 'Create/update a country rule', auth: 'workspace', role: 'ADMIN', body: compliance.RuleSchema, handler: (c) => compliance.upsertRule(c.workspaceId, c.body, c.actor) });
 route({ method: 'delete', path: '/w/:workspaceId/compliance/rules/:id', tag: 'Compliance', summary: 'Delete a country rule', auth: 'workspace', role: 'ADMIN', handler: async (c) => { await compliance.deleteRule(c.workspaceId, c.params.id, c.actor); return { ok: true }; } });
 route({ method: 'get', path: '/w/:workspaceId/compliance/check/:leadId', tag: 'Compliance', summary: 'Explain whether a lead can be contacted now', auth: 'workspace', role: 'VIEWER',
-  handler: async (c) => { const lead = await db().lead.findFirst({ where: { id: c.params.leadId, workspaceId: c.workspaceId } }); if (!lead) throw NotFound('Lead'); return compliance.canContact(c.workspaceId, lead, { requireVerified: true }); } });
+  handler: async (c) => { const lead = await db().lead.findFirst({ where: { id: c.params.leadId, workspaceId: c.workspaceId } }); if (!lead) throw NotFound('Lead'); return compliance.canContact(c.workspaceId, lead, {}); } });
 
 // ---------------------------------------------------------------- automation & webhooks
 route({ method: 'get', path: '/w/:workspaceId/automations', tag: 'Automation', summary: 'Automation rules', auth: 'workspace', role: 'VIEWER', handler: (c) => automation.listRules(c.workspaceId) });

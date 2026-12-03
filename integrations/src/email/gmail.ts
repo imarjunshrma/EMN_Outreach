@@ -86,6 +86,16 @@ export class GmailProvider implements EmailProvider {
     return httpJson<T>(`${API}${path}`, { headers: { authorization: `Bearer ${oauthToken(auth)}` } }, { provider: 'gmail', fetchImpl: this.fetchImpl });
   }
 
+  async watchInbox(auth: AuthHandle, topic: string) {
+    const result = await httpJson<{ expiration: string }>(`${API}/watch`, {
+      method: 'POST', headers: { authorization: `Bearer ${oauthToken(auth)}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ topicName: topic, labelIds: ['INBOX'], labelFilterBehavior: 'INCLUDE' }),
+    }, { provider: 'gmail', fetchImpl: this.fetchImpl });
+    const expiresAt = new Date(Number(result.expiration));
+    if (!Number.isFinite(expiresAt.getTime()) || expiresAt <= new Date()) throw new Error('Gmail watch expiry is invalid');
+    return expiresAt;
+  }
+
   async testConnection(auth: AuthHandle): Promise<MailboxProfile> {
     const p = await this.get<{ emailAddress: string; historyId: string }>(auth, '/profile');
     return { email: p.emailAddress.toLowerCase(), providerAccountId: p.emailAddress.toLowerCase() };

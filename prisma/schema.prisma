@@ -147,6 +147,8 @@ enum EmailVerificationStatus {
   RISKY
   CATCH_ALL
   UNKNOWN
+  PENDING
+  TEMPORARY_FAILURE
 }
 
 enum LawfulBasis {
@@ -496,6 +498,7 @@ model Workspace {
   leads                       Lead[]
   statusChanges               LeadStatusChange[]
   verifications               EmailVerification[]
+  smartleadExports            SmartleadExportRecipient[]
   verificationBatches         EmailVerificationBatch[]
   verificationDomainOverrides EmailVerificationDomainOverride[]
   verificationRolePatterns    EmailVerificationRolePattern[]
@@ -1122,6 +1125,8 @@ model EmailVerification {
   lead      Lead?                   @relation(fields: [leadId], references: [id], onDelete: SetNull)
   batch     EmailVerificationBatch? @relation(fields: [batchId], references: [id], onDelete: Cascade)
 
+  attempts    EmailVerificationAttempt[]
+
   kind        String @default("VERIFY")
   step        Int    @default(1)
   costCredits Float?
@@ -1132,6 +1137,20 @@ model EmailVerification {
   @@index([workspaceId, createdAt])
   @@index([workspaceId, email, createdAt])
   @@index([batchId])
+}
+
+model EmailVerificationAttempt {
+  id             String   @id @default(uuid()) @db.Uuid
+  verificationId String   @db.Uuid
+  attempt        Int
+  method         String
+  evidence       Json
+  durationMs     Int
+  createdAt      DateTime @default(now()) @db.Timestamptz(3)
+
+  verification EmailVerification @relation(fields: [verificationId], references: [id], onDelete: Cascade)
+
+  @@index([verificationId, createdAt])
 }
 
 model EmailVerificationBatch {
@@ -1309,11 +1328,12 @@ model CampaignServiceSelection {
 }
 
 model DisposableEmailDomain {
-  domain    String   @id
+  domain    String
   source    String
   sourceUrl String
   fetchedAt DateTime @db.Timestamptz(3)
 
+  @@id([source, domain])
   @@index([source, fetchedAt])
 }
 
@@ -1978,6 +1998,27 @@ model SuppressionEntry {
   workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
 
   @@unique([workspaceId, type, value])
+}
+
+model SmartleadExportRecipient {
+  workspaceId  String   @db.Uuid
+  campaignId   String
+  email        String
+  status       String   @default("PENDING")
+  createdAt    DateTime @default(now()) @db.Timestamptz(3)
+  nextCheckAt  DateTime @default(now()) @db.Timestamptz(3)
+  attempts     Int      @default(0)
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@id([workspaceId, campaignId, email])
+  @@index([nextCheckAt])
+}
+
+model GlobalEmailSuppression {
+  email     String   @id
+  reason    String
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
 }
 
 model ComplianceRule {

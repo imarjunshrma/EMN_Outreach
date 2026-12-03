@@ -28,10 +28,12 @@ function LeadTable({ listId }: { listId: string }) {
   const router = useRouter();
   const [f, setF] = useState({ q: '', status: '', qualificationReview: '', research: '', verification: '', minScore: '', country: '', sort: 'createdAt', page: 1 });
   const [selected, setSelected] = useState<string[]>([]);
+  const [allMatching, setAllMatching] = useState(false);
   const [showNew, setShowNew] = useState(false);
   const [bulk, setBulk] = useState({ action: listId ? 'remove_from_list' : 'add_to_list', listId, tag: '', status: 'QUALIFIED', lawfulBasis: 'LEGITIMATE_INTEREST', icpId: '', review: 'NEEDS_REVIEW', reviewReason: '' });
   useEffect(() => {
     setSelected([]);
+    setAllMatching(false);
     setF(current => ({ ...current, page: 1 }));
     setBulk(current => ({ ...current, action: listId ? 'remove_from_list' : 'add_to_list', listId }));
   }, [listId]);
@@ -54,14 +56,23 @@ function LeadTable({ listId }: { listId: string }) {
     if (id) window.sessionStorage.setItem(trackerKey, id); else window.sessionStorage.removeItem(trackerKey);
   };
   const verify = useWsMutation<boolean, { queued: number; cached?: number; batchId?: string; mode: 'custom' | 'external' }>((force) => ({
-    path: '/enrichment/verify-bulk', body: { leadIds: selected, force },
+    path: '/enrichment/verify-bulk',
+    body: allMatching
+      ? { force, filters: Object.fromEntries(Object.entries({
+        q: f.q, status: f.status, qualificationReview: f.qualificationReview, research: f.research,
+        verification: f.verification, minScore: f.minScore, country: f.country, listId,
+      }).filter(([, value]) => value !== '')) }
+      : { leadIds: selected, force },
   }), {
     success: r => r.mode === 'custom'
       ? `${r.queued} queued for verification${r.cached ? `, ${r.cached} already had a fresh result` : ''}. Progress is shown above the leads table.`
       : `${r.queued} verification request(s) queued with the external provider`,
-    onSuccess: (r) => { setSelected([]); if (r.batchId) trackBatch(r.batchId); },
+    onSuccess: (r) => { setSelected([]); setAllMatching(false); if (r.batchId) trackBatch(r.batchId); },
   });
-  const set = (k: keyof typeof f, v: string | number) => setF({ ...f, [k]: v, page: k === 'page' ? Number(v) : 1 });
+  const set = (k: keyof typeof f, v: string | number) => {
+    if (k !== 'page' && k !== 'sort') { setSelected([]); setAllMatching(false); }
+    setF({ ...f, [k]: v, page: k === 'page' ? Number(v) : 1 });
+  };
 
   return (
     <>
@@ -71,7 +82,15 @@ function LeadTable({ listId }: { listId: string }) {
         <Input placeholder="Search name, email, company" value={f.q} onChange={(e) => set('q', e.target.value)} className="md:col-span-2" />
         <Select value={f.status} onChange={(e) => set('status', e.target.value)} options={[{ value: '', label: 'Any status' }, ...LEAD_STATUSES.map((s) => ({ value: s, label: s.replace(/_/g, ' ').toLowerCase() }))]} />
         <Select aria-label="Lead list" value={listId} onChange={(e) => router.push(`${listUrl}${qs({ listId: e.target.value })}`)} options={[{ value: '', label: 'All leads' }, ...(lists.data ?? []).map((l) => ({ value: l.id, label: `${l.name} (${l.memberCount})` }))]} />
-        <Select value={f.verification} onChange={(e) => set('verification', e.target.value)} options={[{ value: '', label: 'Any verification' }, ...['UNVERIFIED', 'VALID', 'INVALID', 'RISKY', 'CATCH_ALL', 'UNKNOWN'].map((s) => ({ value: s, label: s.toLowerCase() }))]} />
+        <Select aria-label="Email verification filter" value={f.verification} onChange={(e) => set('verification', e.target.value)} options={[
+          { value: '', label: 'Any verification' },
+          { value: 'EXCLUDE_UNKNOWN_INVALID', label: 'Hide Unknown and Invalid' },
+          { value: 'VALID', label: 'Valid only' },
+          { value: 'UNKNOWN_OR_INVALID', label: 'Unknown or Invalid only' },
+          ...['UNVERIFIED', 'INVALID', 'RISKY', 'CATCH_ALL', 'UNKNOWN', 'PENDING', 'TEMPORARY_FAILURE'].map((status) => ({
+            value: status, label: status.toLowerCase().replaceAll('_', ' '),
+          })),
+        ]} />
         <Select aria-label="Qualification review" value={f.qualificationReview} onChange={(e) => set('qualificationReview', e.target.value)} options={[
           { value: '', label: 'Any qualification review' }, { value: 'QUALIFIED', label: 'Approved qualification' },
           { value: 'NEEDS_REVIEW', label: 'Needs review' }, { value: 'DISQUALIFIED', label: 'Excluded from outreach' },
@@ -83,11 +102,13 @@ function LeadTable({ listId }: { listId: string }) {
         <Select value={f.sort} onChange={(e) => set('sort', e.target.value)} options={[{ value: 'createdAt', label: 'Newest' }, { value: 'score', label: 'Highest score' }, { value: 'lastRepliedAt', label: 'Last reply' }, { value: 'email', label: 'Email A–Z' }]} />
         <div className="md:col-span-7"><SavedFilters entity="leads" current={{ ...f, listId }} onApply={({ listId: savedListId, ...q }) => {
           if (savedListId !== undefined && savedListId !== listId) router.push(`${listUrl}${qs({ listId: savedListId })}`);
+          setSelected([]);
+          setAllMatching(false);
           setF({ q: '', status: '', qualificationReview: '', research: '', verification: '', minScore: '', country: '', sort: 'createdAt', ...q, page: 1 });
         }} /></div>
       </div>
       {trackedBatch && <VerificationTracker key={trackedBatch} batchId={trackedBatch} onClose={() => trackBatch(null)} />}
-      {selected.length > 0 && (
+      {!allMatching && selected.length > 0 && (
         <div className="card mb-4 flex flex-wrap items-end gap-3 p-3">
           <span className="text-sm font-medium">{selected.length} selected</span>
           <Select value={bulk.action} onChange={(e) => setBulk({ ...bulk, action: e.target.value })} className="w-48" options={[{ value: 'add_to_list', label: 'Add to list' }, { value: 'remove_from_list', label: 'Remove from list' }, { value: 'research', label: 'Research (AI)' }, { value: 'retry_research', label: 'Retry missing research sources' }, { value: 'score', label: 'Score vs ICP (AI)' }, { value: 'verify', label: 'Verify emails' }, { value: 'retry_verify', label: 'Retry verification' }, { value: 'review_qualification', label: 'Review qualification' }, { value: 'add_tag', label: 'Add tag' }, { value: 'set_status', label: 'Set status' }, { value: 'set_lawful_basis', label: 'Set lawful basis' }, { value: 'delete', label: 'Delete' }]} />
@@ -117,10 +138,27 @@ function LeadTable({ listId }: { listId: string }) {
       <QueryView q={q} isEmpty={(d) => d.total === 0} empty={<Empty title={listId ? "No leads match in this list" : "No leads match"} action={<Link className="text-brand-700 underline" href={importUrl}>{listId ? "Upload to this list" : "Upload leads"}</Link>} />}>
         {(d) => (
           <div className="card p-2">
-            <Table head={[<input key="all" type="checkbox" aria-label="Select all" checked={d.data.length > 0 && d.data.every((l) => selected.includes(l.id))} onChange={(e) => setSelected(e.target.checked ? d.data.map((l) => l.id) : [])} />, 'Name', 'Company', 'Status', 'Email', 'Score', 'Country', 'Source', 'Added']}>
+            <div className="flex flex-wrap items-center gap-2 px-2 py-3">
+              {allMatching ? <>
+                <span className="text-sm" role="status">All {d.total.toLocaleString()} matching leads selected</span>
+                <Button size="sm" loading={verify.isPending} onClick={() => verify.mutate(false)}>Verify selected</Button>
+                <Button size="sm" variant="secondary" disabled={verify.isPending} onClick={() => verify.mutate(true)}>Retry verification</Button>
+                <Button size="sm" variant="ghost" disabled={verify.isPending} onClick={() => { setAllMatching(false); setSelected([]); }}>Clear selection</Button>
+              </> : <>
+                <Button size="sm" variant="secondary" onClick={() => {
+                  setSelected([]);
+                  setAllMatching(true);
+                }} disabled={d.total > 5000 || verify.isPending}>Select all {d.total.toLocaleString()} matching leads</Button>
+                {d.total > 5000 && <span className="text-sm text-slate-600">Narrow your filters to 5,000 leads per verification batch.</span>}
+              </>}
+            </div>
+            <Table head={[<input key="all" type="checkbox" aria-label="Select all leads on this page" disabled={allMatching} checked={allMatching || (d.data.length > 0 && d.data.every((l) => selected.includes(l.id)))} onChange={(e) => {
+              const ids = d.data.map((l) => l.id);
+              setSelected(previous => e.target.checked ? [...new Set([...previous, ...ids])] : previous.filter(id => !ids.includes(id)));
+            }} />, 'Name', 'Company', 'Status', 'Email', 'Score', 'Country', 'Source', 'Added']}>
               {d.data.map((l) => (
                 <tr key={l.id} className="hover:bg-slate-50">
-                  <td className="td"><input type="checkbox" aria-label={`Select ${l.email}`} checked={selected.includes(l.id)} onChange={(e) => setSelected(e.target.checked ? [...selected, l.id] : selected.filter((x) => x !== l.id))} /></td>
+                  <td className="td"><input type="checkbox" aria-label={`Select ${l.email}`} disabled={allMatching} checked={allMatching || selected.includes(l.id)} onChange={(e) => setSelected(e.target.checked ? [...selected, l.id] : selected.filter((x) => x !== l.id))} /></td>
                   <td className="td"><Link className="font-medium text-brand-700 hover:underline" href={`/w/${ws}/leads/${l.id}`}>{fullName(l)}</Link><div className="text-xs text-slate-500">{l.email}</div>{l.title && <div className="text-xs text-slate-400">{l.title}</div>}</td>
                   <td className="td">{l.company ? <Link className="hover:underline" href={`/w/${ws}/companies/${l.company.id}`}>{l.company.name}</Link> : '—'}</td>
                   <td className="td"><Badge>{l.status}</Badge></td>

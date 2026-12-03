@@ -36,6 +36,25 @@ describe('first-party email verification persistence and tenant boundaries', () 
     expect(batch.body).toMatchObject({ status: 'PROCESSING', total: 2, processed: 0, fileName: 'Leads selection (2)', summary: { queued: 2, processing: 0, failed: 0, senderBlocked: 0 } });
   });
 
+  it('verifies all matching leads across pages and keeps other workspaces out', async () => {
+    const owner = await createUserSession('verify-owner@example.test');
+    const other = await createUserSession('verify-other@example.test');
+    const matching = Array.from({ length: 51 }, (_, i) => ({
+      workspaceId: owner.workspaceId, email: `match-${i}@example.com`, emailNormalized: `match-${i}@example.com`,
+    }));
+    await db().lead.createMany({ data: [
+      ...matching,
+      { workspaceId: owner.workspaceId, email: 'outside@example.com', emailNormalized: 'outside@example.com' },
+      { workspaceId: other.workspaceId, email: 'match@other.example.com', emailNormalized: 'match@other.example.com' },
+    ] });
+    const response = await owner.agent.post(`/api/v1/w/${owner.workspaceId}/enrichment/verify-bulk`)
+      .set('x-csrf-token', owner.csrf).send({ filters: { q: 'match', verification: 'UNVERIFIED' } });
+    expect(response.status).toBe(202);
+    expect(response.body).toMatchObject({ total: 51, queued: 51 });
+    const rows = await db().emailVerification.findMany({ where: { batchId: response.body.batchId }, select: { email: true } });
+    expect(rows.map(row => row.email).sort()).toEqual(matching.map(row => row.email).sort());
+  });
+
   it('runs a fresh check on forced retry instead of copying the cached result into the batch', async () => {
     const owner = await createUserSession('verify-owner@example.test');
     const lead = await db().lead.create({ data: { workspaceId: owner.workspaceId, email: 'c@example.com', emailNormalized: 'c@example.com' } });

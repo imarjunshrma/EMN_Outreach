@@ -501,7 +501,7 @@ async function stopReason(workspaceId: string, campaign: { id: string; status: s
     const suppression = await isSuppressed(workspaceId, lead.emailNormalized);
     return suppression.suppressed ? 'prospect suppressed' : null;
   }
-  const ok = await canContact(workspaceId, lead, { requireVerified: campaign.requireVerifiedEmail, icpId: campaign.icpId });
+  const ok = await canContact(workspaceId, lead, { icpId: campaign.icpId });
   if (!ok.allowed) return `not contactable: ${ok.reasons.join('; ')}`;
   return null;
 }

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { Resolver } from 'node:dns/promises';
 import { calculateEmailRisk, inspectEmail, validateEmailSyntax } from '../../integrations/src/email-verification.js';
 import { classifyMailboxEvidence, classifySmtpReply, diagnoseSmtpConnectivity, isPublicMxAddress, probeRecipientSmtp } from '../../integrations/src/email-verification-smtp.js';
+import { classifyVerification } from '../../backend/src/services/first-party-verification.js';
 import { chooseEmailColumn, csvSafe } from '../../backend/src/services/verification-csv.js';
 import { verificationCacheVersion } from '../../backend/src/services/email-verification-datasets.js';
 import { WorkspaceSettingsSchema } from '../../backend/src/services/workspace.js';
@@ -18,6 +19,10 @@ describe('first-party email verification primitives', () => {
     expect(validateEmailSyntax('person@bücher.de').domain).toBe('xn--bcher-kva.de');
     expect(validateEmailSyntax('a..b@example.com')).toMatchObject({ valid: false, reason: expect.any(String) });
     expect(validateEmailSyntax('a@@example.com').valid).toBe(false);
+    expect(validateEmailSyntax('"quoted@name"@example.com').valid).toBe(true);
+    expect(validateEmailSyntax('"bad\r\nname"@example.com').valid).toBe(false);
+    expect(validateEmailSyntax('person+list@bücher.de').normalizedEmail).toBe('person+list@xn--bcher-kva.de');
+    expect(validateEmailSyntax('user@example.com/path').valid).toBe(false);
     expect(validateEmailSyntax(`${'é'.repeat(33)}@example.com`)).toMatchObject({ valid: false, reason: expect.stringContaining('64-octet') });
     const unicodeDomain = Array.from({ length: 8 }, () => 'ä'.repeat(20)).join('.');
     expect(validateEmailSyntax(`${'a'.repeat(50)}@${unicodeDomain}`)).toMatchObject({ valid: false, reason: expect.stringContaining('254-octet') });
@@ -73,8 +78,19 @@ describe('first-party email verification primitives', () => {
     expect(classifyMailboxEvidence(accepted)).toBe('UNKNOWN');
     expect(classifyMailboxEvidence(accepted, policy)).toBe('UNKNOWN');
     expect(classifyMailboxEvidence(accepted, unknown)).toBe('VALID');
+    expect(classifyMailboxEvidence({ ...accepted, code: 252 }, unknown)).toBe('UNKNOWN');
     expect(classifyMailboxEvidence(accepted, accepted)).toBe('CATCH_ALL');
     expect(classifyMailboxEvidence(unknown)).toBe('INVALID');
+  });
+
+  it('keeps evidence classification separate from scoring and preserves hard negatives', async () => {
+    const check = await inspectEmail('user@example.com', resolver());
+    expect(classifyVerification(check, false, false)).toBe('UNKNOWN');
+    expect(classifyVerification(check, true, false)).toBe('TEMPORARY_FAILURE');
+    expect(classifyVerification({ ...check, primaryStatus: 'VALID' }, false, false)).toBe('VALID');
+    expect(classifyVerification({ ...check, primaryStatus: 'VALID' }, false, true)).toBe('INVALID');
+    expect(classifyVerification({ ...check, primaryStatus: 'CATCH_ALL' }, false, false)).toBe('CATCH_ALL');
+    expect(classifyVerification({ ...check, attributes: { ...check.attributes, disposable: true } }, false, false)).toBe('RISKY');
   });
 
   it('invalidates first-party result cache when SMTP verification settings change', () => {
