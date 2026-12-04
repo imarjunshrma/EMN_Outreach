@@ -24,7 +24,7 @@ export const WorkspaceSettingsSchema = z.object({
   }).default({ aiOutputs: 90, importFiles: 30, domainChecks: 90, auditLogs: 730 }),
   searchProvider: z.enum(['none', 'brave', 'serper']).default('none'),
   leadProvider: z.enum(['none', 'apollo']).default('none'),
-  verifierProvider: z.enum(['none', 'millionverifier']).default('none'),
+  verifierProvider: z.enum(['none', 'millionverifier', 'mailsso']).default('none'),
   /** Campaign verification is strict by default. First-party checks never equate UNKNOWN with VALID. */
   emailVerificationMode: z.enum(['custom', 'external', 'disabled']).default('custom'),
   /** Which mailbox checker the Outvexa engine (mode 'custom') uses: the built-in SMTP probe or a self-hosted Reacher service. */
@@ -64,7 +64,7 @@ export const WorkspaceSettingsSchema = z.object({
   requireMfa: z.boolean().default(false),
   replyMode: z.enum(['suggest', 'draft', 'auto_narrow']).default('draft'),
   autoReplyCategories: z.array(z.string()).default([]),
-  verifierOrder: z.array(z.enum(['millionverifier', 'zerobounce', 'neverbounce'])).default(['millionverifier']),
+  verifierOrder: z.array(z.enum(['millionverifier', 'zerobounce', 'neverbounce', 'mailsso'])).default(['millionverifier']),
   finderOrder: z.array(z.enum(['hunter'])).default([]),
   stageProbabilities: z.partialRecord(z.enum(['NEW', 'QUALIFIED', 'MEETING', 'PROPOSAL']), z.number().min(0).max(1)).default({}),
 });

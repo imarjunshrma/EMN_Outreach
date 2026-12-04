@@ -31,7 +31,7 @@ export default function General() {
             </Card>
             <Card title="Providers in use">
               <Field label="Lead data provider"><Select value={s.leadProvider} onChange={(e) => setS('leadProvider', e.target.value)} options={[{ value: 'none', label: 'None (CSV import only)' }, { value: 'apollo', label: 'Apollo.io' }]} /></Field>
-              <Field label="Email verifier"><Select value={s.verifierProvider} onChange={(e) => setS('verifierProvider', e.target.value)} options={[{ value: 'none', label: 'None' }, { value: 'millionverifier', label: 'MillionVerifier' }]} /></Field>
+              <Field label="Email verifier"><Select value={s.verifierProvider} onChange={(e) => setS('verifierProvider', e.target.value)} options={[{ value: 'none', label: 'None' }, { value: 'millionverifier', label: 'MillionVerifier' }, { value: 'mailsso', label: 'mails.so' }]} /></Field>
               <Field label="Web search for research"><Select value={s.searchProvider} onChange={(e) => setS('searchProvider', e.target.value)} options={[{ value: 'none', label: 'None (company website only)' }, { value: 'brave', label: 'Brave Search API' }, { value: 'serper', label: 'Serper.dev' }]} /></Field>
               <p className="mt-2 text-xs text-slate-500">Add the keys for selected providers under Integrations.</p>
               <Field label="Booking link (optional)" hint="Available as {{bookingLink}} and offered in AI reply drafts"><Input value={s.bookingLink ?? ''} onChange={(e) => setS('bookingLink', e.target.value)} placeholder="https://cal.com/you/intro" /></Field>

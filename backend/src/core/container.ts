@@ -1,7 +1,7 @@
 import { browserE2eAi, browserE2eFetcher } from './browser-e2e-ai.js';
 import { blockBrowserE2eDelivery, browserE2e, browserE2eEmail } from './browser-e2e-safety.js';
 import { assertWarmupTestSafety, mockWarmupEmail } from './warmup-test-safety.js';
-import { ZeroBounceProvider, NeverBounceProvider, HunterFinder, CloudflareDns, type EmailFinder, type DnsProviderAdapter } from '../../../integrations/src/providers/extra.js';
+import { ZeroBounceProvider, NeverBounceProvider, MailsSoProvider, HunterFinder, CloudflareDns, type EmailFinder, type DnsProviderAdapter } from '../../../integrations/src/providers/extra.js';
 import { AnthropicAdapter } from '../../../integrations/src/ai/anthropic.js';
 import { OpenAiAdapter } from '../../../integrations/src/ai/openai.js';
 import { GoogleAiAdapter } from '../../../integrations/src/ai/google.js';
@@ -60,7 +60,7 @@ function build(): Adapters {
             : new OpenAiCompatibleAdapter(name, AI_PROVIDER_BASE_URLS[name] ?? 'https://api.openai.com/v1'),
     ])) as unknown as Record<AiProviderName, AiProviderAdapter>,
     leadData: { apollo: new ApolloProvider() },
-    verifiers: { millionverifier: new MillionVerifierProvider(), zerobounce: new ZeroBounceProvider(), neverbounce: new NeverBounceProvider() },
+    verifiers: { millionverifier: new MillionVerifierProvider(), zerobounce: new ZeroBounceProvider(), neverbounce: new NeverBounceProvider(), mailsso: new MailsSoProvider() },
     finders: { hunter: new HunterFinder() },
     dnsProviders: { cloudflare: new CloudflareDns() },
     search: { brave: new BraveSearchProvider(), serper: new SerperSearchProvider() },

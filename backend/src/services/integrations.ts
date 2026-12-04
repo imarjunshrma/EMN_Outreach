@@ -7,7 +7,7 @@ import { decryptSecret, encryptSecret } from './workspace.js';
 
 // Third-party provider credentials (lead data, verification, web search, Smartlead, booking).
 
-export const INTEGRATION_TYPES = ['apollo', 'millionverifier', 'zerobounce', 'neverbounce', 'hunter', 'brave', 'serper', 'smartlead', 'booking', 'cloudflare'] as const;
+export const INTEGRATION_TYPES = ['apollo', 'millionverifier', 'zerobounce', 'neverbounce', 'mailsso', 'hunter', 'brave', 'serper', 'smartlead', 'booking', 'cloudflare'] as const;
 export type IntegrationType = (typeof INTEGRATION_TYPES)[number];
 
 export const INTEGRATION_INFO: Record<IntegrationType, { label: string; category: string; secretLabel: string; publicFields: string[]; docs: string }> = {
@@ -15,6 +15,7 @@ export const INTEGRATION_INFO: Record<IntegrationType, { label: string; category
   millionverifier: { label: 'MillionVerifier', category: 'Email verification', secretLabel: 'API key', publicFields: [], docs: 'Single-email verification API (consumes credits).' },
   zerobounce: { label: 'ZeroBounce', category: 'Email verification', secretLabel: 'API key', publicFields: [], docs: 'Waterfall verifier (credits per check).' },
   neverbounce: { label: 'NeverBounce', category: 'Email verification', secretLabel: 'API key', publicFields: [], docs: 'Waterfall verifier (credits per check).' },
+  mailsso: { label: 'mails.so', category: 'Email verification', secretLabel: 'API key (x-mails-api-key)', publicFields: [], docs: 'Paid mailbox verification. Outvexa checks syntax and DNS locally, reuses recent results for the same address, and checks a backup only when the primary result warrants it.' },
   hunter: { label: 'Hunter.io (email finder)', category: 'Email discovery', secretLabel: 'API key', publicFields: [], docs: 'Finds a likely work email from name + company domain. Discovered emails are always verified before use.' },
   cloudflare: { label: 'Cloudflare DNS', category: 'Domains', secretLabel: 'API token (Zone.DNS edit)', publicFields: [], docs: 'Reads and creates DNS records (verification TXT, SPF, DMARC) only when you click to apply them. Cannot register domains.' },
   brave: { label: 'Brave Search API', category: 'Web search', secretLabel: 'Subscription token', publicFields: [], docs: 'Used by research to find public pages about a company.' },
@@ -77,7 +78,7 @@ export async function testIntegration(workspaceId: string, type: IntegrationType
   try {
     switch (type) {
       case 'apollo': result = await adapters().leadData.apollo.test(s.secret); break;
-      case 'millionverifier': case 'zerobounce': case 'neverbounce': await adapters().verifiers[type].verify(s.secret, 'test@example.com'); result = { ok: true }; break;
+      case 'millionverifier': case 'zerobounce': case 'neverbounce': case 'mailsso': await adapters().verifiers[type].verify(s.secret, 'test@example.com'); result = { ok: true }; break;
       case 'hunter': result = await adapters().finders.hunter.test(s.secret); break;
       case 'cloudflare': result = await adapters().dnsProviders.cloudflare.verifyToken(s.secret); break;
       case 'brave': await adapters().search.brave.search(s.secret, 'example', 1); result = { ok: true }; break;

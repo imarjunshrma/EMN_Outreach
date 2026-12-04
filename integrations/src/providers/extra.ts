@@ -40,7 +40,7 @@ export class HunterFinder implements EmailFinder {
   async find(apiKey: string, q: { firstName: string; lastName: string; domain: string }) {
     const u = new URL(`${this.base}/email-finder`);
     u.searchParams.set('domain', q.domain); u.searchParams.set('first_name', q.firstName); u.searchParams.set('last_name', q.lastName); u.searchParams.set('api_key', apiKey);
-    const r = await httpJson<{ data?: { email?: string | null; score?: number | null }; errors?: Array<{ details: string }> }>(u.toString(), {}, { provider: 'hunter', fetchImpl: this.fetchImpl, timeoutMs: 30_000 });
+    const r = await httpJson<{ data?: { email?: string | null; score?: number | null; isv_nocatchall?: boolean }; errors?: Array<{ details: string }> }>(u.toString(), {}, { provider: 'hunter', fetchImpl: this.fetchImpl, timeoutMs: 30_000 });
     if (r.errors?.length) throw new ProviderError('hunter', r.errors.map((e) => e.details).join('; '));
     return { email: r.data?.email ?? null, confidence: r.data?.score ?? null, raw: JSON.stringify({ score: r.data?.score ?? null }) };
   }
@@ -95,3 +95,52 @@ export class CloudflareDns implements DnsProviderAdapter {
 
 /** Common disposable-address domains (offline check; avoids paying a verifier for obvious throwaways). */
 export const DISPOSABLE_DOMAINS = new Set(['mailinator.com', 'guerrillamail.com', 'guerrillamail.net', '10minutemail.com', 'tempmail.com', 'temp-mail.org', 'yopmail.com', 'trashmail.com', 'sharklasers.com', 'getnada.com', 'dispostable.com', 'maildrop.cc', 'throwawaymail.com', 'fakeinbox.com', 'mintemail.com', 'mohmal.com', 'emailondeck.com', 'spamgourmet.com']);
+
+/** Simple in-process limiter: cap on concurrent calls from this process. */
+class ConcurrencyGate {
+  private active = 0;
+  private readonly waiting: Array<() => void> = [];
+  constructor(private readonly max: number) {}
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.active >= this.max) await new Promise<void>((resolve) => this.waiting.push(resolve));
+    else this.active++;
+    try { return await fn(); } finally {
+      const next = this.waiting.shift();
+      if (next) next();
+      else this.active--;
+    }
+  }
+}
+
+/**
+ * mails.so single-address validation (GET /v1/validate, header x-mails-api-key).
+ * Result mapping: deliverable → VALID, undeliverable → INVALID, risky+catch_all → CATCH_ALL,
+ * other risky → RISKY; missing acceptance evidence → UNKNOWN.
+ */
+export class MailsSoProvider implements EmailVerifier {
+  readonly name = 'mailsso';
+  private readonly gate: ConcurrencyGate;
+  constructor(private readonly fetchImpl?: FetchLike, private readonly base = 'https://api.mails.so/v1', maxConcurrent = Number(process.env.MAILSSO_MAX_CONCURRENCY ?? 5)) {
+    this.gate = new ConcurrencyGate(Number.isSafeInteger(maxConcurrent) && maxConcurrent > 0 ? Math.min(maxConcurrent, 10) : 5);
+  }
+  async verify(apiKey: string, email: string) {
+    const u = new URL(`${this.base}/validate`);
+    u.searchParams.set('email', email);
+    const r = await this.gate.run(() => httpJson<{ data?: { result?: string; reason?: string; score?: number | null; isv_nocatchall?: boolean } | null; error?: string | null }>(
+      u.toString(), { method: 'GET', redirect: 'error', headers: { 'x-mails-api-key': apiKey, accept: 'application/json' } }, { provider: 'mailsso', fetchImpl: this.fetchImpl, timeoutMs: 45_000, retries: 0 })).catch((error: unknown) => {
+      const status = error instanceof ProviderError ? error.status : undefined;
+      throw new ProviderError('mailsso', status ? `HTTP ${status}` : 'Verification request failed', status);
+    });
+    if (r.error || !r.data) throw new ProviderError('mailsso', 'Invalid validation response');
+    const result = (r.data.result ?? 'unknown').toLowerCase();
+    const reason = (r.data.reason ?? '').toLowerCase();
+    let mapped: VerificationResult;
+    if (reason === 'catch_all') mapped = 'CATCH_ALL';
+    else if (reason === 'no_connect' || reason === 'timeout') mapped = 'UNKNOWN';
+    else if (result === 'deliverable' && reason === 'accepted_email' && r.data.isv_nocatchall === true) mapped = 'VALID';
+    else if (result === 'undeliverable') mapped = 'INVALID';
+    else if (result === 'risky') mapped = 'RISKY';
+    else mapped = 'UNKNOWN';
+    return { result: mapped, raw: `${result}${reason ? `/${reason}` : ''}${typeof r.data.score === 'number' ? ` score=${r.data.score}` : ''}` };
+  }
+}

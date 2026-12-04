@@ -29,7 +29,7 @@ export function installFakes() {
   const fakes = {
     gmail: new FakeEmailProvider('GMAIL'), graph: new FakeEmailProvider('MICROSOFT'), smtp: new FakeEmailProvider('SMTP_IMAP'),
     anthropic: new FakeAi('ANTHROPIC'), openai: new FakeAi('OPENAI'), oauthGoogle: new FakeOAuth('GMAIL'), oauthMs: new FakeOAuth('MICROSOFT'),
-    fetcher: new FakeFetcher(), verifier: new FakeVerifier(), verifier2: new FakeVerifier(), finder: new FakeFinder(), cloudflare: new FakeCloudflare(), leadData: new FakeLeadData(), search: new FakeSearch(),
+    fetcher: new FakeFetcher(), verifier: new FakeVerifier(), verifier2: new FakeVerifier(), mailsso: new FakeVerifier(), finder: new FakeFinder(), cloudflare: new FakeCloudflare(), leadData: new FakeLeadData(), search: new FakeSearch(),
   };
   setAdapters({
     email: { GMAIL: fakes.gmail, MICROSOFT: fakes.graph, SMTP_IMAP: fakes.smtp },
@@ -37,7 +37,7 @@ export function installFakes() {
     graphSubscriptions: null,
     ai: { ANTHROPIC: fakes.anthropic, OPENAI: fakes.openai },
     fetcher: fakes.fetcher,
-    verifiers: { millionverifier: fakes.verifier, zerobounce: fakes.verifier2, neverbounce: fakes.verifier },
+    verifiers: { millionverifier: fakes.verifier, zerobounce: fakes.verifier2, neverbounce: fakes.verifier, mailsso: fakes.mailsso },
     finders: { hunter: fakes.finder },
     dnsProviders: { cloudflare: fakes.cloudflare },
     leadData: { apollo: fakes.leadData },

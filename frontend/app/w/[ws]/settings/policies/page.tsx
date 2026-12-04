@@ -6,7 +6,7 @@ import { Button, Card, Checkbox, Field, Input, Notice, PageHeader, QueryView, Se
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 const AUTO_OK = ['INTERESTED', 'WANTS_MEETING', 'NEEDS_INFO', 'WRONG_PERSON'];
-const VERIFIERS = ['millionverifier', 'zerobounce', 'neverbounce'];
+const VERIFIERS = ['mailsso', 'millionverifier', 'zerobounce', 'neverbounce'];
 
 export default function Policies() {
   const q = useWsQuery<any>('');

@@ -29,7 +29,7 @@ function LeadDetailInner() {
   const score = useWsMutation(() => ({ path: `/leads/${id}/score`, body: {} }), { success: (r: any) => `Score ${r.score} (${r.qualified ? 'qualified' : 'not qualified'})` });
   // Custom checks run in the worker: track the queued check until it finishes, then refresh the lead.
   const [pendingCheck, setPendingCheck] = useState<string | null>(null);
-  const verify = useWsMutation(() => ({ path: `/leads/${id}/verify-waterfall`, body: { force: true } }), { success: (r: any) => r?.queued ? 'Verification started. Progress is shown next to the button.' : `Verification: ${r?.result ?? 'done'}${r?.steps?.length ? ` (${r.steps.map((s: any) => s.provider).join(' → ')})` : ''}`, onSuccess: (r: any) => { if (r?.queued && r.verificationId) setPendingCheck(r.verificationId); } });
+  const verify = useWsMutation(() => ({ path: `/leads/${id}/verify-waterfall`, body: { force: true } }), { success: (r: any) => r?.queued ? 'Verification started. Progress is shown next to the button.' : r?.skipped ?? r?.note ?? `Verification: ${r?.result ?? 'done'}${r?.steps?.length ? ` (${r.steps.map((s: any) => s.provider).join(' → ')})` : ''}`, onSuccess: (r: any) => { if (r?.queued && r.verificationId) setPendingCheck(r.verificationId); } });
   const pending = useWsQuery<any>(pendingCheck ? `/email-verification/${pendingCheck}` : null, { refetchInterval: 2000 });
   const pendingState: string | undefined = pending.data?.details?.state;
   useEffect(() => {

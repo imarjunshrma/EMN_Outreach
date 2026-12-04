@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { Resolver } from 'node:dns/promises';
 import { db } from '../../backend/src/core/db.js';
 import { encryptSecret } from '../../backend/src/services/workspace.js';
 import * as domains from '../../backend/src/services/domains.js';
@@ -69,6 +70,42 @@ describe('mailbox health', () => {
 });
 
 describe('verification waterfall', () => {
+  it('uses selected mails.so first, promotes a valid backup, and reuses both paid checks', async () => {
+    const dns = vi.spyOn(Resolver.prototype, 'resolveMx').mockResolvedValue([{ exchange: 'mx.example.test', priority: 10 }]);
+    const ipv4 = vi.spyOn(Resolver.prototype, 'resolve4').mockImplementation(async () => []);
+    const ipv6 = vi.spyOn(Resolver.prototype, 'resolve6').mockImplementation(async () => []);
+    const calls = vi.spyOn(fakes.mailsso, 'verify');
+    const other = vi.spyOn(fakes.verifier, 'verify');
+    try {
+      const s = await createUserSession('mails-owner@example.test');
+      await integ(s.workspaceId, 'mailsso'); await integ(s.workspaceId, 'millionverifier');
+      await setSettings(s.workspaceId, { emailVerificationMode: 'external', verifierProvider: 'mailsso' });
+      const lead = await addLead(s.workspaceId, 'first@paid-check.test', {
+        secondaryEmail: 'backup@paid-check.test', emailVerificationStatus: 'UNVERIFIED', emailVerifiedAt: null,
+      });
+      fakes.mailsso.results.set(lead.email, 'UNKNOWN');
+      const path = `/api/v1/w/${s.workspaceId}/leads/${lead.id}/verify-waterfall`;
+      const verify = () => s.agent.post(path).set('x-csrf-token', s.csrf).send({ force: true });
+      const first = await verify();
+      expect(first.status).toBe(200);
+      expect(first.body.result).toBe('VALID');
+      expect(await db().lead.findUniqueOrThrow({ where: { id: lead.id } })).toMatchObject({
+        email: 'backup@paid-check.test', secondaryEmail: lead.email, emailVerificationStatus: 'VALID',
+      });
+      expect((await verify()).body.result).toBe('VALID');
+      expect(calls.mock.calls.map(([, email]) => email)).toEqual([lead.email, 'backup@paid-check.test']);
+      expect(other).not.toHaveBeenCalled();
+      dns.mockResolvedValue([{ exchange: '.', priority: 0 }]);
+      const noMail = await addLead(s.workspaceId, 'person@no-mail-route.test', { emailVerificationStatus: 'UNVERIFIED', emailVerifiedAt: null });
+      expect(await enrichment.verifyConfigured(s.workspaceId, noMail.id)).toMatchObject({
+        result: 'INVALID', steps: [{ provider: 'offline-dns', result: 'INVALID' }],
+      });
+      expect(calls).toHaveBeenCalledTimes(2);
+    } finally {
+      dns.mockRestore(); ipv4.mockRestore(); ipv6.mockRestore(); calls.mockRestore(); other.mockRestore();
+    }
+  });
+
   it('falls through providers until a definitive result, records history and cost, skips fresh results and disposables', async () => {
     const s = await createUserSession('o@x.com');
     await integ(s.workspaceId, 'millionverifier'); await integ(s.workspaceId, 'zerobounce');

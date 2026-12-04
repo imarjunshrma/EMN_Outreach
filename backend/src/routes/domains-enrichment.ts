@@ -81,7 +81,7 @@ route({ method: 'post', path: '/w/:workspaceId/enrichment/verify-bulk', tag: 'En
     if (leads.length > 5000) throw new AppError('VALIDATION_FAILED', 'Select up to 5,000 leads per verification batch. Narrow your filters and try again.', 400);
     const settings = readSettings(ws.settings);
     if (settings.emailVerificationMode === 'external') {
-      const providers = [...new Set([...settings.verifierOrder, ...(settings.verifierProvider === 'none' ? [] : [settings.verifierProvider])])];
+      const providers = enrichment.externalVerifierOrder(settings);
       let configured = false;
       for (const provider of providers) if (await getSecret(c.workspaceId, provider)) { configured = true; break; }
       if (!configured) throw new AppError('PROVIDER_NOT_CONFIGURED', 'External mode is selected, but no verifier API key is configured. Add one under Settings → Integrations, or switch to Custom Verification.', 400);
