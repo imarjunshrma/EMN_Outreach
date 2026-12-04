@@ -131,4 +131,15 @@ describe('verification through a self-hosted Reacher', () => {
     await processFirstPartyVerification(s.workspaceId, v.id);
     expect(received).toHaveLength(0);
   });
+
+  it('serves the status route (not shadowed by /email-verification/:id) and reports the live service', async () => {
+    const s = await workspace();
+    const res = await s.agent.get(`/api/v1/w/${s.workspaceId}/email-verification/reacher`);
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ configured: true, selected: true, secretConfigured: true, reachable: true, version: '0.11.11' });
+    setConfigForTests(loadConfig({}));
+    const off = await s.agent.get(`/api/v1/w/${s.workspaceId}/email-verification/reacher`);
+    expect(off.body).toMatchObject({ configured: false, reachable: false });
+  });
 });
+

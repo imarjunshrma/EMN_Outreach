@@ -346,6 +346,16 @@ route({ method: 'get', path: '/w/:workspaceId/email-verification/infrastructure/
   },
 });
 
+// Registered before '/email-verification/:id' so 'reacher' is not read as a result id.
+route({ method: 'get', path: '/w/:workspaceId/email-verification/reacher', tag: 'Enrichment', summary: 'Check whether the self-hosted Reacher verifier is configured and answering', auth: 'workspace', role: 'MEMBER', rateLimit: { limit: 20, windowSec: 60, key: 'workspace' }, handler: async (c) => {
+  const reacher = reacherClientConfig();
+  const workspace = await db().workspace.findFirst({ where: { id: c.workspaceId }, select: { settings: true } });
+  const selected = readSettings(workspace?.settings).verificationEngine === 'reacher';
+  if (!reacher) return { configured: false, selected, reachable: false, error: 'REACHER_URL is not set in the server environment' };
+  const status = await reacherStatus(reacher);
+  return { configured: true, selected, secretConfigured: !!reacher.secret, ...status };
+} });
+
 route({ method: 'get', path: '/w/:workspaceId/email-verification/:id', tag: 'Enrichment', summary: 'Get tenant-scoped first-party verification result', auth: 'workspace', role: 'VIEWER', handler: async (c) => {
   const result = await db().emailVerification.findFirst({ where: { id: c.params.id, workspaceId: c.workspaceId, provider: 'first-party-dns' } });
   if (!result) throw NotFound('Verification');
@@ -360,15 +370,6 @@ route({ method: 'get', path: '/w/:workspaceId/email-verification/:id/attempts', 
     orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     skip: (c.query.page - 1) * c.query.pageSize, take: c.query.pageSize,
   });
-} });
-
-route({ method: 'get', path: '/w/:workspaceId/email-verification/reacher', tag: 'Enrichment', summary: 'Check whether the self-hosted Reacher verifier is configured and answering', auth: 'workspace', role: 'MEMBER', rateLimit: { limit: 20, windowSec: 60, key: 'workspace' }, handler: async (c) => {
-  const reacher = reacherClientConfig();
-  const workspace = await db().workspace.findFirst({ where: { id: c.workspaceId }, select: { settings: true } });
-  const selected = readSettings(workspace?.settings).verificationEngine === 'reacher';
-  if (!reacher) return { configured: false, selected, reachable: false, error: 'REACHER_URL is not set in the server environment' };
-  const status = await reacherStatus(reacher);
-  return { configured: true, selected, secretConfigured: !!reacher.secret, ...status };
 } });
 
 route({ method: 'post', path: '/w/:workspaceId/email-verification/diagnostics', tag: 'Enrichment', summary: 'Queue a worker-side port 25 and STARTTLS check without sending email', auth: 'workspace', role: 'ADMIN', status: 200, rateLimit: { limit: 1, windowSec: 3600, key: 'workspace' }, handler: async (c) => {
