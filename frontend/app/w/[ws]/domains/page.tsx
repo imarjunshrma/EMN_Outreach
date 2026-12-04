@@ -2,6 +2,7 @@
 
 import Link from 'next/link';
 import { useState } from 'react';
+import { mailboxGroups, type MailboxChoice, type MailboxReadiness } from '@/lib/mailbox-order';
 import { useWs, useWsMutation, useWsQuery } from '@/lib/hooks';
 import { fmtDate } from '@/lib/format';
 import { Badge, Button, Card, ConfirmButton, Empty, Field, Input, Modal, Notice, PageHeader, QueryView, Table } from '@/components/ui';
@@ -12,6 +13,9 @@ import { AuthCodeBadge } from '@/components/domain-authentication';
 export default function Domains() {
   const ws = useWs();
   const q = useWsQuery<any[]>('/domains');
+  const accounts = useWsQuery<MailboxChoice[]>('/email-accounts');
+  const health = useWsQuery<MailboxReadiness[]>('/mailbox-health');
+  const groups = new Map(mailboxGroups(accounts.data ?? [], health.data ?? []).map((group, index) => [group.domain, { ...group, index }]));
   const [name, setName] = useState('');
   const [sel, setSel] = useState('');
   const [bulk, setBulk] = useState(false);
@@ -30,7 +34,7 @@ export default function Domains() {
         </Card>
         <div className="lg:col-span-3">
           <QueryView q={q} isEmpty={(d) => d.length === 0} empty={<Empty title="No domains">Domains are added automatically when you connect a mailbox.</Empty>}>
-            {(rows) => <div className="card p-2"><Table head={['Domain', 'Health', 'SPF', 'DKIM', 'DMARC', 'MX', 'Mailboxes', 'Checked', '']}>{rows.map((d) => <tr key={d.id}><td className="td"><Link className="font-medium text-brand-700 hover:underline" href={`/w/${ws}/domains/${d.id}`}>{d.name}</Link></td><td className="td"><Badge>{d.healthStatus}</Badge></td><td className="td"><Badge>{d.spfStatus}</Badge></td><td className="td"><Badge>{d.dkimStatus}</Badge>{d.authSummary?.dkim?.code && d.authSummary.dkim.code !== 'VERIFIED' && <div className="mt-1"><AuthCodeBadge code={d.authSummary.dkim.code} /></div>}</td><td className="td"><Badge>{d.dmarcStatus}</Badge></td><td className="td"><Badge>{d.mxStatus}</Badge></td><td className="td">{d._count.emailAccounts}</td><td className="td text-xs">{fmtDate(d.lastCheckedAt)}</td><td className="td whitespace-nowrap"><Button variant="ghost" loading={check.isPending} onClick={() => check.mutate(d.id)}>Check now</Button><ConfirmButton variant="ghost" confirm="Remove domain?" onConfirm={() => del.mutate(d.id)}>✕</ConfirmButton></td></tr>)}</Table></div>}
+            {(rows) => <div className="card p-2"><Table head={['Domain', 'Health', 'SPF', 'DKIM', 'DMARC', 'MX', 'Mailboxes', 'Checked', '']}>{[...rows].sort((a, b) => (groups.get(a.name)?.index ?? Infinity) - (groups.get(b.name)?.index ?? Infinity) || a.name.localeCompare(b.name)).map((d) => <tr key={d.id}><td className="td"><Link className="font-medium text-brand-700 hover:underline" href={`/w/${ws}/domains/${d.id}`}>{d.name}</Link></td><td className="td"><Badge>{d.healthStatus}</Badge></td><td className="td"><Badge>{d.spfStatus}</Badge></td><td className="td"><Badge>{d.dkimStatus}</Badge>{d.authSummary?.dkim?.code && d.authSummary.dkim.code !== 'VERIFIED' && <div className="mt-1"><AuthCodeBadge code={d.authSummary.dkim.code} /></div>}</td><td className="td"><Badge>{d.dmarcStatus}</Badge></td><td className="td"><Badge>{d.mxStatus}</Badge></td><td className="td">{d._count.emailAccounts}{groups.has(d.name) && <div className="text-xs text-slate-600">{groups.get(d.name)?.ready} ready · {groups.get(d.name)?.remaining} daily sends left</div>}</td><td className="td text-xs">{fmtDate(d.lastCheckedAt)}</td><td className="td whitespace-nowrap"><Button variant="ghost" loading={check.isPending} onClick={() => check.mutate(d.id)}>Check now</Button><ConfirmButton variant="ghost" confirm="Remove domain?" onConfirm={() => del.mutate(d.id)}>✕</ConfirmButton></td></tr>)}</Table></div>}
           </QueryView>
         </div>
       </div>

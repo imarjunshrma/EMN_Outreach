@@ -1,5 +1,6 @@
 import { guardBrowserE2eQueue } from '../../backend/src/core/browser-e2e-safety.js';
 import { DelayedError, UnrecoverableError, type Job } from 'bullmq';
+import { JobThrottledError } from '../../backend/src/core/job-throttle.js';
 import { redis } from '../../backend/src/core/redis.js';
 import { orgIdOf } from '../../backend/src/core/tenant.js';
 import { tenantState } from '../../backend/src/services/entitlements.js';
@@ -145,6 +146,8 @@ export const HANDLERS: Record<QueueName, Record<string, Handler>> = {
       const attempt = j.attemptsMade + j.stalledCounter + 1;
       try { return await verifier.processFirstPartyVerification(s(j.data.workspaceId), s(j.data.verificationId), attempt); }
       catch (e) {
+        // A speed limit is not a failure: put the address back in the queue; the job is delayed without using an attempt.
+        if (e instanceof JobThrottledError) { await verifier.releaseFirstPartyVerification(s(j.data.workspaceId), s(j.data.verificationId)); throw e; }
         if (attempt >= (j.opts.attempts ?? 1)) await verifier.failFirstPartyVerification(s(j.data.workspaceId), s(j.data.verificationId), (e as Error).message);
         else await verifier.releaseFirstPartyVerification(s(j.data.workspaceId), s(j.data.verificationId));
         throw e;
@@ -314,6 +317,10 @@ export function processorFor(queueName: QueueName) {
       }
       return result ?? null;
     } catch (e) {
+      if (e instanceof JobThrottledError && token) {
+        await job.moveToDelayed(Date.now() + e.waitMs, token);
+        throw new DelayedError();
+      }
       const msg = (e as Error).message ?? String(e);
       if (!(e instanceof DelayedError)) await recordQueueOutcome(queueName, 'failed').catch(() => undefined);
       await db().jobRun.create({ data: { workspaceId: wsOf(job.data), queue: queueName, jobName: job.name, jobId: String(job.id), status: 'FAILED', attempt: job.attemptsMade + 1, error: msg.slice(0, 1000), durationMs: Date.now() - started } }).catch(() => undefined);

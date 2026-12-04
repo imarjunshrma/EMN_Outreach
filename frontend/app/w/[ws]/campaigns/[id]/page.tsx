@@ -10,6 +10,7 @@ import { useParams } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import { qs, type Paged } from '@/lib/api';
 import { useWs, useWsMutation, useWsQuery } from '@/lib/hooks';
+import { mailboxGroups, MAILBOX_PURPOSES, type MailboxChoice, type MailboxReadiness } from '@/lib/mailbox-order';
 import { fmtDate, fullName } from '@/lib/format';
 import { Badge, Button, Card, Checkbox, ConfirmButton, Empty, Field, Input, Notice, PageHeader, Pagination, QueryView, Select, Table, Tabs, Textarea, TimezoneSelect } from '@/components/ui';
 import { ReviewPanel } from '@/components/review-panel';
@@ -285,7 +286,10 @@ function SettingsForm({ campaign }: { campaign: any }) {
 function Audience({ campaign }: { campaign: any }) {
   const ws = useWs();
   const lists = useWsQuery<Array<{ id: string; name: string; memberCount: number }>>('/lists');
-  const accounts = useWsQuery<Array<{ id: string; emailAddress: string; status: string; dailySendLimit: number; sentToday: number }>>('/email-accounts');
+  const accounts = useWsQuery<MailboxChoice[]>('/email-accounts');
+  const health = useWsQuery<MailboxReadiness[]>('/mailbox-health');
+  const [purpose, setPurpose] = useState(campaign.singleEmail ? 'job_applications' : 'client_outreach');
+  const groups = mailboxGroups(accounts.data ?? [], health.data ?? [], purpose);
   const [listIds, setListIds] = useState<string[]>([]);
   const [accountIds, setAccountIds] = useState<string[]>([]);
   useEffect(() => { setListIds(campaign.lists.map((l: any) => l.listId)); setAccountIds(campaign.accounts.map((a: any) => a.emailAccountId)); }, [campaign]);
@@ -300,7 +304,18 @@ function Audience({ campaign }: { campaign: any }) {
       </Card>
       <Card title="Sending mailboxes" actions={<Link className="text-sm text-brand-700" href={`/w/${ws}/email-accounts`}>Manage mailboxes</Link>}>
         <p className="mb-2 text-xs text-slate-500">{campaign.singleEmail ? 'Choose the mailbox for this message.' : 'Each prospect is assigned one mailbox when enrolled and keeps it for every follow-up and reply. There is no rotation between mailboxes.'}</p>
-        {(accounts.data ?? []).length === 0 ? <Empty title="No mailboxes connected" /> : (accounts.data ?? []).map((a) => <Checkbox key={a.id} label={`${a.emailAddress} — ${a.status.toLowerCase()} · ${a.sentToday}/${a.dailySendLimit} today`} checked={accountIds.includes(a.id)} onChange={() => toggle(accountIds, setAccountIds, a.id)} />)}
+        <Field label="Recommend senders for"><Select value={purpose} onChange={e => setPurpose(e.target.value)} options={[
+          { value: '', label: 'Any mailbox purpose' }, ...MAILBOX_PURPOSES.filter(option => option.value),
+        ]} /></Field>
+        {health.isError && <Notice kind="warning">Mailbox health is unavailable.</Notice>}
+        {!groups.length && <Empty title="No mailboxes connected" />}
+        {groups.map(group => <fieldset key={group.domain} className="mt-3 rounded border border-slate-200 p-3">
+          <legend className="px-1 text-sm font-medium">{group.domain} · {group.ready} recommended</legend>
+          {group.rows.map(({ account, ready, remaining, reasons }) => <div key={account.id} className="mb-2">
+            <Checkbox label={account.emailAddress} checked={accountIds.includes(account.id)} onChange={() => toggle(accountIds, setAccountIds, account.id)} />
+            <p className="pl-5 text-xs text-slate-600">{ready ? `Recommended · ${remaining} daily sends left` : reasons.join(' · ')}{account.sendingWindow?.purpose ? ` · ${MAILBOX_PURPOSES.find(option => option.value === account.sendingWindow?.purpose)?.label ?? ''}` : ''}</p>
+          </div>)}
+        </fieldset>)}
         <Button className="mt-3" loading={saveAccounts.isPending} onClick={() => saveAccounts.mutate()}>Save mailboxes</Button>
       </Card>
     </div>

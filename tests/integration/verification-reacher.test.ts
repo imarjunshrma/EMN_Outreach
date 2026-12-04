@@ -15,6 +15,10 @@ import { config, loadConfig, setConfigForTests } from '../../backend/src/core/co
 import * as smtp from '../../integrations/src/email-verification-smtp.js';
 import { createVerification, processFirstPartyVerification } from '../../backend/src/services/first-party-verification.js';
 import { resetDb, installFakes, createUserSession, addLead } from '../helpers/harness.js';
+import { JobThrottledError } from '../../backend/src/core/job-throttle.js';
+import { processorFor } from '../../worker/src/processors.js';
+import { QUEUES } from '../../backend/src/core/queues.js';
+import { DelayedError, type Job } from 'bullmq';
 
 // A stand-in Reacher on loopback: answers per address, and records what Outvexa sent.
 type Reply = { status: number; body: unknown };
@@ -88,15 +92,48 @@ describe('verification through a self-hosted Reacher', () => {
     expect(await processFirstPartyVerification(s.workspaceId, any.id)).toMatchObject({ result: 'CATCH_ALL' });
   });
 
-  it('keeps the address waiting and retries when Reacher itself is down or throttled', async () => {
+  it('treats a Reacher 429 as a speed limit: waits without using an attempt', async () => {
     const s = await workspace();
     replies.set('jane@good.test', { status: 429, body: { error: 'Rate limit per minute exceeded, please wait 20.1s' } });
+    const v = await createVerification(s.workspaceId, 'jane@good.test');
+    const err = await processFirstPartyVerification(s.workspaceId, v.id).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(JobThrottledError);
+    expect((err as JobThrottledError).waitMs).toBeGreaterThanOrEqual(21_000);
+    expect((err as JobThrottledError).waitMs).toBeLessThan(27_000);
+  });
+
+  it('paces itself to RCH__THROTTLE__MAX_REQUESTS_PER_MINUTE so Reacher never has to refuse', async () => {
+    setConfigForTests(loadConfig({ REACHER_URL: url, RCH__HEADER_SECRET: 'shared-secret', RCH__THROTTLE__MAX_REQUESTS_PER_MINUTE: '2' }));
+    const s = await workspace();
+    for (const e of ['a@good.test', 'b@other.test', 'c@third.test']) replies.set(e, answer(e, smtpOk));
+    const ids = await Promise.all(['a@good.test', 'b@other.test', 'c@third.test'].map((e) => createVerification(s.workspaceId, e)));
+    const results = await Promise.all(ids.map((v) => processFirstPartyVerification(s.workspaceId, v.id).then(() => 'done', (e: unknown) => e instanceof JobThrottledError ? 'waiting' : 'failed')));
+    expect(results.sort()).toEqual(['done', 'done', 'waiting']);
+    expect(received).toHaveLength(2);
+  });
+
+  it('keeps the address waiting and retries when Reacher itself is down', async () => {
+    const s = await workspace();
+    replies.set('jane@good.test', { status: 502, body: 'bad gateway' });
     const v = await createVerification(s.workspaceId, 'jane@good.test');
     await expect(processFirstPartyVerification(s.workspaceId, v.id)).rejects.toThrow(/scheduled retry 2/);
     const row = await db().emailVerification.findUniqueOrThrow({ where: { id: v.id } });
     expect(row.rawResult).toBe('queued');
-    expect((row.details as { state: string; retryReason: string }).state).toBe('RETRYING');
-    expect((row.details as { retryReason: string }).retryReason).toMatch(/Reacher is at its request limit/);
+    expect((row.details as { state: string }).state).toBe('RETRYING');
+    expect((row.details as { retryReason: string }).retryReason).toMatch(/Reacher returned HTTP 502/);
+  });
+
+  it('worker: a throttled check is delayed and put back in the queue without using an attempt', async () => {
+    const s = await workspace();
+    replies.set('jane@good.test', { status: 429, body: { error: 'Rate limit per minute exceeded, please wait 20.1s' } });
+    const v = await createVerification(s.workspaceId, 'jane@good.test');
+    const moveToDelayed = vi.fn(async () => undefined);
+    const job = { id: 'j1', name: 'verify.address', data: { workspaceId: s.workspaceId, verificationId: v.id }, attemptsMade: 0, stalledCounter: 0, opts: { attempts: 4 }, moveToDelayed } as unknown as Job;
+    await expect(processorFor(QUEUES.verify)(job, 'tok')).rejects.toBeInstanceOf(DelayedError);
+    expect(moveToDelayed).toHaveBeenCalledWith(expect.any(Number), 'tok');
+    const row = await db().emailVerification.findUniqueOrThrow({ where: { id: v.id } });
+    expect(row.rawResult).toBe('queued');
+    expect(row.result).toBe('PENDING');
   });
 
   it('retries a mail-server timeout reported by Reacher', async () => {

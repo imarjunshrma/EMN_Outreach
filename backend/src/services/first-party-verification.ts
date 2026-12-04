@@ -6,6 +6,7 @@ import { rateLimit } from '../core/redis.js';
 import { classifyMailboxEvidence, diagnoseSmtpConnectivity, probeRecipientSmtp, type SmtpResult } from '../../../integrations/src/email-verification-smtp.js';
 import { randomUUID } from 'node:crypto';
 import { checkWithReacher, ReacherServiceError } from '../../../integrations/src/email-verification-reacher.js';
+import { JobThrottledError, throttleDelayMs } from '../core/job-throttle.js';
 import { isSuppressed } from './compliance.js';
 import { verificationDictionaries } from './email-verification-datasets.js';
 import { readSettings } from './workspace.js';
@@ -148,8 +149,9 @@ export async function processFirstPartyVerification(workspaceId: string, verific
   if (reacher && result.syntax.valid && result.dns.mx.length) {
     // Reacher asks the mail server itself (including its own catch-all check), so the built-in probe is skipped.
     result.engine = 'reacher';
-    const [domainLimit, globalLimit] = await Promise.all([rateLimit(`email-verify-smtp-domain:${result.domain}`, env.EMAIL_VERIFY_PER_DOMAIN_PER_MINUTE, 60), rateLimit('email-verify-smtp-global', env.EMAIL_VERIFY_GLOBAL_PER_MINUTE, 60)]);
-    if (!domainLimit.allowed || !globalLimit.allowed) throw new Error('SMTP verification rate limit reached; retry scheduled');
+    // Pace to Reacher's own limit, and stay polite to each recipient domain. Waiting does not use up an attempt.
+    const [domainLimit, globalLimit] = await Promise.all([rateLimit(`email-verify-smtp-domain:${result.domain}`, env.EMAIL_VERIFY_PER_DOMAIN_PER_MINUTE, 60), rateLimit('email-verify-reacher-global', reacher.perMinute, 60)]);
+    if (!domainLimit.allowed || !globalLimit.allowed) throw new JobThrottledError('Verification speed limit reached; waiting for the next minute', throttleDelayMs(Math.max(domainLimit.allowed ? 0 : domainLimit.resetSec, globalLimit.allowed ? 0 : globalLimit.resetSec)));
     try {
       const verdict = await checkWithReacher(result.normalizedEmail, reacher,
         { fromEmail: mailFrom, helloName: env.REACHER_HELLO_NAME });
@@ -160,6 +162,7 @@ export async function processFirstPartyVerification(workspaceId: string, verific
       transientFailure ||= verdict.transient;
     } catch (e) {
       if (!(e instanceof ReacherServiceError)) throw e;
+      if (e.status === 429) throw new JobThrottledError(`Reacher speed limit reached; waiting ${e.retryAfterSeconds ?? 30}s`, throttleDelayMs(e.retryAfterSeconds ?? 30, 5_000));
       // The service failed, not the mailbox: keep the address waiting and retry on the normal schedule.
       result.smtp = { classification: 'SMTP_UNAVAILABLE', durationMs: 0, reason: `Reacher: ${e.message}` };
       result.primaryStatus = 'UNKNOWN';
@@ -181,9 +184,10 @@ export async function processFirstPartyVerification(workspaceId: string, verific
       const mx = result.dns.mx.flatMap((m) => m.addresses.slice(0, 2).map((address) => ({ exchange: m.exchange, priority: m.priority, addresses: [address] }))).slice(0, 4);
       const claimSmtpProbe = async () => {
         const [domainLimit, globalLimit] = await Promise.all([rateLimit(`email-verify-smtp-domain:${result.domain}`, env.EMAIL_VERIFY_PER_DOMAIN_PER_MINUTE, 60), rateLimit('email-verify-smtp-global', env.EMAIL_VERIFY_GLOBAL_PER_MINUTE, 60)]);
-        return domainLimit.allowed && globalLimit.allowed;
+        return { allowed: domainLimit.allowed && globalLimit.allowed, resetSec: Math.max(domainLimit.resetSec, globalLimit.resetSec) };
       };
-      if (!await claimSmtpProbe()) throw new Error('SMTP verification rate limit reached; retry scheduled');
+      const claim = await claimSmtpProbe();
+      if (!claim.allowed) throw new JobThrottledError('Verification speed limit reached; waiting for the next minute', throttleDelayMs(claim.resetSec));
       // Catch-all check: a random address at the same domain, asked in the SAME SMTP session right after the target.
       const controlAddress = env.EMAIL_VERIFY_CATCH_ALL_ENABLED ? `emn-control-${randomUUID().replace(/-/g, '').slice(0, 20)}@${result.domain}` : undefined;
       const catchAllKey = `email-verify:catch-all:${dictionaries.datasetVersion}:${result.domain}`;

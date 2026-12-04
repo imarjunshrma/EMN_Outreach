@@ -17,7 +17,7 @@ import { isValidZone, SendingWindowSchema, startOfDayIn } from '../../../shared/
 
 type OAuthProvider = 'GMAIL' | 'MICROSOFT';
 
-export const AccountWindowSchema = SendingWindowSchema.extend({ enabled: z.boolean().default(false), timezone: z.string().refine(isValidZone, 'Unknown IANA timezone').default('UTC'), hourlySendLimit: z.number().int().min(1).max(2000).nullable().optional(), maxSecondsBetweenSends: z.number().int().min(30).max(3600).nullable().optional(),
+export const AccountWindowSchema = SendingWindowSchema.extend({ purpose: z.enum(['', 'job_applications', 'client_outreach']).optional(), enabled: z.boolean().default(false), timezone: z.string().refine(isValidZone, 'Unknown IANA timezone').default('UTC'), hourlySendLimit: z.number().int().min(1).max(2000).nullable().optional(), maxSecondsBetweenSends: z.number().int().min(30).max(3600).nullable().optional(),
   temporaryFailureLimit: z.number().int().min(1).max(20).optional(),
   bouncePauseRatePct: z.number().min(0.1).max(100).nullable().optional(),
   bounceMinimumSends: z.number().int().min(5).max(10000).nullable().optional(),

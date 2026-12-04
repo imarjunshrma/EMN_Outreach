@@ -1,12 +1,13 @@
 'use client';
 
 import { useSearchParams } from 'next/navigation';
-import { Suspense, useState } from 'react';
+import { Fragment, Suspense, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useWs, useWsMutation, useWsQuery } from '@/lib/hooks';
+import { mailboxGroups, MAILBOX_PURPOSES, type MailboxReadiness } from '@/lib/mailbox-order';
 import { fmtDate } from '@/lib/format';
 import { SampleSheetButtons } from '@/components/sample-sheet-buttons';
-import { Badge, Button, Checkbox, ConfirmButton, Empty, Field, Input, Modal, Notice, PageHeader, QueryView, Table, TimezoneSelect } from '@/components/ui';
+import { Badge, Button, Checkbox, ConfirmButton, Empty, Field, Input, Modal, Notice, PageHeader, QueryView, Select, Table, TimezoneSelect } from '@/components/ui';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 const DAYS = [1, 2, 3, 4, 5, 6, 7];
@@ -14,6 +15,7 @@ const DAYS = [1, 2, 3, 4, 5, 6, 7];
 function Mailboxes() {
   const params = useSearchParams();
   const q = useWsQuery<any[]>('/email-accounts', { refetchInterval: 30_000 });
+  const health = useWsQuery<MailboxReadiness[]>('/mailbox-health', { refetchInterval: 30_000 });
   const [smtp, setSmtp] = useState(false);
   const [bulk, setBulk] = useState(false);
   const [edit, setEdit] = useState<any | null>(null);
@@ -31,11 +33,13 @@ function Mailboxes() {
         {(rows) => (
           <div className="card p-2">
             <Table head={['Mailbox', 'Provider / connection', 'Status', 'Today', 'Last 30 days', 'Domain', 'Last sync', '']}>
-              {rows.map((a) => (
+              {mailboxGroups(rows, health.data ?? []).map(group => <Fragment key={group.domain}>
+                <tr className="bg-slate-50"><th scope="row" colSpan={8} className="td text-left">{group.domain} <span className="ml-2 font-normal text-slate-600">{group.ready} ready · {group.remaining} daily sends left across ready mailboxes</span></th></tr>
+                {group.rows.map(({ account: a, reasons }) => (
                 <tr key={a.id}>
-                  <td className="td"><b>{a.emailAddress}</b><div className="text-xs text-slate-500">{a.displayName}</div>{a.lastError && <div className="max-w-xs text-xs text-red-600">{a.lastError}</div>}</td>
+                  <td className="td"><b>{a.emailAddress}</b><div className="text-xs text-slate-500">{a.displayName}{a.sendingWindow?.purpose && <> · {MAILBOX_PURPOSES.find(purpose => purpose.value === a.sendingWindow.purpose)?.label}</>}</div>{a.lastError && <div className="max-w-xs text-xs text-red-600">{a.lastError}</div>}</td>
                   <td className="td text-sm">{a.provider}{a.provider === 'SMTP_IMAP' && <div className="mt-1 flex gap-1 text-xs"><Badge color={a.connectionHealth?.smtp?.ok ? 'green' : a.connectionHealth?.smtp ? 'red' : 'gray'}>SMTP {a.connectionHealth?.smtp?.ok ? 'OK' : a.connectionHealth?.smtp ? 'Error' : '—'}</Badge><Badge color={a.connectionHealth?.imap?.ok ? 'green' : a.connectionHealth?.imap ? 'red' : 'gray'}>IMAP {a.connectionHealth?.imap?.ok ? 'OK' : a.connectionHealth?.imap ? 'Error' : '—'}</Badge></div>}</td>
-                  <td className="td"><Badge>{a.status}</Badge>{a.operatorPaused && a.status !== 'PAUSED' && <div className="text-xs">Operator hold</div>}{a.statusReason && <div className="max-w-xs text-xs text-slate-500">{a.statusReason}</div>}</td>
+                  <td className="td"><Badge>{a.status}</Badge>{a.operatorPaused && a.status !== 'PAUSED' && <div className="text-xs">Operator hold</div>}{a.statusReason && <div className="max-w-xs text-xs text-slate-500">{a.statusReason}</div>}{reasons.length > 0 && <div className="max-w-xs text-xs text-slate-500">{reasons.join(" · ")}</div>}</td>
                   <td className="td text-sm">
                     <div>{a.sentToday} / {a.dailySendLimit} today</div>
                     <div className="text-xs text-slate-500">{a.sentLastHour} {a.sendingWindow?.hourlySendLimit ? `/ ${a.sendingWindow.hourlySendLimit} ` : ''}in the last hour</div>
@@ -53,7 +57,8 @@ function Mailboxes() {
                     {a.status !== 'DISCONNECTED' && <ConfirmButton variant="ghost" confirm="Disconnect this mailbox? Its active sequences will pause." onConfirm={() => disconnect.mutate(a.id)}>Disconnect</ConfirmButton>}
                   </td>
                 </tr>
-              ))}
+                ))}
+              </Fragment>)}
             </Table>
           </div>
         )}
@@ -75,6 +80,7 @@ function EditModal({ account, onClose }: { account: any; onClose: () => void }) 
     <Modal open wide title={`Sender settings — ${account.emailAddress}`} onClose={onClose} footer={<Button loading={save.isPending} onClick={() => save.mutate()}>Save</Button>}>
       <div className="grid gap-3 md:grid-cols-2">
         <Field label="Sender name"><Input value={f.displayName} onChange={(e) => setF({ ...f, displayName: e.target.value })} /></Field>
+        <Field label="Mailbox purpose" hint="Used when suggesting senders for campaigns"><Select value={w.purpose ?? ''} options={MAILBOX_PURPOSES} onChange={e => setF({ ...f, sendingWindow: { ...w, purpose: e.target.value } })} /></Field>
         <Field label="Reply-to (optional)"><Input value={f.replyTo} onChange={(e) => setF({ ...f, replyTo: e.target.value })} /></Field>
         <Field label="Daily send limit (this mailbox)"><Input type="number" min={1} value={f.dailySendLimit} onChange={(e) => setF({ ...f, dailySendLimit: Number(e.target.value) })} /></Field>
         <Field label="Minimum seconds between sends"><Input type="number" min={30} value={f.minSecondsBetweenSends} onChange={(e) => setF({ ...f, minSecondsBetweenSends: Number(e.target.value) })} /></Field>

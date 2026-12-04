@@ -56,6 +56,10 @@ const EnvSchema = z.object({
   /** Must equal RCH__HEADER_SECRET in the Reacher container. When unset, RCH__HEADER_SECRET from the same env file is used. */
   REACHER_SECRET: z.string().min(1).optional(),
   RCH__HEADER_SECRET: z.string().optional(),
+  /** Reacher's own request limit. Outvexa paces its checks to it so the service never has to refuse them. */
+  RCH__THROTTLE__MAX_REQUESTS_PER_MINUTE: z.preprocess((v) => v === '' ? undefined : v, z.coerce.number().int().min(1).max(6000).optional()),
+  /** Overrides the pace above, for when Reacher is shared with something else. */
+  REACHER_MAX_PER_MINUTE: z.coerce.number().int().min(1).max(6000).optional(),
   REACHER_TIMEOUT_MS: z.coerce.number().int().min(5000).max(180000).default(60000),
   /** Optional HELO name override sent by Reacher; Reacher's own RCH__HELLO_NAME is used otherwise. */
   REACHER_HELLO_NAME: z.string().trim().min(1).max(253).optional(),
@@ -94,5 +98,8 @@ export function setConfigForTests(c: AppConfig) {
 export function reacherClientConfig() {
   const env = config();
   if (!env.REACHER_URL) return null;
-  return { url: env.REACHER_URL, secret: env.REACHER_SECRET || env.RCH__HEADER_SECRET?.trim() || undefined, timeoutMs: env.REACHER_TIMEOUT_MS };
+  return {
+    url: env.REACHER_URL, secret: env.REACHER_SECRET || env.RCH__HEADER_SECRET?.trim() || undefined, timeoutMs: env.REACHER_TIMEOUT_MS,
+    perMinute: env.REACHER_MAX_PER_MINUTE ?? env.RCH__THROTTLE__MAX_REQUESTS_PER_MINUTE ?? env.EMAIL_VERIFY_GLOBAL_PER_MINUTE,
+  };
 }
