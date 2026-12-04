@@ -18,7 +18,7 @@ describe('lead import mappings', () => {
       Industry: 'companyIndustry',
       Country: 'country',
       'Company Country': 'companyCountry',
-      'Secondary Email': 'custom.Secondary Email',
+      'Secondary Email': 'secondaryEmail',
       'Primary Email Catch-all Status': 'custom.Primary Email Catch-all Status',
       'Parent company (Apollo data - Organization ID)': 'custom.Parent company (Apollo data - Organization ID)',
       'Do Not Call': 'custom.Do Not Call',

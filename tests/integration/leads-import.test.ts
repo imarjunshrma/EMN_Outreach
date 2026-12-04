@@ -2,11 +2,81 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { db } from '../../backend/src/core/db.js';
 import { canContact } from '../../backend/src/services/compliance.js';
 import { processImport } from '../../backend/src/services/leads.js';
-import { resetDb, installFakes, createUserSession, addLead } from '../helpers/harness.js';
+import { resetDb, installFakes, createUserSession, addLead, addMailbox } from '../helpers/harness.js';
 
 beforeEach(async () => { await resetDb(); installFakes(); });
 
+describe('CSV import: leads already in Outvexa', () => {
+  async function importSheet(dedupeMode: string) {
+    const s = await createUserSession(`dedupe-${dedupeMode}@example.test`);
+    const mailbox = await addMailbox(s.workspaceId);
+    await addLead(s.workspaceId, 'old@acme.io', { firstName: 'Old' });
+    const contacted = await addLead(s.workspaceId, 'contacted@acme.io', { firstName: 'Contacted' });
+    const camp = await db().campaign.create({ data: { workspaceId: s.workspaceId, name: 'Earlier campaign', sendingWindow: {} } });
+    await db().sequenceEnrollment.create({ data: { workspaceId: s.workspaceId, campaignId: camp.id, leadId: contacted.id, emailAccountId: mailbox.id, variantSeed: 1, status: 'COMPLETED' } });
+    const csv = ['Email,First Name', 'old@acme.io,Changed', 'contacted@acme.io,Changed', 'new@acme.io,New'].join('\n');
+    const up = await s.agent.post(`/api/v1/w/${s.workspaceId}/imports`).set('x-csrf-token', s.csrf).attach('file', Buffer.from(csv), 'leads.csv');
+    const start = await s.agent.post(`/api/v1/w/${s.workspaceId}/imports/${up.body.importId}/start`).set('x-csrf-token', s.csrf)
+      .send({ mapping: up.body.suggestedMapping, dedupeMode, newListName: `List ${dedupeMode}` });
+    expect(start.status).toBe(202);
+    const counters = await processImport(s.workspaceId, up.body.importId);
+    const job = await db().importJob.findUniqueOrThrow({ where: { id: up.body.importId } });
+    const members = await db().leadListMember.findMany({ where: { listId: job.targetListId! }, include: { lead: true } });
+    const names = Object.fromEntries((await db().lead.findMany({ where: { workspaceId: s.workspaceId } })).map((l) => [l.emailNormalized, l.firstName]));
+    return { counters, job, inList: members.map((m) => m.lead.emailNormalized).sort(), names };
+  }
+
+  it('exclude: leaves every existing lead out of the list and unchanged', async () => {
+    const r = await importSheet('exclude');
+    expect(r.counters).toEqual({ imported: 1, updated: 0, skipped: 2, errors: 0 });
+    expect(r.inList).toEqual(['new@acme.io']);
+    expect(r.names).toMatchObject({ 'old@acme.io': 'Old', 'contacted@acme.io': 'Contacted' });
+    expect(r.job.options).toMatchObject({ dedupeMode: 'exclude', excludedExisting: 2 });
+  });
+
+  it('exclude_contacted: leaves out only leads already in a campaign', async () => {
+    const r = await importSheet('exclude_contacted');
+    expect(r.counters).toEqual({ imported: 1, updated: 0, skipped: 2, errors: 0 });
+    expect(r.inList).toEqual(['new@acme.io', 'old@acme.io']);
+    expect(r.names).toMatchObject({ 'old@acme.io': 'Old', 'contacted@acme.io': 'Contacted' });
+    expect(r.job.options).toMatchObject({ excludedExisting: 1 });
+  });
+
+  it('skip (unchanged behaviour): existing leads join the list with their details kept', async () => {
+    const r = await importSheet('skip');
+    expect(r.inList).toEqual(['contacted@acme.io', 'new@acme.io', 'old@acme.io']);
+    expect(r.names).toMatchObject({ 'old@acme.io': 'Old' });
+    expect(r.job.options).toMatchObject({ excludedExisting: 0 });
+  });
+
+  it('update (unchanged behaviour): existing leads join the list and are refreshed', async () => {
+    const r = await importSheet('update');
+    expect(r.counters).toEqual({ imported: 1, updated: 2, skipped: 0, errors: 0 });
+    expect(r.names).toMatchObject({ 'old@acme.io': 'Changed', 'contacted@acme.io': 'Changed' });
+  });
+});
+
 describe('CSV import / export', () => {
+  it('auto-maps investor CSV addresses and uses the backup when the primary is missing', async () => {
+    const s = await createUserSession('investor-import@example.test');
+    const csv = [
+      'email_first,email_second,first_name,last_name,company_domain',
+      'first@acme.io,second@acme.io,Ada,Test,acme.io',
+      ',only@acme.io,Grace,Test,acme.io',
+    ].join('\n');
+    const up = await s.agent.post(`/api/v1/w/${s.workspaceId}/imports`).set('x-csrf-token', s.csrf)
+      .attach('file', Buffer.from(csv), 'investors-us.csv');
+    expect(up.body.suggestedMapping).toMatchObject({ email_first: 'email', email_second: 'secondaryEmail' });
+    const start = await s.agent.post(`/api/v1/w/${s.workspaceId}/imports/${up.body.importId}/start`)
+      .set('x-csrf-token', s.csrf).send({ mapping: up.body.suggestedMapping });
+    expect(start.status).toBe(202);
+    expect(await processImport(s.workspaceId, up.body.importId)).toMatchObject({ imported: 2, errors: 0 });
+    expect(await db().lead.findMany({ where: { workspaceId: s.workspaceId }, orderBy: { email: 'asc' } })).toMatchObject([
+      { email: 'first@acme.io', secondaryEmail: 'second@acme.io', firstName: 'Ada' },
+      { email: 'only@acme.io', secondaryEmail: null, firstName: 'Grace', emailVerificationStatus: 'UNVERIFIED' },
+    ]);
+  });
+
   it('maps columns, dedupes, skips suppressed and reports row errors', async () => {
     const s = await createUserSession('owner@x.com');
     await addLead(s.workspaceId, 'existing@acme.io');

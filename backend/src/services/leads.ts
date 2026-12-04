@@ -45,6 +45,7 @@ const FREE_MAIL = new Set(['gmail.com', 'googlemail.com', 'yahoo.com', 'hotmail.
 
 export const LeadInputSchema = z.object({
   email: z.string().refine(isValidEmail, 'Invalid email address'),
+  secondaryEmail: z.string().trim().toLowerCase().refine(isValidEmail, 'Invalid backup email address').nullable().optional(),
   firstName: z.string().max(100).nullable().optional(),
   lastName: z.string().max(100).nullable().optional(),
   title: z.string().max(200).nullable().optional(),
@@ -98,7 +99,7 @@ export async function createLead(workspaceId: string, input: LeadInput, actor: A
   try {
     const lead = await db().lead.create({
       data: {
-        workspaceId, email: input.email.trim(), emailNormalized, firstName: input.firstName, lastName: input.lastName, title: input.title,
+        workspaceId, email: input.email.trim(), emailNormalized, secondaryEmail: input.secondaryEmail === emailNormalized ? null : input.secondaryEmail, firstName: input.firstName, lastName: input.lastName, title: input.title,
         linkedinUrl: input.linkedinUrl, website: input.website, phone: input.phone, country: input.country, city: input.city, timezone: input.timezone,
         lawfulBasis: input.lawfulBasis ?? 'UNKNOWN', lawfulBasisNote: input.lawfulBasisNote, tags: input.tags ?? [],
         customFields: (input.customFields ?? {}) as Prisma.InputJsonValue, companyId: company?.id, sourceId, ownerId: input.ownerId ?? null,
@@ -450,7 +451,14 @@ export async function uploadImport(workspaceId: string, file: { originalname: st
 
 export const StartImportSchema = z.object({
   mapping: ImportMappingSchema,
-  dedupeMode: z.enum(['skip', 'update']).default('skip'),
+  /**
+   * What to do with rows whose email is already a lead in this workspace:
+   * skip = keep the existing lead as it is (it still joins the destination list);
+   * update = refresh the existing lead from the sheet (it still joins the list);
+   * exclude = leave it out entirely: not changed, not added to the list;
+   * exclude_contacted = leave out leads already enrolled in any campaign; other existing leads are kept as they are and join the list.
+   */
+  dedupeMode: z.enum(['skip', 'update', 'exclude', 'exclude_contacted']).default('skip'),
   targetListId: z.string().uuid().nullable().optional(),
   newListName: z.string().max(100).optional(),
   sourceName: z.string().min(1).max(100).default('CSV import'),
@@ -466,7 +474,7 @@ export async function startImport(workspaceId: string, importId: string, input: 
   const fields = new Set(Object.values(input.mapping));
   const mapsName = fields.has('fullName') || (fields.has('firstName') && fields.has('lastName'));
   const mapsSource = ['companyDomain', 'website', 'custom.publicProfileUrl'].some((field) => fields.has(field));
-  if (!fields.has('email') && !(mapsName && mapsSource)) throw BadRequest('VALIDATION_FAILED', 'Map an email, or map a full name and a company website or public profile URL for research.');
+  if (!fields.has('email') && !fields.has('secondaryEmail') && !(mapsName && mapsSource)) throw BadRequest('VALIDATION_FAILED', 'Map an email, or map a full name and a company website or public profile URL for research.');
   let targetListId = input.targetListId ?? null;
   if (targetListId && !(await db().leadList.findFirst({ where: { id: targetListId, workspaceId } }))) throw NotFound('List');
   if (!targetListId && input.newListName) targetListId = (await createList(workspaceId, { name: input.newListName }, actor)).id;
@@ -487,7 +495,9 @@ export async function retryImport(workspaceId: string, importId: string, actor: 
   const rows = errors.success ? errors.data.filter(error => error.retryable).map(error => error.row) : [];
   if (job.status === 'COMPLETED' && !rows.length) throw new AppError('CONFLICT', 'No retryable rows. Correct invalid data in the source file and import it again.', 409);
   const retryRows = job.status === 'COMPLETED' ? rows : previousOptions.retryRows;
-  const options = { ...previousOptions, dedupeMode: 'skip', ...(retryRows ? { retryRows } : {}) };
+  // Retries never overwrite leads; an import that left out existing leads keeps doing so.
+  const keepOut = previousOptions.dedupeMode === 'exclude' || previousOptions.dedupeMode === 'exclude_contacted';
+  const options = { ...previousOptions, dedupeMode: keepOut ? previousOptions.dedupeMode : 'skip', ...(retryRows ? { retryRows } : {}) };
   const claimed = await db().importJob.updateMany({
     where: { workspaceId, id: importId, status: job.status, finishedAt: job.finishedAt },
     data: { status: 'PENDING', options },
@@ -545,7 +555,7 @@ async function processImportRows(workspaceId: string, importId: string) {
   const job = await db().importJob.findFirst({ where: { id: importId, workspaceId } });
   if (!job || job.status === 'COMPLETED') return;
   await db().importJob.update({ where: { id: job.id }, data: { status: 'RUNNING' } });
-  const opts = job.options as { dedupeMode: 'skip' | 'update'; sourceName: string; lawfulBasis: (typeof LAWFUL_BASES)[number]; lawfulBasisNote: string | null; defaultCountry: string | null; retryRows?: number[] };
+  const opts = job.options as { dedupeMode: 'skip' | 'update' | 'exclude' | 'exclude_contacted'; sourceName: string; lawfulBasis: (typeof LAWFUL_BASES)[number]; lawfulBasisNote: string | null; defaultCountry: string | null; retryRows?: number[] };
   const mapping = job.mapping as Record<string, string>;
   const source = await db().leadSource.upsert({ where: { workspaceId_name: { workspaceId, name: opts.sourceName } }, update: {}, create: { workspaceId, name: opts.sourceName, type: 'CSV_IMPORT', provider: 'csv' } });
   const [headers = [], ...records] = parse(await store().get(job.storageKey), {
@@ -561,6 +571,7 @@ async function processImportRows(workspaceId: string, importId: string) {
   const counters = targeted ? {
     imported: job.importedRows, updated: job.updatedRows, skipped: job.skippedRows, errors: Math.max(0, job.errorRows - targeted.size),
   } : { imported: 0, updated: 0, skipped: 0, errors: 0 };
+  let excludedExisting = targeted ? Number((job.options as { excludedExisting?: number } | null)?.excludedExisting ?? 0) : 0;
   // Plan lead limit: computed once, then counted down locally (no per-row count queries).
   const { ws: ent } = await import('./entitlements.js');
   const tstate = await ent.state(workspaceId);
@@ -580,7 +591,7 @@ async function processImportRows(workspaceId: string, importId: string) {
       } else {
         row[field] = value;
         if ((field.startsWith('company') && field !== 'companyName' && field !== 'companyDomain') || field === 'fullName' ||
-          (field === 'country' && importCountryCode(value) !== value)) custom[header] = value;
+          field === 'secondaryEmail' || (field === 'country' && importCountryCode(value) !== value)) custom[header] = value;
       }
     }
     if (row.fullName) {
@@ -588,7 +599,10 @@ async function processImportRows(workspaceId: string, importId: string) {
       row.firstName ??= firstName;
       if (rest.length) row.lastName ??= rest.join(' ');
     }
-    const email = normalizeEmail(row.email ?? '');
+    const primary = normalizeEmail(row.email ?? '');
+    const backup = normalizeEmail(row.secondaryEmail ?? '');
+    const email = isValidEmail(primary) ? primary : isValidEmail(backup) ? backup : primary;
+    const secondaryEmail = isValidEmail(backup) && backup !== email ? backup : undefined;
     const companySource = row.companyDomain ?? row.website;
     const researchSource = companySource ?? custom.publicProfileUrl;
     const researchOnly = !email && !!(row.firstName && row.lastName && researchSource);
@@ -604,7 +618,9 @@ async function processImportRows(workspaceId: string, importId: string) {
     seen.add(key);
     if (email && suppressed.has(email)) { counters.skipped++; if (errors.length < 200) errors.push({ row: i + 2, error: 'email is on the suppression list' }); continue; }
     try {
-      const existing = await db().lead.findUnique({ where: { workspaceId_emailNormalized: { workspaceId, emailNormalized: key } } });
+      const existing = await db().lead.findUnique({ where: { workspaceId_emailNormalized: { workspaceId, emailNormalized: key } } })
+        ?? (secondaryEmail ? await db().lead.findFirst({ where: { workspaceId, emailNormalized: secondaryEmail, secondaryEmail: email } }) : null);
+      const importedBackup = existing?.emailNormalized === secondaryEmail ? undefined : secondaryEmail;
       const country = importCountryCode(row.country ?? opts.defaultCountry ?? undefined);
       const employees = row.companyEmployeeCount?.replace(/,/g, '');
       const employeeCount = employees && /^\d+$/.test(employees) && Number(employees) <= 2_147_483_647 ? Number(employees) : undefined;
@@ -615,8 +631,14 @@ async function processImportRows(workspaceId: string, importId: string) {
       const tags = row.tags?.split(/[;,]/).map(tag => tag.trim()).filter(Boolean);
       let leadId: string;
       let outcome: 'imported' | 'updated' | 'skipped';
+      if (existing && (opts.dedupeMode === 'exclude'
+        || (opts.dedupeMode === 'exclude_contacted' && await db().sequenceEnrollment.findFirst({ where: { workspaceId, leadId: existing.id }, select: { id: true } })))) {
+        // Already in Outvexa (or already contacted): leave the lead and its lists exactly as they are.
+        counters.skipped++; excludedExisting++;
+        continue;
+      }
       if (existing) {
-        if (opts.dedupeMode === 'skip') { outcome = 'skipped'; leadId = existing.id; }
+        if (opts.dedupeMode !== 'update') { outcome = 'skipped'; leadId = existing.id; }
         else {
           const previousCustom = existing.customFields && typeof existing.customFields === 'object' && !Array.isArray(existing.customFields)
             ? existing.customFields : {};
@@ -629,6 +651,7 @@ async function processImportRows(workspaceId: string, importId: string) {
             }
           }
           await db().lead.update({ where: { id: existing.id }, data: {
+            secondaryEmail: importedBackup,
             companyId: company?.id,
             firstName: row.firstName, lastName: row.lastName, title: row.title, country: country ?? undefined,
             city: row.city, phone: row.phone, linkedinUrl: row.linkedinUrl, website: row.website, timezone: row.timezone, tags,
@@ -642,7 +665,7 @@ async function processImportRows(workspaceId: string, importId: string) {
         const company = await upsertCompany(workspaceId, row.companyName, companySource ?? email, companyDetails);
         const lead = await db().lead.create({
           data: {
-            workspaceId, email, emailNormalized: key, ...(researchOnly ? { emailVerificationStatus: 'INVALID' as const } : {}), firstName: row.firstName, lastName: row.lastName, title: row.title, website: row.website,
+            workspaceId, email, emailNormalized: key, secondaryEmail, ...(researchOnly ? { emailVerificationStatus: 'INVALID' as const } : {}), firstName: row.firstName, lastName: row.lastName, title: row.title, website: row.website,
             linkedinUrl: row.linkedinUrl, phone: row.phone, country, city: row.city, timezone: row.timezone,
             tags: tags ?? [], customFields: { ...custom },
             lawfulBasis: researchOnly ? 'UNKNOWN' : opts.lawfulBasis, lawfulBasisNote: researchOnly ? null : opts.lawfulBasisNote, sourceId: source.id, companyId: company?.id,
@@ -664,9 +687,9 @@ async function processImportRows(workspaceId: string, importId: string) {
   }
   await db().importJob.update({
     where: { id: job.id },
-    data: { status: 'COMPLETED', finishedAt: new Date(), totalRows: records.length, importedRows: counters.imported, updatedRows: counters.updated, skippedRows: counters.skipped, errorRows: counters.errors, errors, options: { ...opts, retryRows: null } as Prisma.InputJsonValue },
+    data: { status: 'COMPLETED', finishedAt: new Date(), totalRows: records.length, importedRows: counters.imported, updatedRows: counters.updated, skippedRows: counters.skipped, errorRows: counters.errors, errors, options: { ...opts, retryRows: null, excludedExisting } as Prisma.InputJsonValue },
   });
-  await publish(workspaceId, 'import.completed', { importId, ...counters });
+  await publish(workspaceId, 'import.completed', { importId, ...counters, excludedExisting });
   return counters;
 }
 

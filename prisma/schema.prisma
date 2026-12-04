@@ -1036,6 +1036,7 @@ model Lead {
   ownerId                 String?                 @db.Uuid
   email                   String
   emailNormalized         String
+  secondaryEmail          String?
   emailVerificationStatus EmailVerificationStatus @default(UNVERIFIED)
   emailVerifiedAt         DateTime?               @db.Timestamptz(3)
   firstName               String?

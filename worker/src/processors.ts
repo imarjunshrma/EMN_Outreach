@@ -144,7 +144,13 @@ export const HANDLERS: Record<QueueName, Record<string, Handler>> = {
     'verify.address': async (j) => {
       const verifier = await import('../../backend/src/services/first-party-verification.js');
       const attempt = j.attemptsMade + j.stalledCounter + 1;
-      try { return await verifier.processFirstPartyVerification(s(j.data.workspaceId), s(j.data.verificationId), attempt); }
+      try {
+        const workspaceId = s(j.data.workspaceId);
+        const verificationId = s(j.data.verificationId);
+        const result = await verifier.processFirstPartyVerification(workspaceId, verificationId, attempt);
+        await verifier.checkFirstPartyBackup(workspaceId, verificationId);
+        return result;
+      }
       catch (e) {
         // A speed limit is not a failure: put the address back in the queue; the job is delayed without using an attempt.
         if (e instanceof JobThrottledError) { await verifier.releaseFirstPartyVerification(s(j.data.workspaceId), s(j.data.verificationId)); throw e; }

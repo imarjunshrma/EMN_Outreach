@@ -1,3 +1,4 @@
+import { BACKUP_EMAIL_RESULTS, findBackupCandidate, promoteVerifiedBackup } from './lead-email-fallback.js';
 import { z } from 'zod';
 import { db } from '../core/db.js';
 import { adapters } from '../core/container.js';
@@ -18,21 +19,24 @@ import { enqueue, QUEUES } from '../core/queues.js';
 const DEFINITIVE = new Set(['VALID', 'INVALID', 'CATCH_ALL']);
 const LEGACY = new Set(['millionverifier', 'zerobounce', 'neverbounce']);
 
-export async function verifyWaterfall(workspaceId: string, leadId: string, opts: { force?: boolean; freshDays?: number } = {}) {
+type VerificationStep = { provider: string; result?: string; error?: string };
+
+export async function verifyWaterfall(workspaceId: string, leadId: string, opts: { force?: boolean; freshDays?: number; backup?: { email: string; checkedAt: Date } } = {}): Promise<{ result: string | null; steps: VerificationStep[]; skipped?: string; note?: string }> {
   const lead = await db().lead.findFirst({ where: { id: leadId, workspaceId } });
   if (!lead) throw NotFound('Lead');
+  const address = opts.backup?.email ?? lead.emailNormalized;
   const fresh = opts.freshDays ?? 90;
-  if (!opts.force && ['VALID', 'INVALID'].includes(lead.emailVerificationStatus) && lead.emailVerifiedAt && lead.emailVerifiedAt > new Date(Date.now() - fresh * 86400_000)) {
-    return { result: lead.emailVerificationStatus, skipped: 'recently verified', steps: [] as Array<Record<string, unknown>> };
+  if (!opts.force && !opts.backup && (lead.emailVerificationStatus === 'VALID' || (lead.emailVerificationStatus === 'INVALID' && !lead.secondaryEmail)) && lead.emailVerifiedAt && lead.emailVerifiedAt > new Date(Date.now() - fresh * 86400_000)) {
+    return { result: lead.emailVerificationStatus, skipped: 'recently verified', steps: [] };
   }
-  const steps: Array<{ provider: string; result?: string; error?: string }> = [];
+  const steps: VerificationStep[] = [];
   const { ws: ent } = await import('./entitlements.js');
   const { meter } = await import('./usage.js');
   const save = async (provider: string, result: string, raw: string, step: number, cost: number | null) => {
-    const v = await db().emailVerification.create({ data: { workspaceId, leadId, email: lead.emailNormalized, provider, result: result as never, rawResult: raw.slice(0, 500), kind: 'VERIFY', step, costCredits: cost } });
+    const v = await db().emailVerification.create({ data: { workspaceId, leadId, email: address, provider, result: result as never, rawResult: raw.slice(0, 500), kind: 'VERIFY', step, costCredits: cost } });
     if (cost) meter({ workspaceId, metric: 'enrichments', quantity: 1, key: `verify:${v.id}` });
   };
-  const domain = lead.emailNormalized.split('@')[1] ?? '';
+  const domain = address.split('@')[1] ?? '';
   let final: string | null = null;
   if (DISPOSABLE_DOMAINS.has(domain)) {
     // Recorded with the disposable attribute and an expiry, because the send-time check (compliance.canContact)
@@ -40,7 +44,7 @@ export async function verifyWaterfall(workspaceId: string, leadId: string, opts:
     // addresses would send to disposable domains even when its disposable policy is "block".
     const wsRow = await db().workspace.findUniqueOrThrow({ where: { id: workspaceId }, select: { settings: true } });
     const freshnessDays = readSettings(wsRow.settings).verificationFreshnessDays;
-    await db().emailVerification.create({ data: { workspaceId, leadId, email: lead.emailNormalized, provider: 'offline-disposable-list', result: 'UNKNOWN', rawResult: 'disposable domain attribute; mailbox validity not checked', kind: 'VERIFY', step: 0, costCredits: 0, details: { attributes: { disposable: true } }, expiresAt: new Date(Date.now() + freshnessDays * 86_400_000) } });
+    await db().emailVerification.create({ data: { workspaceId, leadId, email: address, provider: 'offline-disposable-list', result: 'UNKNOWN', rawResult: 'disposable domain attribute; mailbox validity not checked', kind: 'VERIFY', step: 0, costCredits: 0, details: { attributes: { disposable: true } }, expiresAt: new Date(Date.now() + freshnessDays * 86_400_000) } });
     steps.push({ provider: 'offline-disposable-list', result: 'UNKNOWN' });
     final = 'UNKNOWN';
   } else {
@@ -57,7 +61,7 @@ export async function verifyWaterfall(workspaceId: string, leadId: string, opts:
       await ent.metered(workspaceId, 'enrichments'); // monthly allowance (paid provider credits)
       step++;
       try {
-        const r = await adapters().verifiers[provider].verify(sec.secret, lead.emailNormalized);
+        const r = await adapters().verifiers[provider].verify(sec.secret, address);
         await save(provider, r.result, r.raw, step, 1);
         await recordUsage(workspaceId, provider, 'verify', 1, { leadId, waterfallStep: step });
         steps.push({ provider, result: r.result });
@@ -73,7 +77,27 @@ export async function verifyWaterfall(workspaceId: string, leadId: string, opts:
     }
     final ??= lastNonDefinitive;
   }
-  await db().lead.update({ where: { id: leadId }, data: { emailVerificationStatus: final as never, emailVerifiedAt: new Date() } });
+  const checkedAt = new Date();
+  if (opts.backup) {
+    const promoted = final === 'VALID' && await promoteVerifiedBackup(workspaceId, leadId, lead.emailNormalized, address, opts.backup.checkedAt, checkedAt);
+    return { result: promoted ? 'VALID' : lead.emailVerificationStatus, steps };
+  }
+  const updated = await db().lead.updateMany({
+    where: { id: leadId, workspaceId, emailNormalized: address, emailVerifiedAt: lead.emailVerifiedAt },
+    data: { emailVerificationStatus: final as never, emailVerifiedAt: checkedAt },
+  });
+  if (updated.count && BACKUP_EMAIL_RESULTS.some(status => status === final)) {
+    const candidate = await findBackupCandidate(workspaceId, leadId, address);
+    if (candidate?.checkedAt.getTime() === checkedAt.getTime()) {
+      try {
+        const backupResult = await verifyWaterfall(workspaceId, leadId, { backup: { email: candidate.backup, checkedAt } });
+        final = backupResult.result;
+        steps.push(...backupResult.steps);
+      } catch {
+        steps.push({ provider: 'backup', error: 'Backup verification could not complete' });
+      }
+    }
+  }
   await publish(workspaceId, 'lead.updated', { leadId });
   const { emitEvent } = await import('./automation.js');
   await emitEvent(workspaceId, 'lead.enriched', `${leadId}:${Date.now()}`, { leadId, verification: final });

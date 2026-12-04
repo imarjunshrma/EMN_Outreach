@@ -7,6 +7,8 @@ import { classifyMailboxEvidence, diagnoseSmtpConnectivity, probeRecipientSmtp, 
 import { randomUUID } from 'node:crypto';
 import { checkWithReacher, ReacherServiceError } from '../../../integrations/src/email-verification-reacher.js';
 import { JobThrottledError, throttleDelayMs } from '../core/job-throttle.js';
+import { BACKUP_EMAIL_RESULTS, findBackupCandidate, promoteVerifiedBackup } from './lead-email-fallback.js';
+import { enqueue, QUEUES } from '../core/queues.js';
 import { isSuppressed } from './compliance.js';
 import { verificationDictionaries } from './email-verification-datasets.js';
 import { readSettings } from './workspace.js';
@@ -34,7 +36,9 @@ export function verificationEmailKey(email: string) {
   return syntax.normalizedEmail.toLowerCase();
 }
 
-export async function createVerification(workspaceId: string, email: string, opts: { batchId?: string; leadId?: string; force?: boolean } = {}) {
+type BackupContext = { previousEmail: string; previousCheckedAt: string };
+
+export async function createVerification(workspaceId: string, email: string, opts: { batchId?: string; leadId?: string; force?: boolean; backup?: BackupContext } = {}) {
   const normalized = verificationEmailKey(email);
   const ws = await db().workspace.findUnique({ where: { id: workspaceId }, select: { settings: true } });
   const workspaceSettings = readSettings(ws?.settings);
@@ -52,14 +56,16 @@ export async function createVerification(workspaceId: string, email: string, opt
       const existing = await tx.emailVerification.findFirst({ where: { workspaceId, batchId: opts.batchId, email: normalized, provider: 'first-party-dns' } });
       if (existing) return { id: existing.id, status: existing.result, cached: !['queued', 'processing'].includes(existing.rawResult ?? ''), details: existing.details };
     } else {
-      const pending = await tx.emailVerification.findFirst({ where: { workspaceId, email: normalized, provider: 'first-party-dns', rawResult: { in: ['queued', 'processing'] }, ...(opts.leadId ? { leadId: opts.leadId } : { leadId: null }) }, orderBy: { createdAt: 'desc' } });
+      const pending = await tx.emailVerification.findFirst({ where: { workspaceId, email: normalized, provider: 'first-party-dns', rawResult: { in: ['queued', 'processing'] }, ...(opts.backup ? { details: { path: ['backup'], equals: opts.backup } } : {}), ...(opts.leadId ? { leadId: opts.leadId } : { leadId: null }) }, orderBy: { createdAt: 'desc' } });
       if (pending) return { id: pending.id, status: pending.result, cached: false, details: pending.details };
     }
     const cached = await tx.emailVerification.findFirst({
       where: { workspaceId, email: normalized, provider: 'first-party-dns', expiresAt: { gt: new Date() }, ...(opts.leadId ? { leadId: opts.leadId } : { leadId: null }) },
       orderBy: { createdAt: 'desc' },
     });
-    const currentCached = cached && (cached.details as { datasetVersion?: string } | null)?.datasetVersion === dictionaries.datasetVersion ? cached : null;
+    const shouldRecheckPrimary = cached && opts.leadId && BACKUP_EMAIL_RESULTS.some(status => status === cached.result)
+      && await tx.lead.count({ where: { id: opts.leadId, workspaceId, emailNormalized: normalized, secondaryEmail: { not: null } } });
+    const currentCached = !shouldRecheckPrimary && cached && (cached.details as { datasetVersion?: string } | null)?.datasetVersion === dictionaries.datasetVersion ? cached : null;
     if (currentCached && !opts.batchId && !opts.force) return { id: currentCached.id, status: currentCached.result, cached: true, details: currentCached.details };
     // A forced re-check ("Retry verification") must run a fresh probe, so it never copies a cached result into the batch.
     if (currentCached && opts.batchId && !opts.force) {
@@ -68,7 +74,7 @@ export async function createVerification(workspaceId: string, email: string, opt
     }
     const row = await tx.emailVerification.create({ data: {
       workspaceId, email: normalized, provider: 'first-party-dns', result: 'PENDING',
-      rawResult: 'queued', details: { state: 'QUEUED', originalEmail: email, ...(opts.force ? { manualRetry: true } : {}) },
+      rawResult: 'queued', details: { state: 'QUEUED', originalEmail: email, ...(opts.backup ? { backup: opts.backup } : {}), ...(opts.force ? { manualRetry: true } : {}) },
       ...(opts.batchId ? { batchId: opts.batchId } : {}), ...(opts.leadId ? { leadId: opts.leadId } : {}),
     } });
     return { id: row.id, status: row.result, cached: false, details: row.details };
@@ -85,7 +91,7 @@ export function isSenderIpBlocked(response?: string): boolean {
 /** The uploaded CSV row kept with each result, so exports can return the customer's own columns. Never dropped. */
 export function sourceColumns(details: unknown): Record<string, unknown> {
   const d = (details ?? {}) as Record<string, unknown>;
-  return { ...(d.originalEmail !== undefined ? { originalEmail: d.originalEmail } : {}), ...(d.originalRow !== undefined ? { originalRow: d.originalRow } : {}), ...(d.sourceRow !== undefined ? { sourceRow: d.sourceRow } : {}) };
+  return { ...(d.originalEmail !== undefined ? { originalEmail: d.originalEmail } : {}), ...(d.originalRow !== undefined ? { originalRow: d.originalRow } : {}), ...(d.sourceRow !== undefined ? { sourceRow: d.sourceRow } : {}), ...(d.backup !== undefined ? { backup: d.backup } : {}) };
 }
 
 export const SERVER_PORT_25_BLOCKED = 'The worker could not reach either the recipient MX or the configured sender-domain MX on port 25. Check outbound port 25 and mail-server reachability from the worker host.';
@@ -314,6 +320,38 @@ export async function processFirstPartyVerification(workspaceId: string, verific
     }
   });
   return { id: row.id, result: classification, details: stored };
+}
+
+export async function checkFirstPartyBackup(workspaceId: string, verificationId: string) {
+  const row = await db().emailVerification.findFirst({
+    where: { id: verificationId, workspaceId, provider: 'first-party-dns' },
+    select: { id: true, email: true, leadId: true, result: true, details: true },
+  });
+  if (!row?.leadId) return;
+  const details = row.details as { state?: string; checkedAt?: string; backup?: BackupContext } | null;
+  if (details?.state !== 'COMPLETE' || !details.checkedAt) return;
+  if (details.backup) {
+    if (row.result === 'VALID') {
+      await promoteVerifiedBackup(workspaceId, row.leadId, details.backup.previousEmail, row.email, new Date(details.backup.previousCheckedAt), new Date(details.checkedAt));
+    }
+    return;
+  }
+  if (!BACKUP_EMAIL_RESULTS.some(status => status === row.result)) return;
+  const candidate = await findBackupCandidate(workspaceId, row.leadId, row.email);
+  if (!candidate || candidate.checkedAt.toISOString() !== details.checkedAt) return;
+  const check = await createVerification(workspaceId, candidate.backup, {
+    leadId: row.leadId, backup: { previousEmail: row.email, previousCheckedAt: details.checkedAt },
+  });
+  if (check.cached) {
+    const evidence = check.details as { state?: string; checkedAt?: string } | null;
+    if (check.status === 'VALID' && evidence?.state === 'COMPLETE' && evidence.checkedAt) {
+      await promoteVerifiedBackup(workspaceId, row.leadId, row.email, candidate.backup, candidate.checkedAt, new Date(evidence.checkedAt));
+    }
+    return;
+  }
+  await enqueue(QUEUES.verify, 'verify.address', {
+    workspaceId, verificationId: check.id,
+  }, { jobId: `fpv-${check.id}`, attempts: 4, backoff: { type: 'emnVerify' } });
 }
 
 export async function releaseFirstPartyVerification(workspaceId: string, verificationId: string) {

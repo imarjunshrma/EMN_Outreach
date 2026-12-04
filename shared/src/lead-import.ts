@@ -1,15 +1,16 @@
 export const IMPORT_FIELDS = [
-  'email', 'firstName', 'lastName', 'fullName', 'title', 'companyName', 'companyDomain',
+  'email', 'secondaryEmail', 'firstName', 'lastName', 'fullName', 'title', 'companyName', 'companyDomain',
   'website', 'linkedinUrl', 'phone', 'country', 'city', 'timezone', 'tags',
   'companyLinkedinUrl', 'companyIndustry', 'companyEmployeeCount', 'companyCity', 'companyCountry',
 ] as const;
 
 const aliases = new Map(Object.entries({
-  email: 'email', emailaddress: 'email', workemail: 'email',
+  email: 'email', emailaddress: 'email', workemail: 'email', emailfirst: 'email', primaryemail: 'email', firstemail: 'email',
+  emailsecond: 'secondaryEmail', secondaryemail: 'secondaryEmail', secondemail: 'secondaryEmail', alternateemail: 'secondaryEmail', backupemail: 'secondaryEmail',
   firstname: 'firstName', first: 'firstName', lastname: 'lastName', last: 'lastName',
   fullname: 'fullName', name: 'fullName', title: 'title', jobtitle: 'title',
   company: 'companyName', companyname: 'companyName', organization: 'companyName',
-  domain: 'companyDomain', companydomain: 'companyDomain', website: 'website', companywebsite: 'website',
+  domain: 'companyDomain', companydomain: 'companyDomain', website: 'website', url: 'website', companywebsite: 'website',
   linkedin: 'linkedinUrl', linkedinurl: 'linkedinUrl', personlinkedinurl: 'linkedinUrl',
   phone: 'phone', workdirectphone: 'phone', country: 'country', city: 'city', timezone: 'timezone', tags: 'tags',
   companylinkedinurl: 'companyLinkedinUrl', industry: 'companyIndustry', companyindustry: 'companyIndustry',

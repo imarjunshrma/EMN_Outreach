@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Resolver } from 'node:dns/promises';
 import { db } from '../../backend/src/core/db.js';
-import { processFirstPartyVerification } from '../../backend/src/services/first-party-verification.js';
+import { checkFirstPartyBackup, createVerification, processFirstPartyVerification } from '../../backend/src/services/first-party-verification.js';
 import { csvSafe, chooseEmailColumn, processVerificationCsvBatch } from '../../backend/src/services/verification-csv.js';
-import { resetDb, installFakes, createUserSession } from '../helpers/harness.js';
+import { resetDb, installFakes, createUserSession, addLead } from '../helpers/harness.js';
 
 // End-to-end first-party verification through the API: single address, JSON list, CSV upload → import →
 // checks → results → export, batch controls, workspace dictionaries and tenant boundaries.
@@ -29,6 +29,40 @@ beforeEach(async () => { await resetDb(); installFakes(); stubDns(); });
 afterEach(() => { vi.restoreAllMocks(); });
 
 describe('first-party email verification', () => {
+  it.each(['UNKNOWN', 'VALID'] as const)('keeps or promotes a backup classified %s', async (classification) => {
+    const s = await createUserSession('backup-owner@example.test');
+    const lead = await addLead(s.workspaceId, 'person@nullmx.test', { secondaryEmail: 'person@good.test' });
+    const primary = await createVerification(s.workspaceId, lead.email, { leadId: lead.id });
+    await processFirstPartyVerification(s.workspaceId, primary.id);
+    await checkFirstPartyBackup(s.workspaceId, primary.id);
+    const backup = await db().emailVerification.findFirstOrThrow({
+      where: { leadId: lead.id, email: 'person@good.test', rawResult: 'queued' },
+    });
+    await processFirstPartyVerification(s.workspaceId, backup.id);
+    if (classification === 'VALID') {
+      // Simulate a definitive SMTP outcome on the completed backup record.
+      await db().emailVerification.update({ where: { id: backup.id }, data: { result: 'VALID' } });
+    }
+    await checkFirstPartyBackup(s.workspaceId, backup.id);
+    await checkFirstPartyBackup(s.workspaceId, backup.id);
+    const after = await db().lead.findUniqueOrThrow({ where: { id: lead.id } });
+    expect(after).toMatchObject(classification === 'VALID'
+      ? { email: 'person@good.test', secondaryEmail: lead.email, emailVerificationStatus: 'VALID' }
+      : { email: lead.email, secondaryEmail: 'person@good.test', emailVerificationStatus: 'INVALID' });
+  });
+
+  it('does not queue a backup for a suppressed primary', async () => {
+    const s = await createUserSession('backup-suppressed@example.test');
+    const lead = await addLead(s.workspaceId, 'person@nullmx.test', { secondaryEmail: 'person@good.test' });
+    await db().suppressionEntry.create({
+      data: { workspaceId: s.workspaceId, type: 'EMAIL', value: lead.email, reason: 'UNSUBSCRIBED' },
+    });
+    const primary = await createVerification(s.workspaceId, lead.email, { leadId: lead.id });
+    await processFirstPartyVerification(s.workspaceId, primary.id);
+    await checkFirstPartyBackup(s.workspaceId, primary.id);
+    expect(await db().emailVerification.count({ where: { leadId: lead.id } })).toBe(1);
+  });
+
   it('verifies one address: queued, checked against DNS, cached for the freshness window', async () => {
     const s = await createUserSession('v-owner@example.test');
     const base = `/api/v1/w/${s.workspaceId}/email-verification`;

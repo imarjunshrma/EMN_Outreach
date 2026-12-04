@@ -11,15 +11,28 @@ import { Badge, Button, Card, Field, Input, Notice, PageHeader, QueryView, Selec
 import { useToast } from '@/components/toast';
 import { IMPORT_FIELDS } from '../../../../../../shared/src/lead-import';
 
+const DEDUPE_OPTIONS = [
+  { value: 'exclude', label: 'Skip them (leave them out)' },
+  { value: 'exclude_contacted', label: 'Skip only leads already in a campaign' },
+  { value: 'skip', label: 'Add them to the list, keep their details' },
+  { value: 'update', label: 'Add them to the list, update their details' },
+];
+const DEDUPE_HINTS: Record<string, string> = {
+  exclude: 'Rows whose email is already a lead are left out: not changed and not added to the destination list.',
+  exclude_contacted: 'Leads already enrolled in any campaign are left out. Other existing leads join the list unchanged.',
+  skip: 'Existing leads join the destination list; their details are not changed.',
+  update: 'Existing leads join the destination list and their details are refreshed from the sheet.',
+};
+
 const FIELDS = ['ignore', ...IMPORT_FIELDS, 'custom.youtubeUrl', 'custom.instagramUrl', 'custom.facebookUrl', 'custom.socialUrl', 'custom.transcriptUrl', 'custom.publicProfileUrl', 'custom.notes'];
 const FIELD_LABELS: Record<string, string> = {
-  ignore: 'Skip column', linkedinUrl: 'Person LinkedIn URL', phone: 'Primary phone',
+  ignore: 'Skip column', email: 'Primary email', secondaryEmail: 'Backup email', linkedinUrl: 'Person LinkedIn URL', phone: 'Primary phone',
   country: 'Contact country', city: 'Contact city', companyLinkedinUrl: 'Company LinkedIn URL',
   companyIndustry: 'Company industry', companyEmployeeCount: 'Company employee count',
   companyCity: 'Company city', companyCountry: 'Company country',
 };
 interface Upload { importId: string; headers: string[]; sampleRows: string[][]; suggestedMapping: Record<string, string> }
-interface ImportJob { id: string; targetListId: string | null; fileName: string; status: string; totalRows: number; importedRows: number; updatedRows: number; skippedRows: number; errorRows: number; errors: Array<{ row: number; error: string; retryable?: boolean }>; createdAt: string }
+interface ImportJob { id: string; targetListId: string | null; fileName: string; status: string; totalRows: number; importedRows: number; updatedRows: number; skippedRows: number; options?: { excludedExisting?: number } | null; errorRows: number; errors: Array<{ row: number; error: string; retryable?: boolean }>; createdAt: string }
 
 export default function ImportPage() {
   return <Suspense fallback={<p role="status">Loading importer…</p>}><ImportRoute /></Suspense>;
@@ -37,11 +50,11 @@ function ImportForm({ initialDestination }: { initialDestination: string }) {
   const toast = useToast();
   const [upload, setUpload] = useState<Upload | null>(null);
   const [mapping, setMapping] = useState<Record<string, string>>({});
-  const [opts, setOpts] = useState({ dedupeMode: 'skip', newListName: '', sourceName: 'CSV import', lawfulBasis: 'LEGITIMATE_INTEREST', lawfulBasisNote: '', defaultCountry: '' });
+  const [opts, setOpts] = useState({ dedupeMode: 'exclude', newListName: '', sourceName: 'CSV import', lawfulBasis: 'LEGITIMATE_INTEREST', lawfulBasisNote: '', defaultCountry: '' });
   const [busy, setBusy] = useState(false);
   const [destination, setDestination] = useState(initialDestination);
   const fields = new Set(Object.values(mapping));
-  const canImport = fields.has('email') || ((fields.has('fullName') || (fields.has('firstName') && fields.has('lastName')))
+  const canImport = fields.has('email') || fields.has('secondaryEmail') || ((fields.has('fullName') || (fields.has('firstName') && fields.has('lastName')))
     && ['companyDomain', 'website', 'custom.publicProfileUrl'].some((field) => fields.has(field)));
   const lists = useWsQuery<Array<{ id: string; name: string }>>('/lists');
   const selectedList = lists.data?.find(list => list.id === destination);
@@ -114,7 +127,7 @@ function ImportForm({ initialDestination }: { initialDestination: string }) {
           </Card>
           <Card title="3. Options">
             <div className="grid gap-3 md:grid-cols-3">
-              <Field label="Duplicates" hint={destination ? 'Existing leads still join the destination list.' : undefined}><Select value={opts.dedupeMode} onChange={(e) => setOpts({ ...opts, dedupeMode: e.target.value })} options={[{ value: 'skip', label: 'Keep existing lead details' }, { value: 'update', label: 'Update existing leads' }]} /></Field>
+              <Field label="Leads already in Outvexa" hint={DEDUPE_HINTS[opts.dedupeMode]}><Select value={opts.dedupeMode} onChange={(e) => setOpts({ ...opts, dedupeMode: e.target.value })} options={DEDUPE_OPTIONS} /></Field>
               <Field label="Source name"><Input value={opts.sourceName} onChange={(e) => setOpts({ ...opts, sourceName: e.target.value })} /></Field>
               <Field label="Lawful basis for these contacts"><Select value={opts.lawfulBasis} onChange={(e) => setOpts({ ...opts, lawfulBasis: e.target.value })} options={LAWFUL_BASES} /></Field>
               <Field label="Default country (ISO-2)" hint="Used when the row has no country"><Input value={opts.defaultCountry} maxLength={2} onChange={(e) => setOpts({ ...opts, defaultCountry: e.target.value.toUpperCase() })} /></Field>
@@ -134,7 +147,7 @@ function ImportForm({ initialDestination }: { initialDestination: string }) {
                   <tr key={j.id}>
                     <td className="td">{j.fileName}{(j.status === 'FAILED' || (j.status === 'COMPLETED' && j.errors.some(error => error.retryable))) && <Button variant="ghost" loading={retry.isPending} onClick={() => retry.mutate(j.id)}>Retry import</Button>}{j.errors.length > 0 && <details className="text-xs text-red-700"><summary>row errors</summary>{j.errors.slice(0, 30).map((e) => <div key={e.row}>row {e.row}: {e.error}</div>)}</details>}</td>
                     <td className="td">{j.targetListId ? <Link className="text-brand-700 underline" href={listHref(j.targetListId)}>{lists.data?.find(list => list.id === j.targetListId)?.name ?? 'Open list'}</Link> : 'All leads'}</td>
-                    <td className="td"><Badge>{j.status}</Badge></td><td className="td">{j.totalRows}</td><td className="td">{j.importedRows}</td><td className="td">{j.updatedRows}</td><td className="td">{j.skippedRows}</td><td className="td">{j.errorRows}</td><td className="td text-xs">{fmtDate(j.createdAt)}</td>
+                    <td className="td"><Badge>{j.status}</Badge></td><td className="td">{j.totalRows}</td><td className="td">{j.importedRows}</td><td className="td">{j.updatedRows}</td><td className="td">{j.skippedRows}{j.options?.excludedExisting ? <div className="text-xs text-slate-500">{j.options.excludedExisting} already in Outvexa</div> : null}</td><td className="td">{j.errorRows}</td><td className="td text-xs">{fmtDate(j.createdAt)}</td>
                   </tr>
                 ))}
               </Table>
