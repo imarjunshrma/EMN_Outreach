@@ -18,9 +18,11 @@ type Evidence = {
   dns?: { status?: string };
   smtp?: { classification?: string; code?: number };
   catchAll?: { status?: string; controlClassification?: string };
+  engine?: string;
 };
 
 export function benchmarkPrediction(result: string, evidence: Evidence): 'EXISTS' | 'ABSENT' | 'INCONCLUSIVE' {
+  if (result === 'VALID' && evidence.engine === 'reacher' && evidence.catchAll?.status === 'NOT_CATCH_ALL') return 'EXISTS';
   if (result === 'VALID' && evidence.smtp?.classification === 'ACCEPTED_BUT_UNCONFIRMED'
     && (evidence.smtp.code === 250 || evidence.smtp.code === 251) && evidence.catchAll?.status === 'NOT_CATCH_ALL'
     && evidence.catchAll.controlClassification === 'USER_UNKNOWN') return 'EXISTS';

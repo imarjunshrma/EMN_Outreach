@@ -15,6 +15,10 @@ export type EmailCheck = {
   risk?: { score: number; level: 'LOW' | 'MEDIUM' | 'HIGH'; meaning: string; signals: string[] };
   datasetVersion?: string;
   limitations: string[];
+  /** Which mailbox checker produced the SMTP evidence. */
+  engine?: 'builtin' | 'reacher';
+  /** Reacher's own answer, kept as evidence when the Reacher engine ran. */
+  reacher?: import('./email-verification-reacher.js').ReacherEvidence;
 };
 
 const FREE_PROVIDERS = new Set(['gmail.com','googlemail.com','outlook.com','hotmail.com','live.com','yahoo.com','icloud.com','me.com','proton.me','protonmail.com','aol.com','gmx.com','mail.com','yandex.com']);

@@ -5,6 +5,8 @@
 #   npm run server:status          are the services running?
 #   npm run server:logs            follow the logs (Ctrl+C to stop)
 #   npm run server:deploy          build and release the code in this folder
+#   npm run server:deploy is also the normal release entry point for the optional Reacher service.
+#   npm run server:reacher-restart|server:reacher-status|server:reacher-logs   (or bash scripts/server.sh reacher-stop)
 #   npm run server:create-admin -- --email you@x.com --name "Your Name" --workspace "Elite Media Networks"
 #   npm run server:reset-password -- --email you@x.com
 #   npm run server:nginx -- outvexa.com you@example.com
@@ -62,6 +64,13 @@ case "${1:-}" in
   deploy)
     need_root "$@"
     exec bash "$SRC_DIR/scripts/deploy.sh"
+    ;;
+  reacher-restart|reacher-stop|reacher-status|reacher-logs)
+    need_root "$@"
+    # shellcheck disable=SC1091
+    [[ -f "$EMN_ROOT/shared/install.conf" ]] && source "$EMN_ROOT/shared/install.conf"
+    export EMN_NODE_BIN="${EMN_NODE_BIN:-$(command -v node)}"
+    exec bash "$EMN_ROOT/current/scripts/reacher-release.sh" "$EMN_ROOT/current" "$SHARED_ENV" "${1#reacher-}"
     ;;
   create-admin|reset-password)
     need_root "$@"
@@ -138,5 +147,5 @@ NGX
     grep -q "^APP_URL=https://$DOMAIN\$" "$SHARED_ENV" 2>/dev/null || log "WARNING: APP_URL in .env is not https://$DOMAIN — fix it, then: npm run server:restart"
     ;;
   *)
-    sed -n '2,13p' "$0"; exit 1 ;;
+    sed -n '2,15p' "$0"; exit 1 ;;
 esac

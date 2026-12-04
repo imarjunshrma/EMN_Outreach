@@ -1,0 +1,36 @@
+name: outvexa-reacher
+services:
+  reacher:
+    image: reacherhq/backend:v0.11.11@sha256:658de20fac2bc49360eb81c2ed365c5bdc9eb3285ff05f366328aeab990eba64
+    platform: linux/amd64
+    container_name: reacher-local
+    restart: unless-stopped
+    stop_grace_period: 30s
+    init: true
+    ports:
+      - "127.0.0.1:${REACHER_PORT:-8080}:8080"
+    environment:
+      RCH__FROM_EMAIL: ${RCH__FROM_EMAIL:?set the controlled sender address}
+      RCH__HELLO_NAME: ${RCH__HELLO_NAME:?set the genuine SMTP hostname}
+      RCH__HEADER_SECRET: ${RCH__HEADER_SECRET:?set an internal API secret}
+      RCH__SMTP_TIMEOUT: ${RCH__SMTP_TIMEOUT:-20}
+      RCH__THROTTLE__MAX_REQUESTS_PER_MINUTE: ${RCH__THROTTLE__MAX_REQUESTS_PER_MINUTE:-6}
+      RCH__WORKER__ENABLE: "false"
+      RUST_LOG: ${REACHER_LOG_LEVEL:-warn}
+    networks: [egress]
+    mem_limit: 1g
+    cpus: 1
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/version"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+networks:
+  egress: {}

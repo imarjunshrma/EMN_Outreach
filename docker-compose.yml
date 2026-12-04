@@ -12,6 +12,7 @@ x-app-env: &app-env
     DATABASE_MIGRATION_URL: postgresql://emn:${POSTGRES_PASSWORD}@postgres:5432/emn
     REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis:6379/0
     STORAGE_ROOT: /var/lib/emn/storage
+    REACHER_URL: http://reacher:8080
 
 services:
   postgres:
@@ -46,7 +47,9 @@ services:
       DATABASE_URL: postgresql://emn:${POSTGRES_PASSWORD}@postgres:5432/emn
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
       STORAGE_ROOT: /var/lib/emn/storage
+      REACHER_URL: http://reacher:8080
     ports: ["127.0.0.1:4000:4000"]
+    networks: [default, reacher-worker]
     volumes: [storage:/var/lib/emn/storage]
     depends_on: { postgres: { condition: service_healthy }, redis: { condition: service_healthy } }
 
@@ -55,9 +58,15 @@ services:
     <<: *app-env
     restart: unless-stopped
     command: ["node", "dist/worker/src/main.js"]
+    networks: [default, reacher-worker]
     stop_grace_period: 90s
     volumes: [storage:/var/lib/emn/storage]
     depends_on: { postgres: { condition: service_healthy }, redis: { condition: service_healthy } }
+
+  reacher:
+    extends:
+      file: deployment/reacher/compose.production.yml
+      service: reacher
 
   web:
     build: { context: ., dockerfile: deployment/docker/Dockerfile.web, args: { EMN_API_INTERNAL_URL: "http://api:4000" } }
@@ -66,3 +75,9 @@ services:
     depends_on: [api]
 
 volumes: { pgdata: {}, redisdata: {}, storage: {} }
+
+
+networks:
+  reacher-worker:
+    internal: true
+  reacher-egress: {}

@@ -51,6 +51,14 @@ const EnvSchema = z.object({
   EMAIL_VERIFY_CSV_CHUNK_SIZE: z.coerce.number().int().min(25).max(500).default(250),
   EMAIL_VERIFY_DNS_CACHE_TTL_SECONDS: z.coerce.number().int().min(0).max(3600).default(300),
   EMAIL_VERIFY_DNS_TIMEOUT_MS: z.coerce.number().int().min(250).max(10000).default(2500),
+  /** Self-hosted Reacher (check-if-email-exists) backend, reached internally, e.g. http://127.0.0.1:8080. Optional. */
+  REACHER_URL: z.string().url().optional(),
+  /** Must equal RCH__HEADER_SECRET in the Reacher container. When unset, RCH__HEADER_SECRET from the same env file is used. */
+  REACHER_SECRET: z.string().min(1).optional(),
+  RCH__HEADER_SECRET: z.string().optional(),
+  REACHER_TIMEOUT_MS: z.coerce.number().int().min(5000).max(180000).default(60000),
+  /** Optional HELO name override sent by Reacher; Reacher's own RCH__HELLO_NAME is used otherwise. */
+  REACHER_HELLO_NAME: z.string().trim().min(1).max(253).optional(),
   EMAIL_VERIFY_SMTP_TIMEOUT_MS: z.coerce.number().int().min(1000).max(15000).default(5000),
   EMAIL_VERIFY_WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(16).default(2),
   EMAIL_VERIFY_PER_DOMAIN_PER_MINUTE: z.coerce.number().int().min(1).max(60).default(5),
@@ -80,4 +88,11 @@ export function config(): AppConfig {
 
 export function setConfigForTests(c: AppConfig) {
   cached = c;
+}
+
+/** Connection settings for the optional self-hosted Reacher verifier, or null when it is not configured. */
+export function reacherClientConfig() {
+  const env = config();
+  if (!env.REACHER_URL) return null;
+  return { url: env.REACHER_URL, secret: env.REACHER_SECRET || env.RCH__HEADER_SECRET?.trim() || undefined, timeoutMs: env.REACHER_TIMEOUT_MS };
 }

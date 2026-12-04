@@ -1,10 +1,11 @@
 import { calculateEmailRisk, inspectEmail, validateEmailSyntax, type EmailCheck } from '../../../integrations/src/email-verification.js';
 import { db, Prisma } from '../core/db.js';
-import { config } from '../core/config.js';
+import { config, reacherClientConfig } from '../core/config.js';
 import { acquireLock, redis } from '../core/redis.js';
 import { rateLimit } from '../core/redis.js';
 import { classifyMailboxEvidence, diagnoseSmtpConnectivity, probeRecipientSmtp, type SmtpResult } from '../../../integrations/src/email-verification-smtp.js';
 import { randomUUID } from 'node:crypto';
+import { checkWithReacher, ReacherServiceError } from '../../../integrations/src/email-verification-reacher.js';
 import { isSuppressed } from './compliance.js';
 import { verificationDictionaries } from './email-verification-datasets.js';
 import { readSettings } from './workspace.js';
@@ -15,6 +16,7 @@ export function verificationRuntimeSettings() {
   const env = config();
   return {
     smtpEnabled: env.EMAIL_VERIFY_SMTP_ENABLED,
+    reacherConfigured: !!env.REACHER_URL,
     catchAllProbeEnabled: env.EMAIL_VERIFY_CATCH_ALL_ENABLED,
     mailFromConfigured: !!env.EMAIL_VERIFY_MAIL_FROM,
     dnsTimeoutMs: env.EMAIL_VERIFY_DNS_TIMEOUT_MS,
@@ -141,7 +143,38 @@ export async function processFirstPartyVerification(workspaceId: string, verific
   const mailFrom = workspaceSettings.verificationSmtpMailFrom || env.EMAIL_VERIFY_MAIL_FROM;
   let controlResult: SmtpResult | undefined;
   let transientFailure = result.dns.status === 'DNS_ERROR';
-  if (result.syntax.valid && result.dns.mx.length && workspaceSettings.verificationSmtpProbeEnabled && env.EMAIL_VERIFY_SMTP_ENABLED && mailFrom) {
+  const useReacher = workspaceSettings.verificationEngine === 'reacher';
+  const reacher = useReacher ? reacherClientConfig() : null;
+  if (reacher && result.syntax.valid && result.dns.mx.length) {
+    // Reacher asks the mail server itself (including its own catch-all check), so the built-in probe is skipped.
+    result.engine = 'reacher';
+    const [domainLimit, globalLimit] = await Promise.all([rateLimit(`email-verify-smtp-domain:${result.domain}`, env.EMAIL_VERIFY_PER_DOMAIN_PER_MINUTE, 60), rateLimit('email-verify-smtp-global', env.EMAIL_VERIFY_GLOBAL_PER_MINUTE, 60)]);
+    if (!domainLimit.allowed || !globalLimit.allowed) throw new Error('SMTP verification rate limit reached; retry scheduled');
+    try {
+      const verdict = await checkWithReacher(result.normalizedEmail, reacher,
+        { fromEmail: mailFrom, helloName: env.REACHER_HELLO_NAME });
+      result.smtp = verdict.smtp;
+      if (verdict.catchAll) result.catchAll = verdict.catchAll;
+      result.primaryStatus = verdict.status;
+      result.reacher = verdict.evidence;
+      transientFailure ||= verdict.transient;
+    } catch (e) {
+      if (!(e instanceof ReacherServiceError)) throw e;
+      // The service failed, not the mailbox: keep the address waiting and retry on the normal schedule.
+      result.smtp = { classification: 'SMTP_UNAVAILABLE', durationMs: 0, reason: `Reacher: ${e.message}` };
+      result.primaryStatus = 'UNKNOWN';
+      transientFailure = true;
+    }
+    result.limitations = [
+      'Checked by the self-hosted Reacher service; VALID means the mail server accepted this mailbox and rejected a random address at the same domain',
+      'SMTP status does not prove deliverability or inbox placement',
+      'No DATA command or email delivery was performed',
+    ];
+  } else if (useReacher && result.syntax.valid && result.dns.mx.length) {
+    result.engine = 'reacher';
+    result.smtp = { classification: 'DISABLED', reason: 'Reacher is selected in workspace settings, but REACHER_URL is not set on the server' };
+  } else if (result.syntax.valid && result.dns.mx.length && workspaceSettings.verificationSmtpProbeEnabled && env.EMAIL_VERIFY_SMTP_ENABLED && mailFrom) {
+    result.engine = 'builtin';
     const release = await acquireLock(`email-verify-domain:${result.domain}`, 300_000, { renewEveryMs: 30_000 });
     if (!release) throw new Error('SMTP domain cooldown is active; retry later');
     try {

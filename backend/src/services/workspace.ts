@@ -27,6 +27,8 @@ export const WorkspaceSettingsSchema = z.object({
   verifierProvider: z.enum(['none', 'millionverifier']).default('none'),
   /** Campaign verification is strict by default. First-party checks never equate UNKNOWN with VALID. */
   emailVerificationMode: z.enum(['custom', 'external', 'disabled']).default('custom'),
+  /** Which mailbox checker the Outvexa engine (mode 'custom') uses: the built-in SMTP probe or a self-hosted Reacher service. */
+  verificationEngine: z.enum(['builtin', 'reacher']).default('builtin'),
   verificationFreshnessDays: z.number().int().min(1).max(365).default(90),
   verificationUnknownPolicy: z.enum(['hold', 'allow']).default('hold'),
   verificationDisposablePolicy: z.enum(['block', 'allow']).default('block'),

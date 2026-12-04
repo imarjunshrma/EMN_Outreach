@@ -1,0 +1,65 @@
+name: outvexa-reacher-production
+services:
+  reacher:
+    image: reacherhq/backend:v0.11.11@sha256:658de20fac2bc49360eb81c2ed365c5bdc9eb3285ff05f366328aeab990eba64
+    platform: linux/amd64
+    restart: unless-stopped
+    stop_grace_period: 30s
+    init: true
+    profiles: [reacher]
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        case "$${RCH__FROM_EMAIL}" in
+          ?*@?*.?*) ;;
+          *) echo 'Set RCH__FROM_EMAIL to an address on a domain you control (no email is sent from it)' >&2; exit 1 ;;
+        esac
+        case "$${RCH__HELLO_NAME}" in
+          localhost|localhost.*|*.localhost|'') echo 'Set the confirmed production SMTP hostname' >&2; exit 1 ;;
+          *.*) ;;
+          *) echo 'Set a fully qualified production SMTP hostname' >&2; exit 1 ;;
+        esac
+        test -n "$${RCH__HEADER_SECRET}" || { echo 'Set the internal Reacher API secret' >&2; exit 1; }
+        # Reacher fails to start on an empty proxy setting, so drop the proxy variables unless a host is set.
+        [ -n "$${RCH__PROXY__HOST}" ] || unset RCH__PROXY__HOST RCH__PROXY__PORT RCH__PROXY__USERNAME RCH__PROXY__PASSWORD
+        [ -n "$${RCH__PROXY__USERNAME:-}" ] || unset RCH__PROXY__USERNAME RCH__PROXY__PASSWORD
+        exec ./docker.sh
+    environment:
+      RCH__FROM_EMAIL: ${RCH__FROM_EMAIL:-}
+      RCH__HELLO_NAME: ${RCH__HELLO_NAME:-}
+      RCH__HEADER_SECRET: ${RCH__HEADER_SECRET:-}
+      RCH__SMTP_TIMEOUT: ${RCH__SMTP_TIMEOUT:-20}
+      RCH__THROTTLE__MAX_REQUESTS_PER_MINUTE: ${RCH__THROTTLE__MAX_REQUESTS_PER_MINUTE:-6}
+      RCH__WORKER__ENABLE: "false"
+      # Optional SOCKS5 proxy for when the server cannot open outbound port 25 or its IP is blocklisted.
+      RCH__PROXY__HOST: ${RCH__PROXY__HOST:-}
+      RCH__PROXY__PORT: ${RCH__PROXY__PORT:-}
+      RCH__PROXY__USERNAME: ${RCH__PROXY__USERNAME:-}
+      RCH__PROXY__PASSWORD: ${RCH__PROXY__PASSWORD:-}
+      RUST_LOG: ${REACHER_LOG_LEVEL:-warn}
+    # Loopback only: the native API and worker call http://127.0.0.1:${REACHER_PORT:-8080}; nothing outside the server can.
+    ports:
+      - "127.0.0.1:${REACHER_PORT:-8080}:8080"
+    networks:
+      reacher-egress:
+        gw_priority: 1
+      reacher-worker: {}
+    mem_limit: 1g
+    cpus: 1
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/version"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+networks:
+  reacher-egress: {}
+  reacher-worker:
+    internal: true

@@ -10,7 +10,7 @@ import { enqueue, QUEUES } from '../core/queues.js';
 import { db } from '../core/db.js';
 import { AppError, NotFound } from '../core/errors.js';
 import * as firstParty from '../services/first-party-verification.js';
-import { config } from '../core/config.js';
+import { config, reacherClientConfig } from '../core/config.js';
 import { redis } from '../core/redis.js';
 import { queue } from '../core/queues.js';
 import { validateEmailSyntax } from '../../../integrations/src/email-verification.js';
@@ -22,6 +22,7 @@ import { putTracked, deleteTracked } from '../services/storage-accounting.js';
 import { audit } from '../core/audit.js';
 import { readSettings } from '../services/workspace.js';
 import { getSecret } from '../services/integrations.js';
+import { reacherStatus } from '../../../integrations/src/email-verification-reacher.js';
 
 function verificationView<T extends { details: unknown; rawResult?: string | null }>(row: T, role: Role) {
   if (hasRole(role, 'ADMIN') || !row.details || typeof row.details !== 'object') return row;
@@ -330,9 +331,10 @@ route({ method: 'post', path: '/w/:workspaceId/email-verification/infrastructure
   body: z.object({ kind: z.enum(['full', 'connectivity']).default('full') }).default({ kind: 'full' }),
   handler: async (c) => {
     const slot = Math.floor(Date.now() / 30_000);
-    const job = await enqueue(QUEUES.verify, 'verify.infrastructure', { workspaceId: c.workspaceId, kind: c.body.kind }, { jobId: `infra-manual-${c.workspaceId}-${c.body.kind}-${slot}` });
-    await audit(c.workspaceId, c.actor, 'verification.infrastructure_queued', { type: 'verifier_health_job', id: job.id }, { kind: c.body.kind });
-    return { jobId: job.id };
+    const jobId = `infra-manual-${c.workspaceId}-${c.body.kind}-${slot}`;
+    await enqueue(QUEUES.verify, 'verify.infrastructure', { workspaceId: c.workspaceId, kind: c.body.kind }, { jobId });
+    await audit(c.workspaceId, c.actor, 'verification.infrastructure_queued', { type: 'verifier_health_job', id: jobId }, { kind: c.body.kind });
+    return { jobId };
   },
 });
 
@@ -358,6 +360,15 @@ route({ method: 'get', path: '/w/:workspaceId/email-verification/:id/attempts', 
     orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     skip: (c.query.page - 1) * c.query.pageSize, take: c.query.pageSize,
   });
+} });
+
+route({ method: 'get', path: '/w/:workspaceId/email-verification/reacher', tag: 'Enrichment', summary: 'Check whether the self-hosted Reacher verifier is configured and answering', auth: 'workspace', role: 'MEMBER', rateLimit: { limit: 20, windowSec: 60, key: 'workspace' }, handler: async (c) => {
+  const reacher = reacherClientConfig();
+  const workspace = await db().workspace.findFirst({ where: { id: c.workspaceId }, select: { settings: true } });
+  const selected = readSettings(workspace?.settings).verificationEngine === 'reacher';
+  if (!reacher) return { configured: false, selected, reachable: false, error: 'REACHER_URL is not set in the server environment' };
+  const status = await reacherStatus(reacher);
+  return { configured: true, selected, secretConfigured: !!reacher.secret, ...status };
 } });
 
 route({ method: 'post', path: '/w/:workspaceId/email-verification/diagnostics', tag: 'Enrichment', summary: 'Queue a worker-side port 25 and STARTTLS check without sending email', auth: 'workspace', role: 'ADMIN', status: 200, rateLimit: { limit: 1, windowSec: 3600, key: 'workspace' }, handler: async (c) => {

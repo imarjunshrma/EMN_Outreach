@@ -52,7 +52,7 @@ rollback() {
 
 log "Copying source to $RELEASE"
 install -d -o emn -g emn "$RELEASE"
-rsync -a --delete --exclude node_modules --exclude .next --exclude dist --exclude .env --exclude storage \
+rsync -a --delete --exclude node_modules --exclude .next --exclude dist --exclude .env --exclude .env.reacher --exclude storage \
   --exclude 'backend/src/generated' --exclude '*.tsbuildinfo' --exclude .ai-subscriptions "$SRC_DIR/" "$RELEASE/"
 chown -R emn:emn "$RELEASE"
 ln -sfn "$ENV_FILE" "$RELEASE/.env"
@@ -81,6 +81,15 @@ if ! bash "$RELEASE/scripts/healthcheck.sh"; then
   log "Health check failed"
   rollback
   die "deploy failed; see /var/log/emn/*.log"
+fi
+
+if ! EMN_NODE_BIN="$NODE_BIN" bash "$RELEASE/scripts/reacher-release.sh" "$RELEASE" "$ENV_FILE" reconcile; then
+  log "Reacher reconciliation failed; Outvexa remains on the healthy release"
+  if [[ -n "$PREVIOUS" && -f "$PREVIOUS/scripts/reacher-release.sh" ]]; then
+    EMN_NODE_BIN="$NODE_BIN" bash "$PREVIOUS/scripts/reacher-release.sh" "$PREVIOUS" "$ENV_FILE" reconcile || log "Previous Reacher configuration also failed"
+  else
+    EMN_NODE_BIN="$NODE_BIN" bash "$RELEASE/scripts/reacher-release.sh" "$RELEASE" "$ENV_FILE" stop || log "Could not stop the new Reacher service"
+  fi
 fi
 
 log "Pruning old releases (keeping $KEEP_RELEASES)"

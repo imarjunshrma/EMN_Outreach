@@ -6,6 +6,24 @@ import { useWs, useWsMutation, useWsQuery } from '@/lib/hooks';
 import { Button, Card, Field, Input, Notice, PageHeader, QueryView, Select } from '@/components/ui';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
+const verifierChoice = (s: any) => s.emailVerificationMode === 'custom' ? (s.verificationEngine === 'reacher' ? 'reacher' : 'builtin') : s.emailVerificationMode;
+const verifierSettings = (choice: string) => choice === 'builtin' || choice === 'reacher'
+  ? { emailVerificationMode: 'custom', verificationEngine: choice }
+  : { emailVerificationMode: choice };
+
+function ReacherStatus() {
+  const q = useWsQuery<any>('/email-verification/reacher');
+  const r = q.data;
+  return <div className="mt-2">
+    {q.isLoading ? <p className="text-xs text-slate-500">Checking the Reacher service…</p>
+      : !r ? <Notice kind="warning">Could not check the Reacher service.</Notice>
+      : r.reachable ? <Notice kind="success">Reacher is answering{r.version ? ` (version ${r.version})` : ''}. Mailbox checks for this workspace go through it.{r.secretConfigured ? '' : ' REACHER_SECRET is not set: set it on the server and as RCH__HEADER_SECRET in the container.'}</Notice>
+      : <Notice kind="warning">{r.configured ? `Reacher is not answering: ${r.error}.` : 'Reacher is not set up on the server (REACHER_URL is empty).'} Until it answers, checks wait and retry, and prospects stay out of campaigns. Start it on the server with <code>sudo npm run server:reacher-restart</code>.</Notice>}
+    <p className="mt-2 text-xs text-slate-500">Reacher needs outbound port 25 from the server (or a SOCKS5 proxy) and an IP with reverse DNS, like the built-in probe. The sender address below is used for its checks when set; no email is sent.</p>
+    <Button variant="secondary" className="mt-2" onClick={() => q.refetch()}>Check again</Button>
+  </div>;
+}
+
 export default function EmailVerificationSettings() {
   const ws = useWs();
   const q = useWsQuery<any>('');
@@ -18,7 +36,8 @@ export default function EmailVerificationSettings() {
     <div className="mb-4"><Notice kind="warning">Campaigns hold unknown and risky addresses. The first-party engine cannot confirm that a specific mailbox exists from DNS alone. SMTP probing is disabled unless both this setting and the server environment allow it.</Notice></div>
     <div className="grid gap-4 lg:grid-cols-2">
       <Card title="Automatic verification">
-        <Field label="Provider mode" hint="Custom uses only the Outvexa first-party engine. External uses the selected provider configured in Integrations. Disabled performs no automatic lookup; prospects still need a current eligible result to enter a campaign."><Select value={s.emailVerificationMode} onChange={(e) => set('emailVerificationMode', e.target.value)} options={[{ value: 'custom', label: 'Custom Verification (Outvexa Engine)' }, { value: 'external', label: 'External configured provider' }, { value: 'disabled', label: 'Disable automatic verification' }]} /></Field>
+        <Field label="Verifier" hint="Built-in uses Outvexa's own checks (syntax, DNS, risk and the optional SMTP probe below). Reacher uses your self-hosted Reacher service for the mailbox check. Paid provider uses the provider configured in Integrations. Off performs no automatic lookup; prospects still need a current eligible result to enter a campaign."><Select value={verifierChoice(s)} onChange={(e) => setS({ ...s, ...verifierSettings(e.target.value) })} options={[{ value: 'builtin', label: 'Built-in Outvexa engine' }, { value: 'reacher', label: 'Reacher (self-hosted)' }, { value: 'external', label: 'Paid provider (Integrations)' }, { value: 'disabled', label: 'Off' }]} /></Field>
+        {verifierChoice(s) === 'reacher' && <ReacherStatus />}
         <Field label="Verification result freshness (days)"><Input type="number" min={1} max={365} value={s.verificationFreshnessDays} onChange={(e) => set('verificationFreshnessDays', Number(e.target.value))} /></Field>
         <Field label="External provider"><Select value={s.verifierProvider} onChange={(e) => set('verifierProvider', e.target.value)} options={[{ value: 'none', label: 'None configured' }, { value: 'millionverifier', label: 'MillionVerifier' }]} /></Field>
         {s.emailVerificationMode === 'external' && <div className="mt-2"><Notice kind="warning">External mode uses only configured provider credentials and the selected verifier waterfall. Configure providers under <Link className="underline" href={`/w/${ws}/settings/integrations`}>Integrations</Link> and <Link className="underline" href={`/w/${ws}/settings/policies`}>Security & AI policies</Link>. If no verifier credential is available, prospects remain held.</Notice></div>}
