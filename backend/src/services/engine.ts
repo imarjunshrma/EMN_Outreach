@@ -14,7 +14,7 @@ import { logger } from '../core/logger.js';
 import { ProviderError } from '../../../integrations/src/http.js';
 import { OUTBOUND_HEADER, type OutgoingMessage } from '../../../integrations/src/email/types.js';
 import { renderTemplate, lintTemplate, bodyContentProblem } from '../../../shared/src/template.js';
-import { DEFAULT_WINDOW, SendingWindowSchema, computeNextStepAt, isInWindow, isIanaTimezone, isValidZone, nextWindowStart, startOfDayIn, startOfNextDayIn, type SendingWindow } from '../../../shared/src/schedule.js';
+import { DEFAULT_WINDOW, SendingWindowSchema, computeNextStepAt, isInWindow, isIanaTimezone, isValidZone, nextWindowStart, spreadInWindow, startOfDayIn, startOfNextDayIn, type SendingWindow } from '../../../shared/src/schedule.js';
 import { addSuppression, canContact } from './compliance.js';
 import { getAuth, markNeedsReauth } from './accounts.js';
 import { readSettings, unsubscribeToken } from './workspace.js';
@@ -962,7 +962,7 @@ async function enrollNew(c: FullCampaign, now: Date, uploadedIds?: string[], res
       // Fixed sender per prospect: least-loaded connected mailbox at enrollment time, never changed afterwards.
       const accountId = [...load.entries()].sort((a, b) => a[1] - b[1])[0][0];
       try {
-        await db().sequenceEnrollment.create({ data: { workspaceId: c.workspaceId, campaignId: c.id, leadId: lead.id, emailAccountId: accountId, variantSeed: variantSeedFor(c.id, lead.id), nextActionAt: nextWindowStart(now, windowOf(c), recipientZone(c, lead)) } });
+        await db().sequenceEnrollment.create({ data: { workspaceId: c.workspaceId, campaignId: c.id, leadId: lead.id, emailAccountId: accountId, variantSeed: variantSeedFor(c.id, lead.id), nextActionAt: windowOf(c).spreadNewLeads === false ? nextWindowStart(now, windowOf(c), recipientZone(c, lead)) : spreadInWindow(now, windowOf(c), recipientZone(c, lead), enrolledToday + created, Math.max(1, c.dailyNewLeadLimit), Number.parseInt(sha256(`spread:${c.id}:${lead.id}`).slice(0, 8), 16) / 0x100000000) } });
         load.set(accountId, (load.get(accountId) ?? 0) + 1);
         capacity--; created++;
       } catch (e) {

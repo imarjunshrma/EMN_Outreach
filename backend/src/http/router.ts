@@ -1,3 +1,4 @@
+import { CHATGPT_SCOPE, chatgptAllows } from '../mcp/chatgpt-policy.js';
 import type { Express, Request, Response } from 'express';
 import { z, type ZodType } from 'zod';
 import { hasRole, type Role } from '../../../shared/src/permissions.js';
@@ -48,7 +49,7 @@ export interface RouteDef<B = unknown, Q = unknown> {
   allowWhenInactive?: boolean;
   /** Platform routes only: reachable by staff who have not turned on 2FA yet (so the console can tell them to). */
   allowWithoutMfa?: boolean;
-  /** Personal AI subscriptions: only the configured owner account (AI_SUBSCRIPTION_OWNER_EMAILS). Everyone else gets 404; API keys never. */
+  /** Personal AI subscriptions: only users who pass the subscription access check. */
   aiOwnerOnly?: boolean;
   body?: ZodType<B>;
   query?: ZodType<Q>;
@@ -102,6 +103,8 @@ export function mountRoutes(app: Express) {
       try {
         const auth = res.locals.auth as { userId: string | null; sessionId: string | null; apiKeyWorkspaceId: string | null; apiKeyRole: Role | null; impersonatorId?: string | null } | undefined;
         const impersonatorId = auth?.impersonatorId ?? null;
+        const scopes = (res.locals.auth as { apiKeyScopes?: string[] } | undefined)?.apiKeyScopes;
+        const chatgpt = scopes?.includes(CHATGPT_SCOPE);
         const requestId = String(res.locals.requestId ?? '');
         const ctx = {
           req, res, params: req.params as Record<string, string>, requestId,
@@ -164,9 +167,13 @@ export function mountRoutes(app: Express) {
             if (mutating) throw new AppError('FORBIDDEN', 'Support access is read-only', 403);
             await platformAudit({ actorUserId: auth?.userId ?? null, action: 'support.read', organizationId: membership.organizationId, targetType: 'route', targetId: `${def.method.toUpperCase()} ${req.path}`.slice(0, 300), metadata: { grantId: membership.supportGrantId }, ip: req.ip });
           }
-          const scopes = (res.locals.auth as { apiKeyScopes?: string[] } | undefined)?.apiKeyScopes;
           if (auth?.apiKeyWorkspaceId) await (await import('../services/billing.js')).countApiCall(wsId, requestId);
-          if (scopes?.length && !scopeAllows(scopes, def)) throw new AppError('FORBIDDEN', `This API key lacks the scope ${scopeOf(def)}`, 403);
+          if (chatgpt) {
+            if (!chatgptAllows(def)) throw Forbidden('This operation is unavailable to the ChatGPT connection');
+            if (def.method === 'post' && def.path === '/w/:workspaceId/notification-channels' && req.body?.type !== 'EMAIL') {
+              throw Forbidden('Create credential-based notification channels in Outvexa settings');
+            }
+          } else if (scopes?.length && !scopeAllows(scopes, def)) throw new AppError('FORBIDDEN', `This API key lacks the scope ${scopeOf(def)}`, 403);
         }
 
         if (def.auth === 'org') {
@@ -192,7 +199,7 @@ export function mountRoutes(app: Express) {
         }
 
         if (def.aiOwnerOnly) {
-          if (!auth?.userId || auth.apiKeyWorkspaceId || viaSupport) throw new AppError('NOT_FOUND', 'Not found', 404);
+          if (!auth?.userId || (auth.apiKeyWorkspaceId && !(chatgpt && chatgptAllows(def))) || viaSupport) throw new AppError('NOT_FOUND', 'Not found', 404);
           const { isAiSubscriptionOwner } = await import('../services/ai-subscriptions.js');
           if (!(await isAiSubscriptionOwner(auth.userId))) throw new AppError('NOT_FOUND', 'Not found', 404);
         }

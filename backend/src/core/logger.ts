@@ -1,7 +1,7 @@
 import pino from 'pino';
 
 export const REDACT_PATHS = [
-  'req.headers.authorization', 'req.headers.cookie', 'req.headers["x-csrf-token"]', 'res.headers["set-cookie"]',
+  'req.headers.authorization', 'req.headers["x-outvexa-mcp-internal"]', 'req.headers.cookie', 'req.headers["x-csrf-token"]', 'res.headers["set-cookie"]',
   '*.password', '*.passwordHash', '*.apiKey', '*.accessToken', '*.refreshToken', '*.token', '*.secret',
   '*.encryptedApiKey', '*.encryptedAccessToken', '*.encryptedRefreshToken', '*.encryptedPassword', '*.encryptedConfig',
 ];

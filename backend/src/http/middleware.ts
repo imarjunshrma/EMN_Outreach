@@ -1,3 +1,4 @@
+import { CHATGPT_INTERNAL_HEADER, CHATGPT_MCP_PATH, CHATGPT_SCOPE, chatgptInternalToken } from '../mcp/chatgpt-policy.js';
 import type { NextFunction, Request, Response } from 'express';
 import { randomUUID } from 'node:crypto';
 import { db } from '../core/db.js';
@@ -57,6 +58,10 @@ export function authenticate(appUrl: string) {
         const key = prefix ? await db().apiKey.findUnique({ where: { prefix } }) : null;
         if (!key || !secret || key.revokedAt || (key.expiresAt && key.expiresAt < new Date()) || !safeEqual(key.keyHash, sha256(secret))) {
           throw new AppError('UNAUTHENTICATED', 'Invalid API key', 401);
+        }
+        if (key.scopes.includes(CHATGPT_SCOPE) && req.path !== CHATGPT_MCP_PATH
+          && (!req.path.startsWith('/api/v1/w/') || req.get(CHATGPT_INTERNAL_HEADER) !== chatgptInternalToken)) {
+          throw new AppError('FORBIDDEN', 'Use the ChatGPT MCP endpoint for this connection', 403);
         }
         res.locals.auth = { userId: key.createdById, sessionId: null, apiKeyWorkspaceId: key.workspaceId, apiKeyRole: key.role as Role, apiKeyScopes: key.scopes };
         res.locals.resolveMembership = async (wsId: string) => {

@@ -22,8 +22,11 @@ import { routes, type RouteDef } from '../http/router.js';
 import { rateLimit } from '../core/redis.js';
 import { logger } from '../core/logger.js';
 
+import { CHATGPT_INTERNAL_HEADER, CHATGPT_MCP_PATH, CHATGPT_SCOPE, chatgptAllows, chatgptInternalToken, redactChatgptCredentials } from './chatgpt-policy.js';
+
 export const MCP_PATH = '/api/v1/mcp';
 const SUPPORTED_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
+const CHATGPT_INSTRUCTIONS = `Use the tools to operate the Outvexa workspace authorized during sign-in. Start with list_campaigns, get_dashboard or get_performance_report. Use list_api_operations, describe_api_operation and call_api for other workspace operations, and list_uploads, upload_file and download_file for files. Handle provider and mailbox credentials in Outvexa settings. For tools that require confirm: true, first explain the specific effect and wait for the person's explicit approval. Estimate AI generation costs first when an estimate is available.`;
 const LATEST_VERSION = '2025-06-18';
 const MAX_RESULT_CHARS = 60_000;
 
@@ -38,7 +41,7 @@ Rules:
 
 // ---------------------------------------------------------------- route catalogue
 
-type Gate = 'send' | 'delete' | 'approve';
+type Gate = 'send' | 'delete' | 'approve' | 'disconnect';
 
 /** Routes that can never be reached through MCP (credentials, administration, money). Matched on the route template. */
 const BLOCKED_TAGS = new Set(['API keys', 'Team', 'Webhooks', 'Integrations', 'Billing', 'Platform', 'AI subscriptions', 'Auth', 'Account', 'Organizations', 'Data providers']);
@@ -76,13 +79,15 @@ function routeFor(method: string, template: string) {
 }
 
 /** Workspace routes reachable through MCP: workspace auth, JSON in and out, not blocked. */
-export function mcpRoutes() {
+export function mcpRoutes(chatgpt = false) {
+  if (chatgpt) return routes.filter((r) => chatgptAllows(r) && !r.raw && !r.prepare && !multipartRoute(r));
   return routes.filter((r) => r.auth === 'workspace' && r.path.startsWith('/w/:workspaceId') && !r.raw && !r.prepare && !r.aiOwnerOnly
     && !BLOCKED_TAGS.has(r.tag) && !BLOCKED_ROUTES.has(key(r.method, r.path)));
 }
 
 /** File downloads (sample sheets, CSV exports): raw GET workspace routes that are not blocked. */
-export function downloadRoutes() {
+export function downloadRoutes(chatgpt = false) {
+  if (chatgpt) return routes.filter((r) => chatgptAllows(r) && r.method === 'get' && r.raw);
   return routes.filter((r) => r.auth === 'workspace' && r.method === 'get' && r.raw && r.path.startsWith('/w/:workspaceId') && !r.aiOwnerOnly
     && !BLOCKED_TAGS.has(r.tag) && !BLOCKED_ROUTES.has(key(r.method, r.path)));
 }
@@ -108,11 +113,11 @@ function jsonSchemaOf(schema: z.ZodType | undefined) {
 const pathParams = (template: string) => [...template.matchAll(/:([A-Za-z]+)/g)].map((m) => m[1]).filter((p) => p !== 'workspaceId');
 
 /** Match a workspace-relative concrete path ("/campaigns/abc") to a route template. */
-export function matchRoute(method: string, relPath: string, allowFiles = false) {
+export function matchRoute(method: string, relPath: string, allowFiles = false, chatgpt = false) {
   const clean = `/${relPath.replace(/^\/+/, '').replace(/\?.*$/, '').replace(/\/+$/, '')}`;
   const parts = clean.split('/').filter(Boolean);
   // Literal segments beat parameters (".../import/template" before ".../:id").
-  const candidates = (allowFiles ? downloadRoutes() : mcpRoutes()).filter((r) => r.method === method.toLowerCase()).map((r) => ({ r, tpl: r.path.replace(/^\/w\/:workspaceId/, '').split('/').filter(Boolean) }))
+  const candidates = (allowFiles ? downloadRoutes(chatgpt) : mcpRoutes(chatgpt)).filter((r) => r.method === method.toLowerCase()).map((r) => ({ r, tpl: r.path.replace(/^\/w\/:workspaceId/, '').split('/').filter(Boolean) }))
     .filter(({ tpl }) => tpl.length === parts.length && tpl.every((seg, i) => seg.startsWith(':') || seg === parts[i]))
     .sort((a, b) => b.tpl.filter((s) => !s.startsWith(':')).length - a.tpl.filter((s) => !s.startsWith(':')).length);
   const hit = candidates[0];
@@ -135,7 +140,7 @@ function loopbackBase(app: Express) {
   return loopback;
 }
 
-type Caller = { app: Express; authorization: string; workspaceId: string; clientIp: string };
+type Caller = { app: Express; authorization: string; workspaceId: string; clientIp: string; chatgpt?: boolean };
 
 async function callApi(c: Caller, method: string, relPath: string, opts: { query?: Record<string, unknown>; body?: unknown; form?: FormData; binary?: boolean } = {}) {
   const url = new URL(`${await loopbackBase(c.app)}/api/v1/w/${c.workspaceId}${relPath}`);
@@ -144,14 +149,23 @@ async function callApi(c: Caller, method: string, relPath: string, opts: { query
     url.searchParams.set(k, Array.isArray(v) ? v.join(',') : typeof v === 'object' ? JSON.stringify(v) : String(v));
   }
   const headers: Record<string, string> = { authorization: c.authorization, 'x-forwarded-for': c.clientIp, 'user-agent': 'outvexa-mcp' };
+  if (c.chatgpt) headers[CHATGPT_INTERNAL_HEADER] = chatgptInternalToken;
   let body: string | FormData | undefined;
   if (opts.form) body = opts.form;
-  else if (method.toLowerCase() !== 'get' && opts.body !== undefined) { headers['content-type'] = 'application/json'; body = JSON.stringify(opts.body); }
+  else if (method.toLowerCase() !== 'get' && opts.body !== undefined) { headers['content-type'] = 'application/json'; body = JSON.stringify(c.chatgpt ? redactChatgptCredentials(opts.body, false, false) : opts.body); }
   const res = await fetch(url, { method: method.toUpperCase(), headers, body, redirect: 'manual' });
   if (opts.binary) return { status: res.status, data: null as unknown, bytes: new Uint8Array(await res.arrayBuffer()), contentType: res.headers.get('content-type') };
   const text = await res.text();
   let data: unknown = text;
   try { data = text ? JSON.parse(text) : null; } catch { /* keep text */ }
+  if (c.chatgpt) {
+    if (res.status >= 400) {
+      const code = (data as { error?: { code?: string } } | null)?.error?.code;
+      data = { error: { code, message: 'Check the operation inputs, the workspace role and the current record state.' } };
+    } else {
+      data = redactChatgptCredentials(data, relPath === '/webhooks');
+    }
+  }
   return { status: res.status, data, bytes: undefined as Uint8Array | undefined, contentType: res.headers.get('content-type') };
 }
 
@@ -178,7 +192,11 @@ function apiResult(r: { status: number; data: unknown }) {
   return text(r.data ?? { ok: true });
 }
 
-function confirmNotice(gate: Gate, effect: string, def: RouteDef, relPath: string) {
+function confirmNotice(gate: Gate, effect: string, def: RouteDef, relPath: string, chatgpt = false) {
+  if (chatgpt && gate === 'delete' && def.path === '/w/:workspaceId/email-accounts/:id') {
+    gate = 'disconnect';
+    effect = 'disconnect this mailbox from Outvexa and pause its active sequence enrollments';
+  }
   return text(`Not done yet: confirmation needed. This would ${effect} (${def.method.toUpperCase()} ${relPath}).\n`
     + `${gate === 'delete' ? 'Deleting cannot be undone. ' : ''}Tell the person exactly what will happen and ask them. Only if they clearly say yes, call this again with the same arguments plus confirm: true.`);
 }
@@ -211,24 +229,29 @@ function routeTool(name: string, title: string, method: RouteDef['method'], temp
         if (!/^[A-Za-z0-9._~@:-]{1,200}$/.test(v)) return text(`Missing or invalid "${p}".`, true);
         rel = rel.replace(`:${p}`, encodeURIComponent(v));
       }
-      if (gate && args.confirm !== true) return confirmNotice(gate, effectOf(def), def, rel);
+      if (gate && args.confirm !== true) return confirmNotice(gate, effectOf(def), def, rel, c.chatgpt);
       return apiResult(await callApi(c, def.method, rel, { query: args.query as Record<string, unknown> | undefined, body: args.body }));
     },
   };
 }
 
-function genericTools(): Tool[] {
+function genericTools(chatgpt: boolean): Tool[] {
   return [
     {
       name: 'list_api_operations', title: 'List Outvexa API operations',
       description: 'Search every workspace operation available through this connector (method, path, summary, minimum role). Use it to find an operation that has no dedicated tool, then describe_api_operation and call_api.',
-      inputSchema: { type: 'object', properties: { search: { type: 'string', description: 'Words to match in the path, tag or summary' } }, additionalProperties: false },
+      inputSchema: { type: 'object', properties: { search: { type: 'string', description: 'Words to match in the path, tag or summary' }, ...(chatgpt ? { offset: { type: 'integer', minimum: 0, description: 'Offset from the previous page’s nextOffset' } } : {}) }, additionalProperties: false },
       annotations: { readOnlyHint: true, idempotentHint: true },
       run: async (args) => {
         const words = String(args.search ?? '').toLowerCase().split(/\s+/).filter(Boolean);
-        const list = mcpRoutes().filter((r) => words.every((w) => `${r.path} ${r.tag} ${r.summary}`.toLowerCase().includes(w)))
-          .map((r) => ({ method: r.method.toUpperCase(), path: r.path.replace('/w/:workspaceId', '') || '/', tag: r.tag, summary: r.summary, role: r.role ?? 'VIEWER', needsConfirm: !!gateOf(r) }));
-        return text({ count: list.length, operations: list.slice(0, 150) });
+        const jsonRoutes = mcpRoutes(chatgpt);
+        const catalog = chatgpt ? [...jsonRoutes, ...downloadRoutes(true)] : jsonRoutes;
+        const list = catalog.filter((r) => words.every((w) => `${r.path} ${r.tag} ${r.summary}`.toLowerCase().includes(w)))
+          .map((r) => ({ method: r.method.toUpperCase(), path: r.path.replace('/w/:workspaceId', '') || '/', tag: r.tag, summary: r.summary, role: r.role ?? 'VIEWER', needsConfirm: !!gateOf(r), ...(chatgpt ? { tool: r.raw ? 'download_file' : 'call_api' } : {}) }));
+        if (!chatgpt) return text({ count: list.length, operations: list.slice(0, 150) });
+        const offset = typeof args.offset === 'number' && Number.isSafeInteger(args.offset) ? Math.max(args.offset, 0) : 0;
+        const end = offset + 75;
+        return text({ count: list.length, operations: list.slice(offset, end), nextOffset: end < list.length ? end : null });
       },
     },
     {
@@ -238,8 +261,8 @@ function genericTools(): Tool[] {
       annotations: { readOnlyHint: true, idempotentHint: true },
       run: async (args) => {
         const def = routeFor(String(args.method), `/w/:workspaceId${String(args.path).replace(/\/+$/, '')}`);
-        if (!def || !mcpRoutes().includes(def)) return text('No such operation is available through this connector. Use list_api_operations.', true);
-        return text({ method: def.method.toUpperCase(), path: def.path.replace('/w/:workspaceId', ''), summary: def.summary, role: def.role ?? 'VIEWER', needsConfirm: !!gateOf(def), query: jsonSchemaOf(def.query) ?? null, body: jsonSchemaOf(def.body) ?? null });
+        if (!def || !(mcpRoutes(chatgpt).includes(def) || (chatgpt && downloadRoutes(true).includes(def)))) return text('No such operation is available through this connector. Use list_api_operations.', true);
+        return text({ method: def.method.toUpperCase(), path: def.path.replace('/w/:workspaceId', '') || (chatgpt ? '/' : ''), summary: def.summary, role: def.role ?? 'VIEWER', needsConfirm: !!gateOf(def), query: jsonSchemaOf(def.query) ?? null, body: jsonSchemaOf(def.body) ?? null, ...(chatgpt ? { tool: def.raw ? 'download_file' : 'call_api' } : {}) });
       },
     },
     {
@@ -252,10 +275,10 @@ function genericTools(): Tool[] {
       }, required: ['method', 'path'], additionalProperties: false },
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
       run: async (args, c) => {
-        const hit = matchRoute(String(args.method), String(args.path ?? ''));
+        const hit = matchRoute(String(args.method), String(args.path ?? ''), false, chatgpt);
         if (!hit) return text('That operation is not available through this connector (unknown, blocked for safety, or a file upload/download). Use list_api_operations.', true);
         const gate = gateOf(hit.def);
-        if (gate && args.confirm !== true) return confirmNotice(gate, effectOf(hit.def), hit.def, hit.path);
+        if (gate && args.confirm !== true) return confirmNotice(gate, effectOf(hit.def), hit.def, hit.path, c.chatgpt);
         return apiResult(await callApi(c, hit.def.method, hit.path, { query: args.query as Record<string, unknown> | undefined, body: args.body }));
       },
     },
@@ -294,20 +317,28 @@ const UPLOADS: Array<{ path: string; field: 'file' | 'files'; title: string; fie
 
 const MIME: Record<string, string> = { csv: 'text/csv', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', txt: 'text/plain', md: 'text/markdown', json: 'application/json', html: 'text/html', pdf: 'application/pdf', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' };
 
-function fileTools(): Tool[] {
+function multipartRoute(route: RouteDef) {
+  return route.method === 'post' && UPLOADS.some((upload) => route.path === '/w/:workspaceId' + upload.path);
+}
+
+function fileTools(chatgpt: boolean): Tool[] {
+  const uploads = chatgpt ? UPLOADS.filter((u) => {
+    const route = routeFor('post', '/w/:workspaceId' + u.path);
+    return route && chatgptAllows(route);
+  }) : UPLOADS;
   return [
     {
       name: 'list_uploads', title: 'Where files can be uploaded',
       description: 'List every Outvexa upload that upload_file can send a file to, with the extra fields each one takes.',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
       annotations: { readOnlyHint: true, idempotentHint: true },
-      run: async () => text(UPLOADS.map((u) => ({ path: u.path, what: u.title, fields: u.fields ?? null, needsConfirm: !!u.confirm }))),
+      run: async () => text(uploads.map((u) => ({ path: u.path, what: u.title, fields: u.fields ?? null, needsConfirm: !!u.confirm }))),
     },
     {
       name: 'upload_file', title: 'Upload a file to Outvexa',
-      description: 'Send a file to one of the uploads from list_uploads: lead CSVs, pre-written email sheets, mailbox and domain sheets, suppression lists, knowledge files. Give text files as text, binary files (.xlsx, .pdf, .docx) as base64. Mailbox sheets and bulk verification need confirm: true after the person agrees.',
+      description: chatgpt ? 'Upload a file to a destination shown in list_uploads. Send text files as text and binary files as base64.' : 'Send a file to one of the uploads from list_uploads: lead CSVs, pre-written email sheets, mailbox and domain sheets, suppression lists, knowledge files. Give text files as text, binary files (.xlsx, .pdf, .docx) as base64. Mailbox sheets and bulk verification need confirm: true after the person agrees.',
       inputSchema: { type: 'object', properties: {
-        path: { type: 'string', enum: UPLOADS.map((u) => u.path), description: 'Which upload (see list_uploads)' },
+        path: { type: 'string', enum: uploads.map((u) => u.path), description: 'Which upload (see list_uploads)' },
         filename: { type: 'string', description: 'File name with extension, e.g. mailboxes.xlsx or dentists.csv' },
         content: { type: 'string', description: 'The file content: plain text, or base64 when encoding is base64' },
         encoding: { type: 'string', enum: ['text', 'base64'], default: 'text' },
@@ -316,7 +347,7 @@ function fileTools(): Tool[] {
       }, required: ['path', 'filename', 'content'], additionalProperties: false },
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
       run: async (args, c) => {
-        const u = UPLOADS.find((x) => x.path === args.path);
+        const u = uploads.find((x) => x.path === args.path);
         if (!u) return text('Unknown upload. Use list_uploads.', true);
         if (u.confirm && args.confirm !== true) {
           const effect = SEND_ROUTES.get(`post /w/:workspaceId${u.path}`) ?? u.title;
@@ -337,12 +368,12 @@ function fileTools(): Tool[] {
     },
     {
       name: 'download_file', title: 'Download a file from Outvexa',
-      description: 'Fetch a sample sheet or export, e.g. /email-accounts/import/template?preset=hostinger&format=csv, /domains/import/template?format=csv, /leads/export, /analytics/sent/export, /suppressions/export. Text files come back as text; other files as base64. Use list_api_operations with "export" or "template" to find more.',
-      inputSchema: { type: 'object', properties: { path: { type: 'string', description: 'Workspace-relative path' }, query: { type: 'object', additionalProperties: true } }, required: ['path'], additionalProperties: false },
+      description: chatgpt ? 'Download a workspace export, attachment, or template by API path, for example /leads/export. For chunked results, pass nextOffset to retrieve the rest.' : 'Fetch a sample sheet or export, e.g. /email-accounts/import/template?preset=hostinger&format=csv, /domains/import/template?format=csv, /leads/export, /analytics/sent/export, /suppressions/export. Text files come back as text; other files as base64. Use list_api_operations with "export" or "template" to find more.',
+      inputSchema: { type: 'object', properties: { path: { type: 'string', description: 'Workspace-relative path' }, query: { type: 'object', additionalProperties: true }, ...(chatgpt ? { offset: { type: 'integer', minimum: 0, description: 'Byte offset from the previous chunk’s nextOffset' } } : {}) }, required: ['path'], additionalProperties: false },
       annotations: { readOnlyHint: true, idempotentHint: true },
       run: async (args, c) => {
         const rel = String(args.path ?? '').replace(/\?.*$/, '');
-        const hit = matchRoute('get', rel, true);
+        const hit = matchRoute('get', rel, true, chatgpt);
         if (!hit) return text('That download is not available through this connector. Use list_api_operations with "export" or "template".', true);
         const inline = Object.fromEntries(new URLSearchParams(String(args.path ?? '').split('?')[1] ?? ''));
         const r = await callApi(c, 'get', hit.path, { query: { ...inline, ...((args.query ?? {}) as Record<string, unknown>) }, binary: true });
@@ -351,16 +382,32 @@ function fileTools(): Tool[] {
         const buf = Buffer.from(r.bytes!);
         const isText = /^(text\/|application\/(json|csv))/.test(type);
         if (buf.length > 5 * 1024 * 1024) return text(`The file is ${Math.round(buf.length / 1024)} KB, too large to return here; narrow it with filters.`, true);
+        if (chatgpt) {
+          const safe = /^application\/json/.test(type)
+            ? Buffer.from(JSON.stringify(redactChatgptCredentials(JSON.parse(buf.toString('utf8')))))
+            : buf;
+          if (args.offset === undefined && isText && safe.length < MAX_RESULT_CHARS) return text(safe.toString('utf8'));
+          const offset = args.offset ?? 0;
+          if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0 || offset > safe.length) {
+            return text('Invalid download offset. Use nextOffset from the previous response.', true);
+          }
+          const end = Math.min(offset + 32 * 1024, safe.length);
+          return text({
+            contentType: type, encoding: 'base64', content: safe.subarray(offset, end).toString('base64'),
+            offset, nextOffset: end < safe.length ? end : null,
+          });
+        }
         return text(isText ? buf.toString('utf8') : `Binary file (${type || 'unknown type'}, ${buf.length} bytes), base64:\n${buf.toString('base64')}`);
       },
     },
   ];
 }
 
-let toolCache: Tool[] | null = null;
+const toolCache = new Map<boolean, Tool[]>();
 
-export function mcpTools(): Tool[] {
-  if (toolCache) return toolCache;
+export function mcpTools(chatgpt = false): Tool[] {
+  const cached = toolCache.get(chatgpt);
+  if (cached) return cached;
   const t = (name: string, title: string, method: RouteDef['method'], path: string, extra = '') => routeTool(name, title, method, `/w/:workspaceId${path}`, extra);
   const curated = [
     // Monitor
@@ -419,9 +466,12 @@ export function mcpTools(): Tool[] {
     t('dismiss_reply_suggestion', 'Dismiss a reply suggestion', 'post', '/reply-suggestions/:id/dismiss'),
     t('pause_mailbox', 'Pause mailbox', 'post', '/email-accounts/:id/pause'),
     t('resume_mailbox', 'Resume mailbox', 'post', '/email-accounts/:id/resume'),
+    chatgpt ? t('remove_mailbox', 'Remove a connected mailbox', 'delete', '/email-accounts/:id',
+      'Find the mailbox by email with list_mailboxes. Disconnects it from Outvexa and pauses its active sequence enrollments. The mailbox itself and its history are retained.') : null,
   ].filter((x): x is Tool => !!x);
-  toolCache = [...curated, ...genericTools(), ...fileTools()];
-  return toolCache;
+  const tools = [...curated, ...genericTools(chatgpt), ...fileTools(chatgpt)];
+  toolCache.set(chatgpt, tools);
+  return tools;
 }
 
 // ---------------------------------------------------------------- JSON-RPC over HTTP
@@ -440,14 +490,14 @@ async function handleMessage(msg: RpcRequest, c: Caller) {
         protocolVersion: SUPPORTED_VERSIONS.includes(asked) ? asked : LATEST_VERSION,
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: 'outvexa', title: 'Outvexa', version: '1.0.0' },
-        instructions: INSTRUCTIONS,
+        instructions: c.chatgpt ? CHATGPT_INSTRUCTIONS : INSTRUCTIONS,
       } };
     }
     case 'ping': return { jsonrpc: '2.0', id, result: {} };
-    case 'tools/list': return { jsonrpc: '2.0', id, result: { tools: mcpTools().map(({ run: _run, ...tool }) => tool) } };
+    case 'tools/list': return { jsonrpc: '2.0', id, result: { tools: mcpTools(c.chatgpt).map(({ run: _run, ...tool }) => tool) } };
     case 'tools/call': {
       const name = String(msg.params?.name ?? '');
-      const tool = mcpTools().find((x) => x.name === name);
+      const tool = mcpTools(c.chatgpt).find((x) => x.name === name);
       if (!tool) return rpcError(id, -32602, `Unknown tool: ${name}`);
       const args = (msg.params?.arguments ?? {}) as Record<string, unknown>;
       if (typeof args !== 'object' || Array.isArray(args)) return rpcError(id, -32602, 'Arguments must be an object');
@@ -465,17 +515,22 @@ async function handleMessage(msg: RpcRequest, c: Caller) {
 }
 
 export function mountMcp(app: Express) {
+  mountMcpEndpoint(app, MCP_PATH, false);
+  mountMcpEndpoint(app, CHATGPT_MCP_PATH, true);
+}
+
+function mountMcpEndpoint(app: Express, path: string, chatgpt: boolean) {
   const reject = (res: Response, status: number, message: string) => { res.status(status).json(rpcError(null, -32000, message)); };
-  app.get(MCP_PATH, (_req, res) => { res.setHeader('Allow', 'POST'); res.status(405).json(rpcError(null, -32000, 'This MCP server answers POST requests only (no event stream).')); });
-  app.delete(MCP_PATH, (_req, res) => { res.setHeader('Allow', 'POST'); res.status(405).end(); });
-  app.post(MCP_PATH, async (req: Request, res: Response) => {
+  app.get(path, (_req, res) => { res.setHeader('Allow', 'POST'); res.status(405).json(rpcError(null, -32000, 'This MCP server answers POST requests only (no event stream).')); });
+  app.delete(path, (_req, res) => { res.setHeader('Allow', 'POST'); res.status(405).end(); });
+  app.post(path, async (req: Request, res: Response) => {
     try {
-      const auth = res.locals.auth as { apiKeyWorkspaceId: string | null } | undefined;
+      const auth = res.locals.auth as { apiKeyWorkspaceId: string | null; apiKeyScopes?: string[] } | undefined;
       const authorization = String(req.headers.authorization ?? '');
       // Only API keys: a browser session must never be able to drive this endpoint.
-      if (!auth?.apiKeyWorkspaceId || !authorization.startsWith('Bearer emn_')) {
+      if (!auth?.apiKeyWorkspaceId || !authorization.startsWith('Bearer emn_') || Boolean(auth.apiKeyScopes?.includes(CHATGPT_SCOPE)) !== chatgpt) {
         // Points OAuth-capable clients (Claude custom connectors) at the sign-in flow in ./oauth.ts.
-        res.setHeader('WWW-Authenticate', `Bearer realm="outvexa", resource_metadata="${new URL(process.env.APP_URL ?? 'http://localhost:3000').origin}/.well-known/oauth-protected-resource${MCP_PATH}"`);
+        res.setHeader('WWW-Authenticate', `Bearer realm="outvexa", resource_metadata="${new URL(process.env.APP_URL ?? 'http://localhost:3000').origin}/.well-known/oauth-protected-resource${path}"`);
         return reject(res, 401, 'Sign in to Outvexa, or send a workspace API key as "Authorization: Bearer emn_…" (Settings → API keys).');
       }
       // DNS-rebinding protection: requests from browsers carry an Origin; allow only the app's own.
@@ -484,7 +539,7 @@ export function mountMcp(app: Express) {
       const limit = await rateLimit(`mcp:${authorization.slice(7, 20)}`, 240, 60);
       if (!limit.allowed) return reject(res, 429, 'Too many requests, slow down');
 
-      const c: Caller = { app, authorization, workspaceId: auth.apiKeyWorkspaceId, clientIp: req.ip ?? '127.0.0.1' };
+      const c: Caller = { app, authorization, workspaceId: auth.apiKeyWorkspaceId, clientIp: req.ip ?? '127.0.0.1', chatgpt };
       const body = req.body as RpcRequest | RpcRequest[] | undefined;
       if (!body || typeof body !== 'object') { res.status(400).json(rpcError(null, -32700, 'Parse error: send a JSON-RPC message')); return; }
       if (Array.isArray(body)) {

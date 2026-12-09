@@ -20,6 +20,7 @@ import { AppError } from '../core/errors.js';
 import { logger } from '../core/logger.js';
 import type { Actor } from '../core/audit.js';
 import { createApiKey } from '../services/workspace.js';
+import { CHATGPT_MCP_PATH, CHATGPT_SCOPE } from './chatgpt-policy.js';
 import { MCP_PATH } from './server.js';
 
 const CODE_TTL_SECONDS = 600;
@@ -30,7 +31,9 @@ const secret = () => `${process.env.SESSION_SECRET ?? ''}:mcp-oauth-client`;
 export const resourceUrl = () => `${origin()}${MCP_PATH}`;
 export const resourceMetadataUrl = () => `${origin()}/.well-known/oauth-protected-resource${MCP_PATH}`;
 
-type Client = { v: 1; n: string; r: string[] };
+type Client = { v: 1; n: string; r: string[]; chatgpt?: true };
+const chatgptIssuer = () => origin() + CHATGPT_MCP_PATH;
+const issuerFor = (client: Client) => client.chatgpt ? chatgptIssuer() : origin();
 
 /** Redirect URIs must be HTTPS, or loopback HTTP for desktop tools. No fragments. */
 function redirectAllowed(uri: string) {
@@ -47,13 +50,14 @@ export function readClient(clientId: string): Client | null {
   return c && c.v === 1 && Array.isArray(c.r) ? c : null;
 }
 
-function authorizationServerMetadata() {
+function authorizationServerMetadata(chatgpt = false) {
   const o = origin();
   return {
-    issuer: o,
+    issuer: chatgpt ? chatgptIssuer() : o,
+    ...(chatgpt ? { authorization_response_iss_parameter_supported: true } : {}),
     authorization_endpoint: `${o}/oauth/authorize`,
     token_endpoint: `${o}/api/v1/oauth/token`,
-    registration_endpoint: `${o}/api/v1/oauth/register`,
+    registration_endpoint: `${o}/api/v1/oauth/register${chatgpt ? '/chatgpt' : ''}`,
     response_types_supported: ['code'],
     grant_types_supported: ['authorization_code'],
     code_challenge_methods_supported: ['S256'],
@@ -87,7 +91,7 @@ function validateAuthorizeRequest(p: z.infer<typeof AuthorizeParams>) {
   const client = readClient(p.client_id);
   if (!client) throw new AppError('OAUTH_INVALID_CLIENT', 'This app is not registered with Outvexa. Remove the connector in Claude and add it again.', 400);
   if (!client.r.includes(p.redirect_uri)) throw new AppError('OAUTH_INVALID_REDIRECT', 'The app asked to return to an address it did not register.', 400);
-  if (p.resource && p.resource.replace(/\/+$/, '') !== resourceUrl()) throw new AppError('OAUTH_INVALID_RESOURCE', 'The app asked for access to a different server.', 400);
+  if (p.resource && p.resource.replace(/\/+$/, '') !== (client.chatgpt ? chatgptIssuer() : resourceUrl())) throw new AppError('OAUTH_INVALID_RESOURCE', 'The app asked for access to a different server.', 400);
   return client;
 }
 
@@ -118,19 +122,26 @@ export function mountMcpOAuth(app: Express) {
   app.get(`/.well-known/oauth-protected-resource${MCP_PATH}`, prm);
   app.get('/.well-known/oauth-authorization-server', (_req, res) => { res.json(authorizationServerMetadata()); });
 
+  app.get(`/.well-known/oauth-protected-resource${CHATGPT_MCP_PATH}`, (_req, res) => {
+    res.json({ resource: chatgptIssuer(), authorization_servers: [chatgptIssuer()], bearer_methods_supported: ['header'], scopes_supported: ['outvexa'], resource_name: 'Outvexa for ChatGPT' });
+  });
+  app.get(`/.well-known/oauth-authorization-server${CHATGPT_MCP_PATH}`, (_req, res) => { res.json(authorizationServerMetadata(true)); });
+
   // Dynamic client registration (public; rate limited). Nothing is stored.
-  app.post('/api/v1/oauth/register', async (req, res) => {
+  const register = (chatgpt: boolean) => async (req: Request, res: Response) => {
     try {
       if (!(await rateLimit(`oauth-register:${req.ip}`, 30, 3600)).allowed) return oauthError(res, 429, 'slow_down', 'Too many registrations');
       const p = RegisterSchema.safeParse(req.body);
       if (!p.success) return oauthError(res, 400, 'invalid_client_metadata', 'redirect_uris is required');
       if (!p.data.redirect_uris.every(redirectAllowed)) return oauthError(res, 400, 'invalid_redirect_uri', 'Redirect URIs must use https (or http on localhost)');
       const name = (p.data.client_name ?? 'MCP client').replace(/[^\p{L}\p{N} ._()-]/gu, '').slice(0, 80) || 'MCP client';
-      const clientId = signPayload(secret(), { v: 1, n: name, r: p.data.redirect_uris } satisfies Client);
+      const clientId = signPayload(secret(), { v: 1, n: name, r: p.data.redirect_uris, ...(chatgpt ? { chatgpt: true } : {}) } satisfies Client);
       res.status(201).json({ client_id: clientId, client_id_issued_at: Math.floor(Date.now() / 1000), client_name: name, redirect_uris: p.data.redirect_uris,
         token_endpoint_auth_method: 'none', grant_types: ['authorization_code'], response_types: ['code'] });
     } catch (e) { logger.error({ err: (e as Error).message }, 'oauth register failed'); oauthError(res, 500, 'server_error', 'Registration failed'); }
-  });
+  };
+  app.post('/api/v1/oauth/register', register(false));
+  app.post('/api/v1/oauth/register/chatgpt', register(true));
 
   // What the approval page shows: the app, where it returns to, and the workspaces this person can connect.
   app.get('/api/v1/oauth/authorize/context', async (req, res, next) => {
@@ -139,28 +150,29 @@ export function mountMcpOAuth(app: Express) {
       if (!p.success) throw new AppError('OAUTH_INVALID_REQUEST', 'The sign-in link is incomplete or invalid. Start again from Claude.', 400);
       const client = validateAuthorizeRequest(p.data);
       const { workspaces } = await workspacesFor(req, res);
-      res.json({ clientName: client.n, redirectHost: new URL(p.data.redirect_uri).host, workspaces, roles: ROLES_OFFERED });
+      res.json({ clientName: client.n, redirectHost: new URL(p.data.redirect_uri).host, workspaces, roles: client.chatgpt ? ['OWNER', ...ROLES_OFFERED] : ROLES_OFFERED, ...(client.chatgpt ? { chatgpt: true } : {}) });
     } catch (e) { next(e); }
   });
 
   // Approve or deny. Cookie session + CSRF (enforced by the authenticate middleware for POST).
   app.post('/api/v1/oauth/authorize', async (req, res, next) => {
     try {
-      const body = AuthorizeParams.extend({ approve: z.boolean(), workspaceId: z.string().uuid().optional(), role: z.enum(['ADMIN', 'MANAGER', 'MEMBER', 'VIEWER']).optional() }).safeParse(req.body);
+      const body = AuthorizeParams.extend({ approve: z.boolean(), workspaceId: z.string().uuid().optional(), role: z.enum(['OWNER', 'ADMIN', 'MANAGER', 'MEMBER', 'VIEWER']).optional() }).safeParse(req.body);
       if (!body.success) throw new AppError('OAUTH_INVALID_REQUEST', 'The sign-in request is invalid. Start again from Claude.', 400);
       const p = body.data;
       const client = validateAuthorizeRequest(p);
       const back = new URL(p.redirect_uri);
       if (p.state) back.searchParams.set('state', p.state);
-      back.searchParams.set('iss', origin());
+      back.searchParams.set('iss', issuerFor(client));
       if (!p.approve) { back.searchParams.set('error', 'access_denied'); res.json({ redirect: back.toString() }); return; }
       const { userId, workspaces } = await workspacesFor(req, res);
       const ws = workspaces.find((w) => w.id === p.workspaceId);
       if (!ws) throw new AppError('FORBIDDEN', 'You cannot connect that workspace', 403);
       const role = (p.role ?? 'MANAGER') as Role;
+      if (role === 'OWNER' && !client.chatgpt) throw new AppError('OAUTH_INVALID_REQUEST', 'This connection cannot request Owner access.', 400);
       if (!hasRole(ws.role, role)) throw new AppError('FORBIDDEN', `Your own role in this workspace (${ws.role}) is lower than ${role}. Choose a lower access level.`, 403);
       const actor: Actor = { type: 'USER', userId, ip: req.ip, requestId: String(res.locals.requestId ?? '') };
-      const key = await createApiKey(ws.id, { name: `${client.n} (connector)`.slice(0, 100), role }, ws.role, actor);
+      const key = await createApiKey(ws.id, { name: `${client.n} (connector)`.slice(0, 100), role, ...(client.chatgpt ? { scopes: [CHATGPT_SCOPE] } : {}) }, ws.role, actor);
       const code = randomToken(32);
       await redis().set(`mcp-oauth-code:${sha256(code)}`, JSON.stringify({ token: key.token, clientId: p.client_id, redirectUri: p.redirect_uri, challenge: p.code_challenge }), 'EX', CODE_TTL_SECONDS);
       back.searchParams.set('code', code);
@@ -180,7 +192,7 @@ export function mountMcpOAuth(app: Express) {
       const saved = JSON.parse(raw) as { token: string; clientId: string; redirectUri: string; challenge: string };
       const clientId = b.client_id ?? basicClientId(req);
       const challenge = createHash('sha256').update(b.code_verifier).digest('base64url');
-      if ((clientId && clientId !== saved.clientId) || b.redirect_uri !== saved.redirectUri || !safeEqual(challenge, saved.challenge)) {
+      if ((readClient(saved.clientId)?.chatgpt && !clientId) || (clientId && clientId !== saved.clientId) || b.redirect_uri !== saved.redirectUri || !safeEqual(challenge, saved.challenge)) {
         return oauthError(res, 400, 'invalid_grant', 'The code does not match this client, redirect URI or PKCE verifier');
       }
       res.setHeader('Cache-Control', 'no-store');

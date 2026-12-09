@@ -6,6 +6,8 @@ export const SendingWindowSchema = z.object({
   start: z.string().regex(/^\d{2}:\d{2}$/),
   end: z.string().regex(/^\d{2}:\d{2}$/),
   timezone: z.string().optional(),
+  // Spread a campaign's new prospects across the window (default on). false = all start at window open.
+  spreadNewLeads: z.boolean().optional(),
 });
 export type SendingWindow = z.infer<typeof SendingWindowSchema>;
 
@@ -66,6 +68,25 @@ export function nextWindowStart(from: Date, window: SendingWindow, zone: string)
     day = day.plus({ days: 1 }).startOf('day');
   }
   throw new Error('Sending window has no valid days');
+}
+
+/**
+ * Spreads a day's new recipients across the sending window instead of releasing them all at the window start.
+ * `slot` is this recipient's position among the day's enrollments (0-based), `slots` the day's capacity and
+ * `jitter01` a stable 0..1 value per recipient, so times look natural but never cluster. The last 15 minutes of
+ * the window are kept free so a late slot still sends the same day. Follow-ups keep the same time of day
+ * (see computeNextStepAt), so the spread carries through the whole sequence.
+ */
+export function spreadInWindow(from: Date, window: SendingWindow, zone: string, slot: number, slots: number, jitter01: number): Date {
+  const start = nextWindowStart(from, window, zone);
+  const z = isValidZone(zone) ? zone : 'UTC';
+  const e = parseHm(window.end);
+  const end = DateTime.fromJSDate(start).setZone(z).set({ hour: e.hour, minute: e.minute, second: 0, millisecond: 0 }).toJSDate();
+  const span = end.getTime() - start.getTime() - 15 * 60_000;
+  if (span <= 0 || slots <= 1) return start;
+  const j = Math.min(Math.max(jitter01, 0), 0.999);
+  const position = (Math.min(Math.max(slot, 0), slots - 1) + j) / slots;
+  return new Date(start.getTime() + Math.floor(span * position));
 }
 
 /** When should the next step go out, given the last send time and the step delay in days? */

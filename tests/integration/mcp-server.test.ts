@@ -1,10 +1,12 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
 import { createHash, randomBytes } from 'node:crypto';
 import { db } from '../../backend/src/core/db.js';
-import { MCP_PATH, matchRoute, mcpRoutes } from '../../backend/src/mcp/server.js';
+import { MCP_PATH, downloadRoutes, matchRoute, mcpRoutes, mcpTools } from '../../backend/src/mcp/server.js';
+import { routes } from '../../backend/src/http/router.js';
+import { chatgptAllows } from '../../backend/src/mcp/chatgpt-policy.js';
 import * as XLSX from 'xlsx';
-import { resetDb, installFakes, createUserSession, getApp } from '../helpers/harness.js';
+import { addMailbox, resetDb, installFakes, createUserSession, getApp } from '../helpers/harness.js';
 
 beforeEach(async () => { await resetDb(); installFakes(); });
 
@@ -301,4 +303,114 @@ describe('MCP connector sign-in (OAuth)', () => {
     expect((await owner.agent.get('/api/v1/oauth/authorize/context').query({ ...q, client_id: forged })).status).toBe(400);
     expect((await owner.agent.get('/api/v1/oauth/authorize/context').query({ ...q, redirect_uri: 'https://attacker.example/cb' })).status).toBe(400);
   });
+});
+
+it('grants the ChatGPT OAuth client workspace operations while isolating its credential', async () => {
+  const s = await createUserSession('chatgpt-owner@fixture.example');
+  const app = () => request(getApp());
+  const path = '/api/v1/mcp/chatgpt';
+  const discovery = await app().get(`/.well-known/oauth-protected-resource${path}`);
+  expect(discovery.status).toBe(200);
+  const issuer = new URL(discovery.body.authorization_servers[0]);
+  const metadata = await app().get(`/.well-known/oauth-authorization-server${issuer.pathname}`);
+  expect(metadata.body.issuer).toBe(discovery.body.resource);
+
+  const redirect = 'https://chatgpt.example/callback';
+  const registration = await app().post(new URL(metadata.body.registration_endpoint).pathname)
+    .send({ client_name: 'ChatGPT', redirect_uris: [redirect] });
+  expect(registration.status).toBe(201);
+  const verifier = randomBytes(40).toString('base64url');
+  const params = {
+    client_id: registration.body.client_id,
+    redirect_uri: redirect,
+    resource: discovery.body.resource,
+    code_challenge: createHash('sha256').update(verifier).digest('base64url'),
+  };
+  const context = await s.agent.get('/api/v1/oauth/authorize/context').query(params);
+  expect(context.body).toMatchObject({ chatgpt: true, roles: expect.arrayContaining(['OWNER']) });
+
+  const consent = await s.agent.post('/api/v1/oauth/authorize').set('x-csrf-token', s.csrf)
+    .send({ ...params, approve: true, workspaceId: s.workspaceId, role: 'OWNER' });
+  expect(consent.status).toBe(200);
+  const callback = new URL(consent.body.redirect);
+  expect(callback.searchParams.get('iss')).toBe(issuer.href);
+  const exchange = await app().post('/api/v1/oauth/token').type('form').send({
+    grant_type: 'authorization_code', client_id: params.client_id, redirect_uri: redirect,
+    code: callback.searchParams.get('code'), code_verifier: verifier,
+  });
+  expect(exchange.status).toBe(200);
+  const auth = { authorization: `Bearer ${exchange.body.access_token}` };
+  const ping = { jsonrpc: '2.0', id: 1, method: 'ping' };
+  expect((await app().post(MCP_PATH).set(auth).send(ping)).status).toBe(403);
+  expect((await app().get(`/api/v1/w/${s.workspaceId}/api-keys`).set(auth)).status).toBe(403);
+  expect((await app().get(`/api/v1/w/${s.workspaceId}/events`).set(auth)).status).toBe(403);
+
+  const call = async (name: string, args: Record<string, unknown> = {}) => {
+    const response = await app().post(path).set(auth).send({
+      jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args },
+    });
+    expect(response.status).toBe(200);
+    return response.body.result;
+  };
+  expect((await call('call_api', { method: 'GET', path: '/members' })).isError).toBeUndefined();
+  expect((await call('call_api', { method: 'GET', path: '/leads' })).isError).toBeUndefined();
+  const campaign = await call('create_campaign', { body: { name: 'ChatGPT campaign' } });
+  expect(campaign.isError).toBeUndefined();
+  expect(campaign.content[0].text).toContain('ChatGPT campaign');
+  const mailbox = await addMailbox(s.workspaceId);
+  expect(mcpTools(false).some((tool) => tool.name === 'remove_mailbox')).toBe(false);
+  const preview = await call('remove_mailbox', { id: mailbox.id });
+  expect(preview.content[0].text).toMatch(/confirmation needed/i);
+  expect((await db().emailAccount.findUniqueOrThrow({ where: { id: mailbox.id } })).status).toBe('CONNECTED');
+  expect((await call('remove_mailbox', { id: mailbox.id, confirm: true })).isError).toBeUndefined();
+  expect((await db().emailAccount.findUniqueOrThrow({ where: { id: mailbox.id } })).status).toBe('DISCONNECTED');
+
+  for (const operation of [
+    { method: 'GET', path: '/api-keys' },
+    { method: 'POST', path: '/email-accounts/smtp' },
+    { method: 'POST', path: '/workflows/123/webhook-token' },
+    { method: 'POST', path: '/copilot/voice/session' },
+  ]) expect((await call('call_api', { ...operation, confirm: true })).isError).toBe(true);
+  expect((await call('upload_file', { path: '/email-accounts/import' })).isError).toBe(true);
+  const describeExport = await call('describe_api_operation', { method: 'GET', path: '/leads/export' });
+  expect(JSON.parse(describeExport.content[0].text)).toMatchObject({ tool: 'download_file' });
+  const file = await call('download_file', { path: '/domains/import/template', query: { format: 'xlsx' } });
+  const download = JSON.parse(file.content[0].text);
+  expect(download).toMatchObject({ encoding: 'base64', offset: 0, nextOffset: null });
+  expect(XLSX.read(Buffer.from(download.content, 'base64')).SheetNames.length).toBeGreaterThan(0);
+
+  const email = await call('call_api', { method: 'POST', path: '/notification-channels', body: {
+    type: 'EMAIL', name: 'Ops', to: 'ops@fixture.example', events: ['*'],
+  } });
+  expect(email.isError).toBeUndefined();
+  const slack = await call('call_api', { method: 'POST', path: '/notification-channels', body: {
+    type: 'SLACK', name: 'Ops', webhookUrl: 'https://hooks.slack.com/services/fixture', events: ['*'],
+  } });
+  expect(slack.isError).toBe(true);
+
+  vi.stubEnv('AI_SUBSCRIPTION_ACCESS', 'owners');
+  vi.stubEnv('AI_SUBSCRIPTION_OWNER_EMAILS', 'chatgpt-owner@fixture.example');
+  try {
+    const aiRuns = () => call('call_api', { method: 'GET', path: '/ai-runs' });
+    expect((await aiRuns()).isError).toBe(true);
+    await db().user.update({ where: { id: s.userId }, data: { platformRole: 'SUPER_ADMIN', mfaEnabled: true } });
+    expect((await aiRuns()).isError).toBeUndefined();
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+it('maps every eligible workspace route to a ChatGPT tool', () => {
+  const uploadTool = mcpTools(true).find((tool) => tool.name === 'upload_file');
+  const schema = uploadTool?.inputSchema.properties as { path: { enum: string[] } };
+  const uploads = schema.path.enum;
+  const prefix = '/w/:workspaceId';
+  const uncovered = routes.filter(chatgptAllows).filter((route) => {
+    const path = route.path.slice(prefix.length);
+    if (route.method === 'post' && uploads.includes(path)) return false;
+    const downloads = downloadRoutes(true).includes(route);
+    const concretePath = path.replace(/:[A-Za-z]+/g, '00000000-0000-4000-8000-000000000000');
+    return matchRoute(route.method, concretePath, downloads, true)?.def !== route;
+  });
+  expect(uncovered.map(({ method, path }) => `${method} ${path}`)).toEqual([]);
 });

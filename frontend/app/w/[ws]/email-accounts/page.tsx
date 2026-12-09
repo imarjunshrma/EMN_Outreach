@@ -18,26 +18,36 @@ function Mailboxes() {
   const health = useWsQuery<MailboxReadiness[]>('/mailbox-health', { refetchInterval: 30_000 });
   const [smtp, setSmtp] = useState(false);
   const [bulk, setBulk] = useState(false);
+  const [showDisconnected, setShowDisconnected] = useState(false);
   const [edit, setEdit] = useState<any | null>(null);
   const oauth = useWsMutation<'google' | 'microsoft', { url: string }>((p) => ({ path: `/email-accounts/oauth/${p}`, body: {} }), { invalidate: false, onSuccess: (r) => { window.location.href = r.url; } });
   const act = useWsMutation<{ id: string; a: string }>((b) => ({ path: `/email-accounts/${b.id}/${b.a}`, body: {} }), { success: (r: any) => (r?.ok === false ? `Test failed: ${r.error}` : r?.ok ? 'Connection OK' : 'Done') });
   const diagnostic = useWsMutation<string, { acceptedByProvider: boolean; note: string }>((id) => ({ path: `/email-accounts/${id}/delivery-diagnostic`, body: {} }), { success: (r) => r.note });
-  const disconnect = useWsMutation<string>((id) => ({ path: `/email-accounts/${id}`, method: 'DELETE' }), { success: 'Disconnected' });
+  const remove = useWsMutation<string>((id) => ({ path: `/email-accounts/${id}`, method: 'DELETE' }), { success: 'Mailbox removed' });
+  const disconnectedCount = q.data?.filter((account) => account.status === 'DISCONNECTED').length ?? 0;
+  const visibleMailboxes = (rows: any[]) => rows.filter((account) => showDisconnected || account.status !== 'DISCONNECTED');
   return (
     <>
       <PageHeader title="Mailboxes" subtitle="Connect the authorised mailboxes you send from. Each prospect is assigned one mailbox and keeps it; there is no rotation or warm-up network."
         actions={<><Button loading={oauth.isPending} onClick={() => oauth.mutate('google')}>Connect Google Workspace</Button><Button loading={oauth.isPending} onClick={() => oauth.mutate('microsoft')}>Connect Microsoft 365</Button><Button variant="secondary" onClick={() => setSmtp(true)}>SMTP / IMAP</Button><Button variant="secondary" onClick={() => setBulk(true)}>Import from sheet</Button></>} />
       {params.get('connected') && <div className="mb-4"><Notice>Connected {params.get('connected')}. The first sync runs in the background.</Notice></div>}
       <div className="mb-4"><Notice kind="warning">Daily limits are your own policy within each provider’s published maximum. No fixed number is “safe”: start low, keep bounce rates under ~2%, and increase only if replies and bounces stay healthy. Warm-up does not guarantee inbox placement.</Notice></div>
-      <QueryView q={q} isEmpty={(d) => d.length === 0} empty={<Empty title="No mailboxes connected">Connect Google Workspace or Microsoft 365 with OAuth. Reseller-provisioned mailboxes work only if their tenant admin allows third-party OAuth apps (see INSTALLATION.md).</Empty>}>
+      {disconnectedCount > 0 && <div className="mb-3">
+        <Checkbox label={`Show disconnected mailboxes (${disconnectedCount})`} checked={showDisconnected} onChange={setShowDisconnected} />
+      </div>}
+      <QueryView q={q} isEmpty={(d) => visibleMailboxes(d).length === 0} empty={<Empty title="No mailboxes connected">Connect Google Workspace or Microsoft 365 with OAuth. Reseller-provisioned mailboxes work only if their tenant admin allows third-party OAuth apps (see INSTALLATION.md).</Empty>}>
         {(rows) => (
           <div className="card p-2">
             <Table head={['Mailbox', 'Provider / connection', 'Status', 'Today', 'Last 30 days', 'Domain', 'Last sync', '']}>
-              {mailboxGroups(rows, health.data ?? []).map(group => <Fragment key={group.domain}>
+              {mailboxGroups(visibleMailboxes(rows), health.data ?? []).map(group => <Fragment key={group.domain}>
                 <tr className="bg-slate-50"><th scope="row" colSpan={8} className="td text-left">{group.domain} <span className="ml-2 font-normal text-slate-600">{group.ready} ready · {group.remaining} daily sends left across ready mailboxes</span></th></tr>
                 {group.rows.map(({ account: a, reasons }) => (
                 <tr key={a.id}>
-                  <td className="td"><b>{a.emailAddress}</b><div className="text-xs text-slate-500">{a.displayName}{a.sendingWindow?.purpose && <> · {MAILBOX_PURPOSES.find(purpose => purpose.value === a.sendingWindow.purpose)?.label}</>}</div>{a.lastError && <div className="max-w-xs text-xs text-red-600">{a.lastError}</div>}</td>
+                  <td className="td"><b>{a.emailAddress}</b><div className="text-xs text-slate-500">{a.displayName}{a.sendingWindow?.purpose && <> · {MAILBOX_PURPOSES.find(purpose => purpose.value === a.sendingWindow.purpose)?.label}</>}</div>{a.lastError && <div className="max-w-xs text-xs text-red-600">{a.lastError}</div>}
+                    {a.status !== 'DISCONNECTED' && <ConfirmButton variant="danger" size="sm" className="mt-2" loading={remove.isPending && remove.variables === a.id}
+                      confirm={`Remove ${a.emailAddress} from Outvexa? This disconnects the mailbox and pauses its active sequence enrollments. Its history stays available.`}
+                      onConfirm={() => remove.mutate(a.id)}>Remove mailbox</ConfirmButton>}
+                  </td>
                   <td className="td text-sm">{a.provider}{a.provider === 'SMTP_IMAP' && <div className="mt-1 flex gap-1 text-xs"><Badge color={a.connectionHealth?.smtp?.ok ? 'green' : a.connectionHealth?.smtp ? 'red' : 'gray'}>SMTP {a.connectionHealth?.smtp?.ok ? 'OK' : a.connectionHealth?.smtp ? 'Error' : '—'}</Badge><Badge color={a.connectionHealth?.imap?.ok ? 'green' : a.connectionHealth?.imap ? 'red' : 'gray'}>IMAP {a.connectionHealth?.imap?.ok ? 'OK' : a.connectionHealth?.imap ? 'Error' : '—'}</Badge></div>}</td>
                   <td className="td"><Badge>{a.status}</Badge>{a.operatorPaused && a.status !== 'PAUSED' && <div className="text-xs">Operator hold</div>}{a.statusReason && <div className="max-w-xs text-xs text-slate-500">{a.statusReason}</div>}{reasons.length > 0 && <div className="max-w-xs text-xs text-slate-500">{reasons.join(" · ")}</div>}</td>
                   <td className="td text-sm">
@@ -54,7 +64,6 @@ function Mailboxes() {
                     <Button variant="ghost" onClick={() => act.mutate({ id: a.id, a: 'resync' })}>Resync</Button>
                     {a.status === 'PAUSED' ? <Button variant="ghost" onClick={() => act.mutate({ id: a.id, a: 'resume' })}>Resume</Button> : !a.operatorPaused && ['CONNECTED', 'NEEDS_REAUTH', 'ERROR'].includes(a.status) && <Button variant="ghost" onClick={() => act.mutate({ id: a.id, a: 'pause' })}>Pause</Button>}
                     {['NEEDS_REAUTH', 'DISCONNECTED'].includes(a.status) && a.provider !== 'SMTP_IMAP' && <Button variant="secondary" onClick={() => oauth.mutate(a.provider === 'GMAIL' ? 'google' : 'microsoft')}>Reconnect</Button>}
-                    {a.status !== 'DISCONNECTED' && <ConfirmButton variant="ghost" confirm="Disconnect this mailbox? Its active sequences will pause." onConfirm={() => disconnect.mutate(a.id)}>Disconnect</ConfirmButton>}
                   </td>
                 </tr>
                 ))}

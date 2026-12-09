@@ -15,6 +15,7 @@ const nextConfig = {
       { source: '/.well-known/oauth-protected-resource', destination: `${API}/.well-known/oauth-protected-resource` },
       { source: '/.well-known/oauth-protected-resource/:path*', destination: `${API}/.well-known/oauth-protected-resource/:path*` },
       { source: '/.well-known/oauth-authorization-server', destination: `${API}/.well-known/oauth-authorization-server` },
+      { source: '/.well-known/oauth-authorization-server/api/v1/mcp/chatgpt', destination: `${API}/.well-known/oauth-authorization-server/api/v1/mcp/chatgpt` },
       { source: '/.well-known/oauth-authorization-server/:path*', destination: `${API}/.well-known/oauth-authorization-server` },
     ];
   },
