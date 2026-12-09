@@ -182,3 +182,34 @@ Then, in **CloudPanel**:
 
 Deploy with `sudo bash scripts/deploy.sh` as usual (it reads the choices from `/opt/emn/shared/install.conf`).
 Outvexa runs under systemd as the `emn` user (`emn-api`, `emn-worker`, `emn-web`, `emn-redis`); the PM2 apps keep running as before.
+
+
+### ChatGPT connector returns an Apache 404
+
+In Outvexa, open **Workspace Settings → API keys → Connect ChatGPT**. The MCP URL is
+`https://<your-outvexa-host>/api/v1/mcp/chatgpt`. The deployed frontend and API both need the ChatGPT connector changes.
+
+A browser GET on `/api/v1/mcp/chatgpt` should return **405** with `Allow: POST`. The connector uses
+JSON-RPC over POST. If both `/api/v1/mcp/chatgpt` and the existing Claude URL `/api/v1/mcp` return Apache
+404 pages, verify DNS points to the Outvexa host and run `apachectl -S` on that host to check which HTTPS
+virtual host serves the domain. From the proxy host, try the ChatGPT endpoint on the API upstream directly,
+for example `curl -i http://127.0.0.1:4000/api/v1/mcp/chatgpt`. An upstream 405 with a public 404 indicates
+the request reaches a different virtual host or the virtual host isn't forwarding `/api/` to Outvexa.
+An upstream 404 indicates that the running API does not have the connector route.
+
+If `/.well-known/oauth-protected-resource/api/v1/mcp/chatgpt` returns an Apache page, check that the
+Outvexa HTTPS virtual host proxies OAuth discovery to the running Outvexa API. On an Apache reverse proxy,
+add the following rules inside that virtual host, before any broader proxy rules or exclusions. Replace
+`127.0.0.1:4000` with the actual upstream if the Outvexa API runs on a different port or host.
+
+```apache
+ProxyPass        "/.well-known/oauth-protected-resource" "http://127.0.0.1:4000/.well-known/oauth-protected-resource"
+ProxyPassReverse "/.well-known/oauth-protected-resource" "http://127.0.0.1:4000/.well-known/oauth-protected-resource"
+ProxyPass        "/.well-known/oauth-authorization-server" "http://127.0.0.1:4000/.well-known/oauth-authorization-server"
+ProxyPassReverse "/.well-known/oauth-authorization-server" "http://127.0.0.1:4000/.well-known/oauth-authorization-server"
+```
+
+Keep the ACME challenge route and the existing `/api/` and web proxy rules. Verify Apache configuration
+before reloading it. Open both `/.well-known/oauth-protected-resource/api/v1/mcp/chatgpt` and
+`/.well-known/oauth-authorization-server/api/v1/mcp/chatgpt` on the public host and check that each serves
+JSON over trusted HTTPS. Check that `APP_URL` is the public HTTPS origin used for the connection.

@@ -30,6 +30,7 @@ export default function ApiKeys() {
         </QueryView></div>
       </div>
       <ClaudeConnector />
+      <ChatGptConnector />
     </>
   );
 }
@@ -49,6 +50,34 @@ function ClaudeConnector() {
           <li>Ask Claude something like “How are my Outvexa campaigns doing this week?”</li>
         </ol>
         <p className="mt-3 text-xs text-slate-500">Each connection appears above as a “(connector)” key; revoke it to disconnect. Without the sign-in step (Claude Code, or a Claude organization with request headers): create a key here and send it as <code className="rounded bg-slate-100 px-1">Authorization: Bearer emn_…</code>, e.g. <code className="rounded bg-slate-100 px-1">claude mcp add --transport http outvexa {url || '<url>'} --header "Authorization: Bearer emn_…"</code></p>
+      </Card>
+    </div>
+  );
+}
+
+
+function ChatGptConnector() {
+  const [origin, setOrigin] = useState('');
+  useEffect(() => { setOrigin(window.location.origin); }, []);
+  const path = '/api/v1/mcp/chatgpt';
+  const url = `${origin}${path}`;
+  return (
+    <div className="mt-6">
+      <Card title="Connect ChatGPT">
+        <p className="text-sm text-slate-700">Connect from ChatGPT web in a Business, Enterprise or Edu workspace with permission to add custom MCP servers. Outvexa uses the workspace role you grant and excludes access to API keys and credentials.</p>
+        <ol className="mt-3 list-decimal space-y-2 pl-5 text-sm text-slate-700">
+          <li>In ChatGPT, open <b>Plugins → + → Add custom MCP server</b>.</li>
+          <li>Name it <b>Outvexa</b> and enter this server URL.
+            <div className="mt-1 flex flex-wrap items-center gap-2">
+              <code className="break-all rounded bg-slate-100 px-2 py-1 text-xs">{url}</code>
+              <Button variant="secondary" disabled={!origin} onClick={() => void navigator.clipboard?.writeText(url)}>Copy URL</Button>
+            </div>
+          </li>
+          <li>Choose <b>OAuth</b>. If asked how to register the client, select <b>Dynamic Client Registration (DCR)</b>, then create the plugin.</li>
+          <li>Sign in to Outvexa, select your workspace and approve access. Choose <b>Owner</b> if available and you want the broadest workspace access.</li>
+          <li>Install the plugin, select <b>@Outvexa</b> in a new chat and ask “List my active Outvexa campaigns.”</li>
+        </ol>
+        <p className="mt-3 text-xs text-slate-500">If ChatGPT can’t connect, open <a className="underline" href={`/.well-known/oauth-protected-resource${path}`} target="_blank" rel="noreferrer">the OAuth discovery URL</a>. It should show JSON. A 404 means the deployment or reverse proxy needs checking. To disconnect ChatGPT, revoke its connector entry above.</p>
       </Card>
     </div>
   );
