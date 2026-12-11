@@ -17,7 +17,7 @@ let ai: FakeAi;
 beforeEach(async () => { await resetDb(); fakes = installFakes(); ai = fakes.anthropic as FakeAi; });
 
 const ACTOR = { type: 'SYSTEM' as const };
-const ALWAYS = { days: [1, 2, 3, 4, 5, 6, 7], start: '00:00', end: '23:59' };
+const ALWAYS = { days: [1, 2, 3, 4, 5, 6, 7], start: '00:00', end: '23:59', spreadNewLeads: false };
 const NEWS = 'https://basecamp.example/news';
 const SIGNAL = 'Basecamp 5 is here. New: bring AI agents into your projects.';
 const SOCIAL = 'https://www.instagram.com/basecamphq/';

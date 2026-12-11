@@ -34,6 +34,8 @@ export const WorkspaceSettingsSchema = z.object({
   verificationDisposablePolicy: z.enum(['block', 'allow']).default('block'),
   /** Catch-all domains accept every address during the check, so a CATCH_ALL result cannot rule out a bounce. */
   verificationCatchAllPolicy: z.enum(['allow', 'block']).default('block'),
+  /** Microsoft 365 and Outlook.com accept unknown recipients during verification and bounce after sending. */
+  verificationMicrosoftPolicy: z.enum(['allow', 'block']).default('block'),
   verificationSoftBounceCooldownMinutes: z.number().int().min(1).max(10080).default(1440),
   verificationSoftBounceLimit: z.number().int().min(1).max(20).default(3),
   verificationRolePolicy: z.enum(['allow', 'review', 'block']).default('review'),
@@ -124,7 +126,15 @@ export async function updateWorkspace(workspaceId: string, input: z.infer<typeof
     where: { id: workspaceId },
     data: { name: input.name, timezone: input.timezone, senderLegalName: input.senderLegalName, postalAddress: input.postalAddress, settings: { ...settings, ...internal } as Prisma.InputJsonValue },
   });
-  await audit(workspaceId, actor, 'workspace.updated', { type: 'workspace', id: workspaceId }, { fields: Object.keys(input) });
+  await audit(workspaceId, actor, 'workspace.updated', { type: 'workspace', id: workspaceId }, {
+    fields: Object.keys(input),
+    ...(settings.verificationCatchAllPolicy === ws.settings.verificationCatchAllPolicy ? {} : {
+      verificationCatchAllPolicy: { from: ws.settings.verificationCatchAllPolicy, to: settings.verificationCatchAllPolicy },
+    }),
+    ...(settings.verificationMicrosoftPolicy === ws.settings.verificationMicrosoftPolicy ? {} : {
+      verificationMicrosoftPolicy: { from: ws.settings.verificationMicrosoftPolicy, to: settings.verificationMicrosoftPolicy },
+    }),
+  });
   return { ...updated, settings };
 }
 

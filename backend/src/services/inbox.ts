@@ -1,5 +1,5 @@
 import { blockBrowserE2eDelivery } from '../core/browser-e2e-safety.js';
-import { bounceFailureClass } from './deliverability.js';
+import { bounceFailureClass, hardBounceAction, mailboxAuthenticationReason } from './deliverability.js';
 import { z } from 'zod';
 import sanitizeHtml from 'sanitize-html';
 import { randomUUID } from 'node:crypto';
@@ -15,7 +15,7 @@ import type { NormalizedMessage } from '../../../integrations/src/email/types.js
 import { OUTBOUND_HEADER } from '../../../integrations/src/email/types.js';
 import { neutralizeTags, wrapUntrusted } from '../../../integrations/src/ai/guard.js';
 import { runAi } from './ai.js';
-import { addSuppression } from './compliance.js';
+import { addSuppression, canContact, isSuppressed } from './compliance.js';
 import { stopEnrollmentsForLead } from './engine.js';
 import { emitEvent } from './automation.js';
 import { getAuth } from './accounts.js';
@@ -184,26 +184,46 @@ async function handleBounce(workspaceId: string, accountId: string, messageId: s
   let ob = marker.success ? await db().outboundEmail.findFirst({ where: { id: marker.data, workspaceId, emailAccountId: accountId } }) : null;
   ob ??= b.originalMessageId ? await db().outboundEmail.findFirst({ where: { workspaceId, emailAccountId: accountId, internetMessageId: b.originalMessageId } }) : null;
   const reportedRecipient = b.recipient?.trim().toLowerCase();
-  if (ob && reportedRecipient && reportedRecipient !== ob.toAddress) return;
-  if (!ob) return; // A mailbox notification must correlate to an Outvexa submission.
-  const recipient = ob.toAddress;
-  const lead = recipient ? await db().lead.findUnique({ where: { workspaceId_emailNormalized: { workspaceId, emailNormalized: recipient } } }) : null;
+  const correlated = ob && (!reportedRecipient || reportedRecipient === ob.toAddress.toLowerCase());
+  if (!correlated) ob = null;
+  const recipient = ob?.toAddress.toLowerCase() ?? reportedRecipient ?? null;
+  const lead = ob && recipient ? await db().lead.findUnique({ where: { workspaceId_emailNormalized: { workspaceId, emailNormalized: recipient } } }) : null;
   const failureClass = bounceFailureClass(b.status, b.diagnostic);
-  const type = b.hard ? 'BOUNCED_HARD' : 'BOUNCED_SOFT';
-  const key = `${type}:${ob?.id ?? lead?.id}:${b.hard ? '' : messageId}`;
-  await db().emailEvent.upsert({ where: { dedupeKey: key }, update: {}, create: { workspaceId, type, leadId: lead?.id ?? null, campaignId: ob?.campaignId, enrollmentId: ob?.enrollmentId, outboundEmailId: ob?.id, emailMessageId: messageId, emailAccountId: accountId, dedupeKey: key, metadata: { status: b.status, diagnostic: b.diagnostic?.slice(0, 500) ?? null, failureClass, recipient } } });
-  if (b.hard && failureClass === 'INVALID_RECIPIENT' && recipient) {
-    await addSuppression(workspaceId, { type: 'EMAIL', value: recipient, reason: 'HARD_BOUNCE', source: 'bounce', note: b.status ?? undefined }, WORKER_ACTOR);
+  const confirmed = b.status?.startsWith('4.') || b.status?.startsWith('5.') || b.smtpCode || b.action === 'failed' || failureClass === 'INVALID_RECIPIENT';
+  const type = !ob || !confirmed ? 'DSN_REPORTED' : b.hard ? 'BOUNCED_HARD' : 'BOUNCED_SOFT';
+  const key = ob && type !== 'DSN_REPORTED' ? `${type}:${ob.id}:` : `DSN:${accountId}:${messageId}`;
+  // Reuse existing soft events created before DSN identities became submission-based.
+  const previous = ob && type === 'BOUNCED_SOFT'
+    ? await db().emailEvent.findFirst({ where: { outboundEmailId: ob.id, type }, select: { dedupeKey: true } })
+    : null;
+  const dedupeKey = previous?.dedupeKey ?? key;
+  await db().emailEvent.upsert({ where: { dedupeKey }, update: {}, create: {
+    workspaceId, type, leadId: lead?.id ?? null, campaignId: ob?.campaignId, enrollmentId: ob?.enrollmentId,
+    outboundEmailId: ob?.id, emailMessageId: messageId, emailAccountId: accountId, dedupeKey, occurredAt: m.date,
+    metadata: { status: b.status, diagnostic: b.diagnostic?.slice(0, 500) ?? null, failureClass, recipient,
+      originalMessageId: b.originalMessageId, originalSender: b.originalSender ?? null, smtpCode: b.smtpCode ?? null,
+      action: b.action ?? null, remoteMta: b.remoteMta ?? null, report: b.report ?? null, correlated: !!ob },
+  } });
+  if (!ob || type === 'DSN_REPORTED') return;
+  const action = b.hard ? hardBounceAction(failureClass) : null;
+  if ((action === 'invalidate' || action === 'suppress') && recipient) {
+    await addSuppression(workspaceId, { type: 'EMAIL', value: recipient, reason: 'HARD_BOUNCE', source: 'bounce', note: `${b.status ?? 'DSN'} ${failureClass} · ${dedupeKey}` }, WORKER_ACTOR);
   }
   await maybeAutoPauseMailboxOnBounce(workspaceId, accountId);
   if (!lead) return;
-  if (b.hard && failureClass !== 'INVALID_RECIPIENT') {
-    // Any other permanent failure (blocked as spam, mailbox full, rejected by policy): sending this prospect the next
-    // follow-up would only bounce again and push the mailbox toward its bounce-rate pause. Stop this sequence.
+  if (action === 'stop') {
+    // A sender-side rejection (spam/policy block, authentication): stop this sequence so the next follow-up does not
+    // bounce again, but keep the address, because the same prospect may accept mail once the sender issue is fixed.
     await stopEnrollmentsForLead(workspaceId, lead.id, 'STOPPED_BOUNCED', `hard bounce ${b.status ?? ''}`.trim(), ob?.campaignId ?? undefined);
   }
-  if (b.hard && failureClass === 'INVALID_RECIPIENT') {
-    if (lead.status !== 'BOUNCED') await db().lead.update({ where: { id: lead.id }, data: { status: 'BOUNCED', emailVerificationStatus: 'INVALID', statusChanges: { create: { workspaceId, fromStatus: lead.status, toStatus: 'BOUNCED', reason: `bounce ${b.status ?? ''}` } } } });
+  if (action === 'invalidate' || action === 'suppress') {
+    await db().$transaction(async (tx) => {
+      const changed = await tx.lead.updateMany({
+        where: { id: lead.id, workspaceId, emailNormalized: recipient ?? '', status: lead.status, NOT: { status: { in: ['BOUNCED', 'UNSUBSCRIBED'] } } },
+        data: { status: 'BOUNCED', ...(action === 'invalidate' ? { emailVerificationStatus: 'INVALID' as const } : {}) },
+      });
+      if (changed.count) await tx.leadStatusChange.create({ data: { leadId: lead.id, workspaceId, fromStatus: lead.status, toStatus: 'BOUNCED', reason: `bounce ${b.status ?? ''}` } });
+    });
     await emitEvent(workspaceId, 'email.bounced', `bounce:${lead.id}`, { leadId: lead.id, status: b.status, campaignId: ob?.campaignId });
   }
 }
@@ -291,8 +311,9 @@ export async function classifyMessage(workspaceId: string, messageId: string) {
 async function applyCategoryEffects(workspaceId: string, leadId: string, fromAddress: string, r: { category: string; unsubscribeIntent: boolean }, messageId: string) {
   const { setLeadStatus } = await import('./leads.js');
   const lead = await db().lead.findUniqueOrThrow({ where: { id: leadId } });
+  const address = fromAddress.trim().toLowerCase() || lead.emailNormalized;
   if (r.unsubscribeIntent || r.category === 'UNSUBSCRIBE') {
-    await addSuppression(workspaceId, { type: 'EMAIL', value: lead.emailNormalized, reason: 'UNSUBSCRIBED', source: 'reply_classifier' }, WORKER_ACTOR);
+    await addSuppression(workspaceId, { type: 'EMAIL', value: address, reason: 'UNSUBSCRIBED', source: 'reply_classifier' }, WORKER_ACTOR);
     const message = await db().emailMessage.findFirst({
       where: { id: messageId, workspaceId },
       select: { emailAccountId: true, conversation: { select: { campaignId: true } } },
@@ -304,7 +325,7 @@ async function applyCategoryEffects(workspaceId: string, leadId: string, fromAdd
     await setLeadStatus(workspaceId, leadId, 'UNSUBSCRIBED', 'asked to stop in reply', WORKER_ACTOR);
   }
   if (r.category === 'COMPLAINT') {
-    await addSuppression(workspaceId, { type: 'EMAIL', value: lead.emailNormalized, reason: 'COMPLAINT', source: 'reply_classifier' }, WORKER_ACTOR);
+    await addSuppression(workspaceId, { type: 'EMAIL', value: address, reason: 'COMPLAINT', source: 'reply_classifier' }, WORKER_ACTOR);
     const enr = await db().sequenceEnrollment.findFirst({ where: { leadId }, orderBy: { enrolledAt: 'desc' } });
     const sourceMessage = await db().emailMessage.findFirst({ where: { id: messageId, workspaceId }, select: { emailAccountId: true } });
     await db().emailEvent.upsert({ where: { dedupeKey: `COMPLAINED:${messageId}` }, update: {}, create: { workspaceId, type: 'COMPLAINED', leadId, campaignId: enr?.campaignId, enrollmentId: enr?.id, emailMessageId: messageId, emailAccountId: sourceMessage?.emailAccountId, dedupeKey: `COMPLAINED:${messageId}`, metadata: { source: 'reply_classifier', note: 'Detected from reply content; provider complaint feedback is not available for mailbox sending.' } } });
@@ -405,6 +426,33 @@ export async function updateConversation(workspaceId: string, id: string, input:
   return updated;
 }
 
+async function requireEligibleInboxRecipient(workspaceId: string, address: string | undefined, opts: { replyingToProspect?: boolean } = {}) {
+  const email = address?.trim().toLowerCase();
+  if (!email) throw new AppError('NOT_ELIGIBLE', 'The conversation has no recipient address', 409);
+  if ((await isSuppressed(workspaceId, email)).suppressed) throw new AppError('SUPPRESSED', 'That address is on the suppression list', 409);
+  const lead = await db().lead.findUnique({ where: { workspaceId_emailNormalized: { workspaceId, emailNormalized: email } } });
+  if (!lead) throw new AppError('NOT_ELIGIBLE', 'The recipient needs a verified Outvexa lead record', 409);
+  // A prospect who wrote to us has a working mailbox, so the Microsoft-host verification hold does not apply to replies.
+  const eligibility = await canContact(workspaceId, lead, { skipMailHostCheck: opts.replyingToProspect });
+  if (!eligibility.allowed) throw new AppError('NOT_ELIGIBLE', eligibility.reasons.join('; '), 409);
+}
+
+async function authorizeInboxSend(workspaceId: string, accountId: string, to: string | undefined, opts: { replyingToProspect?: boolean } = {}) {
+  const auth = await getAuth(accountId);
+  const [account, workspace] = await Promise.all([
+    db().emailAccount.findFirst({ where: { id: accountId, workspaceId, status: 'CONNECTED', operatorPaused: false } }),
+    db().workspace.findUniqueOrThrow({ where: { id: workspaceId }, select: { settings: true } }),
+  ]);
+  if (!account) throw new AppError('ACCOUNT_NOT_CONNECTED', 'The original mailbox is not available to send', 409);
+  if (readSettings(workspace.settings).emergencyPause) throw new AppError('OUTREACH_PAUSED', 'Workspace emergency pause is active', 409);
+  const name = account.emailAddress.split('@').at(-1)?.toLowerCase() ?? '';
+  const domain = await db().domain.findUnique({ where: { workspaceId_name: { workspaceId, name } } });
+  const hold = mailboxAuthenticationReason(domain, account);
+  if (hold) throw new AppError('NOT_ELIGIBLE', hold, 409);
+  await requireEligibleInboxRecipient(workspaceId, to, opts);
+  return auth;
+}
+
 export const ReplySchema = z.object({ bodyText: z.string().min(1).max(20000), idempotencyKey: z.string().min(8).max(100).optional() });
 
 /** Queue a reply. It is always sent from the conversation's original mailbox. */
@@ -414,6 +462,13 @@ export async function queueReply(workspaceId: string, conversationId: string, in
   const c = await db().conversation.findFirst({ where: { id: conversationId, workspaceId }, include: { emailAccount: true } });
   if (!c) throw NotFound('Conversation');
   if (c.emailAccount.status !== 'CONNECTED') throw new AppError('ACCOUNT_NOT_CONNECTED', `The original mailbox ${c.emailAccount.emailAddress} is ${c.emailAccount.status}; reconnect it to reply.`, 409);
+  const lastInbound = await db().emailMessage.findFirst({
+    where: { workspaceId, conversationId, direction: 'INBOUND', isBounce: false }, orderBy: { sentAt: 'desc' },
+  });
+  const last = lastInbound ?? await db().emailMessage.findFirst({
+    where: { workspaceId, conversationId, direction: 'OUTBOUND' }, orderBy: { sentAt: 'desc' },
+  });
+  await requireEligibleInboxRecipient(workspaceId, lastInbound ? lastInbound.fromAddress : last?.toAddresses[0], { replyingToProspect: !!lastInbound });
   const key = input.idempotencyKey ?? randomUUID();
   await enqueue(QUEUES.replySend, 'reply.send', { workspaceId, conversationId, bodyText: input.bodyText, userId: actor.userId, key }, { jobId: `reply-${key}`, attempts: 1 });
   await audit(workspaceId, actor, 'conversation.reply_queued', { type: 'conversation', id: conversationId });
@@ -424,7 +479,7 @@ export async function queueReply(workspaceId: string, conversationId: string, in
 export async function sendReply(workspaceId: string, conversationId: string, bodyText: string, userId: string | null) {
   blockBrowserE2eDelivery('inbox.reply');
   const c = await db().conversation.findFirstOrThrow({ where: { id: conversationId, workspaceId }, include: { emailAccount: true, messages: { orderBy: { sentAt: 'asc' } } } });
-  const lastInbound = [...c.messages].reverse().find((m) => m.direction === 'INBOUND') ?? c.messages[c.messages.length - 1];
+  const lastInbound = [...c.messages].reverse().find((m) => m.direction === 'INBOUND' && !m.isBounce) ?? [...c.messages].reverse().find((m) => m.direction === 'OUTBOUND');
   if (!lastInbound) throw new AppError('CONFLICT', 'Conversation has no messages', 409);
   const to = lastInbound.direction === 'INBOUND' ? lastInbound.fromAddress : lastInbound.toAddresses[0];
   const ws = await db().workspace.findUniqueOrThrow({ where: { id: workspaceId } });
@@ -434,7 +489,8 @@ export async function sendReply(workspaceId: string, conversationId: string, bod
   const subject = c.subject?.toLowerCase().startsWith('re:') ? c.subject : `Re: ${c.subject ?? ''}`;
   const refs = [...lastInbound.references, lastInbound.internetMessageId].filter(Boolean) as string[];
   const text = c.emailAccount.signatureText ? `${bodyText}\n\n${c.emailAccount.signatureText}` : bodyText;
-  const res = await adapters().email[c.emailAccount.provider].send(await getAuth(c.emailAccountId), {
+  const auth = await authorizeInboxSend(workspaceId, c.emailAccountId, to, { replyingToProspect: lastInbound.direction === 'INBOUND' });
+  const res = await adapters().email[c.emailAccount.provider].send(auth, {
     from: { address: c.emailAccount.emailAddress, name: c.emailAccount.displayName ?? ws.senderLegalName ?? undefined }, to, subject, text,
     messageId, inReplyTo: lastInbound.internetMessageId ?? undefined, references: refs, threadId: c.providerThreadId.startsWith('<') ? undefined : c.providerThreadId,
     headers: { [OUTBOUND_HEADER]: `reply-${id}` },
@@ -455,7 +511,7 @@ export async function queueForward(workspaceId: string, conversationId: string, 
   if (!c) throw NotFound('Conversation');
   if (c.emailAccount.status !== 'CONNECTED') throw new AppError('ACCOUNT_NOT_CONNECTED', `The mailbox ${c.emailAccount.emailAddress} is ${c.emailAccount.status}`, 409);
   const to = input.to.toLowerCase();
-  if ((await (await import('./compliance.js')).isSuppressed(workspaceId, to)).suppressed) throw new AppError('SUPPRESSED', 'That address is on the suppression list', 409);
+  await requireEligibleInboxRecipient(workspaceId, to);
   const key = input.idempotencyKey ?? randomUUID();
   await enqueue(QUEUES.replySend, 'reply.forward', { workspaceId, conversationId, to, note: input.note, userId: actor.userId, key }, { jobId: `fwd-${key}`, attempts: 1 });
   await audit(workspaceId, actor, 'conversation.forward_queued', { type: 'conversation', id: conversationId }, { to });
@@ -470,7 +526,8 @@ export async function sendForward(workspaceId: string, conversationId: string, t
   const quoted = c.messages.map((m) => `---------- ${m.direction === 'INBOUND' ? 'From' : 'Sent by'} ${m.fromAddress} on ${m.sentAt.toUTCString()}\nSubject: ${m.subject ?? ''}\n\n${(m.bodyText ?? '').slice(0, 20000)}`).join('\n\n');
   const text = `${note ? `${note}\n\n` : ''}${quoted}`;
   const id = randomUUID();
-  await adapters().email[c.emailAccount.provider].send(await getAuth(c.emailAccountId), {
+  const auth = await authorizeInboxSend(workspaceId, c.emailAccountId, to);
+  await adapters().email[c.emailAccount.provider].send(auth, {
     from: { address: c.emailAccount.emailAddress, name: c.emailAccount.displayName ?? undefined }, to, subject: `Fwd: ${c.subject ?? ''}`, text,
     messageId: `<${id}@${c.emailAccount.emailAddress.split('@')[1]}>`, headers: { [OUTBOUND_HEADER]: `fwd-${id}` },
   });

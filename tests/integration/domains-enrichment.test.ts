@@ -3,6 +3,7 @@ import { Resolver } from 'node:dns/promises';
 import { db } from '../../backend/src/core/db.js';
 import { encryptSecret } from '../../backend/src/services/workspace.js';
 import * as domains from '../../backend/src/services/domains.js';
+import { verifyLead } from '../../backend/src/services/intelligence.js';
 import * as enrichment from '../../backend/src/services/enrichment.js';
 import { resetDb, installFakes, createUserSession, addLead, addMailbox } from '../helpers/harness.js';
 import { fakeDns } from '../helpers/fakes.js';
@@ -144,4 +145,32 @@ describe('verification waterfall', () => {
     expect(r.email).toBe('ana@acme.io');
     expect(r.note).toMatch(/verify it/);
   });
+});
+
+
+it('keeps the newer normalized verification when provider requests finish out of order', async () => {
+  const s = await createUserSession('verify-order@example.test');
+  await integ(s.workspaceId, 'mailsso');
+  await setSettings(s.workspaceId, { verifierProvider: 'mailsso' });
+  const lead = await addLead(s.workspaceId, 'prospect@example.test', { emailVerificationStatus: 'UNVERIFIED', emailVerifiedAt: null });
+  let signalStarted!: () => void;
+  let finishSlow!: (result: { result: 'VALID'; raw: string }) => void;
+  const started = new Promise<void>((resolve) => { signalStarted = resolve; });
+  const slowResult = new Promise<{ result: 'VALID'; raw: string }>((resolve) => { finishSlow = resolve; });
+  vi.spyOn(fakes.mailsso, 'verify')
+    .mockImplementationOnce(() => { signalStarted(); return slowResult; })
+    .mockResolvedValueOnce({ result: 'INVALID', raw: 'invalid' })
+    .mockRejectedValueOnce(new Error('provider unavailable'));
+  const slow = verifyLead(s.workspaceId, lead.id);
+  await started;
+  try {
+    await verifyLead(s.workspaceId, lead.id);
+  } finally {
+    finishSlow({ result: 'VALID', raw: 'valid' });
+    expect(await slow).toMatchObject({ result: 'INVALID' });
+  }
+  await expect(verifyLead(s.workspaceId, lead.id)).rejects.toThrow('provider unavailable');
+  const latest = await db().emailVerification.findMany({ where: { leadId: lead.id }, orderBy: { createdAt: 'desc' } });
+  expect(latest.map((row) => row.result)).toEqual(['INVALID', 'VALID']);
+  expect(await db().lead.findUniqueOrThrow({ where: { id: lead.id } })).toMatchObject({ emailVerificationStatus: 'INVALID', emailVerifiedAt: latest[0].createdAt });
 });

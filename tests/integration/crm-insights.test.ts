@@ -111,7 +111,11 @@ describe('inbox star / archive / forward', () => {
     expect((await inbox.listConversations(s.workspaceId, { page: 1, pageSize: 30 })).total).toBe(0);
     expect((await inbox.listConversations(s.workspaceId, { page: 1, pageSize: 30, archived: 'true' })).total).toBe(1);
 
-    const r = await s.agent.post(`/api/v1/w/${s.workspaceId}/conversations/${conv.id}/forward`).set('x-csrf-token', s.csrf).send({ to: 'colleague@ourco.com', note: 'FYI' });
+    const forwardPath = `/api/v1/w/${s.workspaceId}/conversations/${conv.id}/forward`;
+    const unchecked = await s.agent.post(forwardPath).set('x-csrf-token', s.csrf).send({ to: 'colleague@ourco.com' });
+    expect(unchecked.status).toBe(409);
+    await addLead(s.workspaceId, 'colleague@ourco.com');
+    const r = await s.agent.post(forwardPath).set('x-csrf-token', s.csrf).send({ to: 'colleague@ourco.com', note: 'FYI' });
     expect(r.status).toBe(202);
     await inbox.sendForward(s.workspaceId, conv.id, 'colleague@ourco.com', 'FYI', s.userId);
     const sent = fakes.gmail.sent.at(-1)!;

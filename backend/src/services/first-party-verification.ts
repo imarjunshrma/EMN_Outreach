@@ -66,7 +66,18 @@ export async function createVerification(workspaceId: string, email: string, opt
     const shouldRecheckPrimary = cached && opts.leadId && BACKUP_EMAIL_RESULTS.some(status => status === cached.result)
       && await tx.lead.count({ where: { id: opts.leadId, workspaceId, emailNormalized: normalized, secondaryEmail: { not: null } } });
     const currentCached = !shouldRecheckPrimary && cached && (cached.details as { datasetVersion?: string } | null)?.datasetVersion === dictionaries.datasetVersion ? cached : null;
-    if (currentCached && !opts.batchId && !opts.force) return { id: currentCached.id, status: currentCached.result, cached: true, details: currentCached.details };
+    if (currentCached && !opts.batchId && !opts.force) {
+      const details = currentCached.details as { evidenceAt?: string; checkedAt?: string } | null;
+      const evidenceAt = new Date(details?.evidenceAt ?? details?.checkedAt ?? currentCached.createdAt);
+      if (opts.leadId && !opts.backup && Number.isFinite(evidenceAt.getTime())) {
+        await tx.lead.updateMany({
+          where: { id: opts.leadId, workspaceId, emailNormalized: normalized, status: { notIn: ['BOUNCED', 'UNSUBSCRIBED'] },
+            OR: [{ emailVerifiedAt: null }, { emailVerifiedAt: { lt: evidenceAt } }] },
+          data: { emailVerificationStatus: currentCached.result, emailVerifiedAt: evidenceAt },
+        });
+      }
+      return { id: currentCached.id, status: currentCached.result, cached: true, details: currentCached.details };
+    }
     // A forced re-check ("Retry verification") must run a fresh probe, so it never copies a cached result into the batch.
     if (currentCached && opts.batchId && !opts.force) {
       const copy = await tx.emailVerification.create({ data: { workspaceId, batchId: opts.batchId, email: normalized, provider: 'first-party-dns', result: currentCached.result, rawResult: currentCached.rawResult, details: currentCached.details as Prisma.InputJsonValue, expiresAt: currentCached.expiresAt, ...(opts.leadId ? { leadId: opts.leadId } : {}) } });
@@ -294,7 +305,7 @@ export async function processFirstPartyVerification(workspaceId: string, verific
   }) : null;
   const stored = {
     ...result, primaryStatus: classification, evidenceStrength, verificationMethod: method,
-    ...sourceColumns(row.details), state: 'COMPLETE', checkedAt: checkedAt.toISOString(),
+    ...sourceColumns(row.details), state: 'COMPLETE', checkedAt: checkedAt.toISOString(), evidenceAt: new Date(startedAt).toISOString(),
   };
   await db().$transaction(async (tx) => {
     const updated = await tx.emailVerification.updateMany({ where: { id: row.id, workspaceId, rawResult: 'processing', step: attempt }, data: {
@@ -307,7 +318,7 @@ export async function processFirstPartyVerification(workspaceId: string, verific
     } });
     const linkedLeadId = row.leadId ?? (await tx.lead.findUnique({ where: { workspaceId_emailNormalized: { workspaceId, emailNormalized: row.email } }, select: { id: true } }))?.id;
     if (linkedLeadId) {
-      await tx.lead.updateMany({ where: { id: linkedLeadId, workspaceId, emailNormalized: row.email, status: { not: 'BOUNCED' }, OR: [{ emailVerifiedAt: null }, { emailVerifiedAt: { lte: new Date(startedAt) } }] }, data: { emailVerificationStatus: classification, emailVerifiedAt: checkedAt } });
+      await tx.lead.updateMany({ where: { id: linkedLeadId, workspaceId, emailNormalized: row.email, status: { notIn: ['BOUNCED', 'UNSUBSCRIBED'] }, OR: [{ emailVerifiedAt: null }, { emailVerifiedAt: { lt: new Date(startedAt) } }] }, data: { emailVerificationStatus: classification, emailVerifiedAt: new Date(startedAt) } });
       if (!row.leadId) await tx.emailVerification.updateMany({ where: { id: row.id, workspaceId, leadId: null }, data: { leadId: linkedLeadId } });
     }
     if (row.batchId) {
@@ -328,24 +339,26 @@ export async function checkFirstPartyBackup(workspaceId: string, verificationId:
     select: { id: true, email: true, leadId: true, result: true, details: true },
   });
   if (!row?.leadId) return;
-  const details = row.details as { state?: string; checkedAt?: string; backup?: BackupContext } | null;
-  if (details?.state !== 'COMPLETE' || !details.checkedAt) return;
+  const details = row.details as { state?: string; checkedAt?: string; evidenceAt?: string; backup?: BackupContext } | null;
+  const evidenceAt = details?.evidenceAt ?? details?.checkedAt;
+  if (details?.state !== 'COMPLETE' || !evidenceAt) return;
   if (details.backup) {
     if (row.result === 'VALID') {
-      await promoteVerifiedBackup(workspaceId, row.leadId, details.backup.previousEmail, row.email, new Date(details.backup.previousCheckedAt), new Date(details.checkedAt));
+      await promoteVerifiedBackup(workspaceId, row.leadId, details.backup.previousEmail, row.email, new Date(details.backup.previousCheckedAt), new Date(evidenceAt));
     }
     return;
   }
   if (!BACKUP_EMAIL_RESULTS.some(status => status === row.result)) return;
   const candidate = await findBackupCandidate(workspaceId, row.leadId, row.email);
-  if (!candidate || candidate.checkedAt.toISOString() !== details.checkedAt) return;
+  if (!candidate || candidate.checkedAt.toISOString() !== evidenceAt) return;
   const check = await createVerification(workspaceId, candidate.backup, {
-    leadId: row.leadId, backup: { previousEmail: row.email, previousCheckedAt: details.checkedAt },
+    leadId: row.leadId, backup: { previousEmail: row.email, previousCheckedAt: evidenceAt },
   });
   if (check.cached) {
-    const evidence = check.details as { state?: string; checkedAt?: string } | null;
-    if (check.status === 'VALID' && evidence?.state === 'COMPLETE' && evidence.checkedAt) {
-      await promoteVerifiedBackup(workspaceId, row.leadId, row.email, candidate.backup, candidate.checkedAt, new Date(evidence.checkedAt));
+    const evidence = check.details as { state?: string; checkedAt?: string; evidenceAt?: string } | null;
+    const backupEvidenceAt = evidence?.evidenceAt ?? evidence?.checkedAt;
+    if (check.status === 'VALID' && evidence?.state === 'COMPLETE' && backupEvidenceAt) {
+      await promoteVerifiedBackup(workspaceId, row.leadId, row.email, candidate.backup, candidate.checkedAt, new Date(backupEvidenceAt));
     }
     return;
   }
@@ -380,10 +393,10 @@ export async function failFirstPartyVerification(workspaceId: string, verificati
       verificationId: row.id, attempt: row.step, method: 'WORKER', evidence: { error: safe }, durationMs: 0,
     } });
     await tx.lead.updateMany({
-      where: { workspaceId, emailNormalized: row.email, status: { not: 'BOUNCED' },
-        OR: [{ emailVerifiedAt: null }, { emailVerifiedAt: { lte: row.createdAt } }],
+      where: { workspaceId, emailNormalized: row.email, status: { notIn: ['BOUNCED', 'UNSUBSCRIBED'] },
+        OR: [{ emailVerifiedAt: null }, { emailVerifiedAt: { lt: row.createdAt } }],
       },
-      data: { emailVerificationStatus: 'TEMPORARY_FAILURE', emailVerifiedAt: checkedAt },
+      data: { emailVerificationStatus: 'TEMPORARY_FAILURE', emailVerifiedAt: row.createdAt },
     });
     if (row.batchId) {
       const batch = await tx.emailVerificationBatch.findFirst({ where: { id: row.batchId, workspaceId } });

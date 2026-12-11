@@ -1,6 +1,7 @@
 import { IMPORT_FIELDS, importCountryCode, suggestLeadImportMapping } from '../../../shared/src/lead-import.js';
 import { assessWorkspaceExclusions, isCurrentQualificationScore } from '../../../shared/src/personalization-gates.js';
 import { getImportExclusions, prospectExclusionSubject } from './knowledge-import-apply.js';
+import { canContact } from './compliance.js';
 import { emptyTracking, trackingTotals } from './tracking-analytics.js';
 import { z } from 'zod';
 import { parse } from 'csv-parse/sync';
@@ -191,8 +192,16 @@ export async function getLead(workspaceId: string, id: string) {
     },
   });
   if (!lead) throw NotFound('Lead');
-  const tracking = await trackingTotals(workspaceId, 'prospect', lead.id);
-  return { ...lead, lifetimeTracking: tracking.get(lead.id) ?? emptyTracking };
+  const [tracking, emailEligibility] = await Promise.all([
+    trackingTotals(workspaceId, 'prospect', lead.id), canContact(workspaceId, lead, {}),
+  ]);
+  const verifiedAt = lead.emailVerifiedAt?.toISOString();
+  const verificationProvider = verifiedAt ? lead.verifications.find((row) => {
+    const detail = row.details as { evidenceAt?: string; checkedAt?: string } | null;
+    return row.result === lead.emailVerificationStatus
+      && [row.createdAt.toISOString(), detail?.evidenceAt, detail?.checkedAt].includes(verifiedAt);
+  })?.provider ?? null : null;
+  return { ...lead, emailEligibility, verificationProvider, lifetimeTracking: tracking.get(lead.id) ?? emptyTracking };
 }
 
 export async function setLeadStatus(workspaceId: string, leadId: string, status: (typeof LEAD_STATUSES)[number], reason: string, actor: Actor) {

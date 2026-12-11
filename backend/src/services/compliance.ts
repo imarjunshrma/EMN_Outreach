@@ -8,6 +8,7 @@ import { verifyPayload } from '../core/crypto.js';
 import type { WorkspaceSettings } from './workspace.js';
 import { assessWorkspaceExclusions, isCurrentQualificationScore } from '../../../shared/src/personalization-gates.js';
 import { getImportExclusions, prospectExclusionSubject, prospectQualificationScore } from './knowledge-import-apply.js';
+import { MICROSOFT_HOLD_REASONS, resolveMailHost } from './mail-host.js';
 
 // Suppression list, unsubscribe processing and country rules.
 // Technical safeguards only — not legal advice.
@@ -29,17 +30,28 @@ export async function addSuppression(
   actor: Actor,
 ) {
   const value = input.value.trim().toLowerCase().replace(/^@/, '');
-  const entry = await db().suppressionEntry.upsert({
-    where: { workspaceId_type_value: { workspaceId, type: input.type, value } },
-    update: {},
-    create: { workspaceId, type: input.type, value, reason: input.reason, source: input.source, note: input.note },
+  const key = { workspaceId, type: input.type, value };
+  const optOut = ['UNSUBSCRIBED', 'COMPLAINT', 'DO_NOT_CONTACT_REQUEST'] as const;
+  const entry = await db().$transaction(async tx => {
+    const data = { ...key, reason: input.reason, source: input.source, note: input.note };
+    const created = await tx.suppressionEntry.createMany({ data: [data], skipDuplicates: true });
+    const upgraded = !created.count && optOut.some(reason => reason === input.reason)
+      ? await tx.suppressionEntry.updateMany({
+        where: { ...key, reason: { notIn: [...optOut] } },
+        data: { reason: input.reason, source: input.source, note: input.note },
+      })
+      : null;
+    const row = await tx.suppressionEntry.findUniqueOrThrow({ where: { workspaceId_type_value: key } });
+    if (created.count || upgraded?.count) await audit(workspaceId, actor, 'suppression.added', { type: 'suppression', id: row.id }, {
+      type: input.type, reason: input.reason, source: input.source,
+    }, tx);
+    return row;
   });
   // Stop every active sequence for this address/domain.
   const leads = await db().lead.findMany({ where: { workspaceId, ...(input.type === 'EMAIL' ? { emailNormalized: value } : { emailNormalized: { endsWith: `@${value}` } }) }, select: { id: true } });
   const { stopEnrollmentsForLead } = await import('./engine.js');
   const status = input.reason === 'UNSUBSCRIBED' ? 'STOPPED_UNSUBSCRIBED' : input.reason === 'HARD_BOUNCE' ? 'STOPPED_BOUNCED' : input.reason === 'COMPLAINT' ? 'STOPPED_COMPLAINT' : 'STOPPED_SUPPRESSED';
   for (const l of leads) await stopEnrollmentsForLead(workspaceId, l.id, status, `suppressed: ${input.reason}`);
-  await audit(workspaceId, actor, 'suppression.added', { type: 'suppression', id: entry.id }, { type: input.type, reason: input.reason, source: input.source });
   return entry;
 }
 
@@ -66,7 +78,7 @@ export function emailVerificationPolicyReasons(input: {
   if (!allowed && input.status === 'CATCH_ALL') reasons.push('catch-all domains are blocked in email verification settings');
   else if (!allowed && input.status !== 'INVALID') reasons.push(`email not eligible for sending (${input.status})`);
   if (input.roleBased && settings.verificationRolePolicy !== 'allow') reasons.push(`role-based address policy is ${settings.verificationRolePolicy}`);
-  if (allowed && (!input.verifiedAt || now - input.verifiedAt.getTime() > settings.verificationFreshnessDays * 86_400_000)) reasons.push('email verification is stale or has no verification timestamp');
+  if (allowed && (!input.verifiedAt || input.verifiedAt.getTime() > now || now - input.verifiedAt.getTime() >= settings.verificationFreshnessDays * 86_400_000)) reasons.push('email verification is stale or has no verification timestamp');
   return reasons;
 }
 
@@ -96,16 +108,17 @@ export async function importSuppressions(workspaceId: string, csv: Buffer, actor
 export async function processUnsubscribe(token: string, secret: string) {
   const p = verifyPayload<{ w: string; e: string; l: string | null; o?: string }>(secret, token);
   if (!p) throw new AppError('INVALID_TOKEN', 'This unsubscribe link is invalid', 400);
+  const email = p.e.trim().toLowerCase();
   const ws = await db().workspace.findUnique({ where: { id: p.w } });
   if (!ws) throw new AppError('INVALID_TOKEN', 'This unsubscribe link is invalid', 400);
-  await addSuppression(p.w, { type: 'EMAIL', value: p.e, reason: 'UNSUBSCRIBED', source: 'unsubscribe_link' }, { type: 'SYSTEM' });
-  const lead = await db().lead.findUnique({ where: { workspaceId_emailNormalized: { workspaceId: p.w, emailNormalized: p.e } } });
+  await addSuppression(p.w, { type: 'EMAIL', value: email, reason: 'UNSUBSCRIBED', source: 'unsubscribe_link' }, { type: 'SYSTEM' });
+  const lead = await db().lead.findUnique({ where: { workspaceId_emailNormalized: { workspaceId: p.w, emailNormalized: email } } });
   if (lead) {
     if (lead.status !== 'UNSUBSCRIBED') {
       await db().lead.update({ where: { id: lead.id }, data: { status: 'UNSUBSCRIBED', statusChanges: { create: { workspaceId: p.w, fromStatus: lead.status, toStatus: 'UNSUBSCRIBED', reason: 'unsubscribe link' } } } });
     }
     const outbound = p.o ? await db().outboundEmail.findFirst({
-      where: { id: p.o, workspaceId: p.w, toAddress: p.e, enrollment: { leadId: lead.id } },
+      where: { id: p.o, workspaceId: p.w, toAddress: email, enrollment: { leadId: lead.id } },
       select: { id: true, campaignId: true, enrollmentId: true, emailAccountId: true },
     }) : null;
     const attribution = outbound ? { outboundEmailId: outbound.id, campaignId: outbound.campaignId, enrollmentId: outbound.enrollmentId, emailAccountId: outbound.emailAccountId } : {};
@@ -113,7 +126,7 @@ export async function processUnsubscribe(token: string, secret: string) {
       workspaceId: p.w, type: 'UNSUBSCRIBED', leadId: lead.id, ...attribution, dedupeKey: `UNSUBSCRIBED:${lead.id}`, metadata: { source: 'link' },
     } });
   }
-  await publish(p.w, 'lead.unsubscribed', { email: p.e });
+  await publish(p.w, 'lead.unsubscribed', { email });
   return { workspaceName: ws.senderLegalName ?? ws.name };
 }
 
@@ -153,7 +166,7 @@ export async function deleteRule(workspaceId: string, id: string, actor: Actor) 
 }
 
 /** Full eligibility check used at enrollment AND again right before every send. */
-export async function canContact(workspaceId: string, lead: { id?: string; emailNormalized: string; country: string | null; lawfulBasis: LawfulBasisValue; status: string; emailVerificationStatus: string; emailVerifiedAt?: Date | null; qualificationReview?: string | null; qualificationReviewScoreId?: string | null }, opts: { icpId?: string | null }) {
+export async function canContact(workspaceId: string, lead: { id?: string; emailNormalized: string; country: string | null; lawfulBasis: LawfulBasisValue; status: string; emailVerificationStatus: string; emailVerifiedAt?: Date | null; qualificationReview?: string | null; qualificationReviewScoreId?: string | null }, opts: { icpId?: string | null; skipMailHostCheck?: boolean }) {
   if (lead.emailNormalized.startsWith('research-only:')) return { allowed: false, reasons: ['No email address has been supplied for this prospect.'] };
   const reasons: string[] = [];
   if (lead.qualificationReview === 'DISQUALIFIED' || lead.qualificationReview === 'NEEDS_REVIEW') reasons.push('held by qualification review');
@@ -180,13 +193,13 @@ export async function canContact(workspaceId: string, lead: { id?: string; email
   const { readSettings } = await import('./workspace.js');
   const settings = readSettings(ws?.settings);
   const recentCheck = await db().emailVerification.findFirst({ where: { workspaceId, email: lead.emailNormalized, provider: { in: ['first-party-dns', 'offline-disposable-list'] }, rawResult: { notIn: ['cancelled'] } }, orderBy: { createdAt: 'desc' }, select: { details: true, rawResult: true, result: true, expiresAt: true, createdAt: true } });
-  const details = recentCheck?.details as { attributes?: { disposable?: boolean; roleBased?: boolean } } | null;
+  const details = recentCheck?.details as { checkedAt?: string; evidenceAt?: string; attributes?: { disposable?: boolean; roleBased?: boolean } } | null;
   if (recentCheck && (!lead.emailVerifiedAt || recentCheck.createdAt > lead.emailVerifiedAt)) {
     if (['queued', 'processing'].includes(recentCheck.rawResult ?? '')) reasons.push('email verification is pending');
     if (recentCheck.result === 'TEMPORARY_FAILURE' || recentCheck.rawResult === 'failed') reasons.push('email verification temporarily failed');
   }
-  if (recentCheck?.expiresAt && recentCheck.expiresAt <= new Date() && lead.emailVerifiedAt && recentCheck.createdAt <= lead.emailVerifiedAt
-    && (recentCheck.details as { checkedAt?: string } | null)?.checkedAt === lead.emailVerifiedAt.toISOString()) {
+  if (recentCheck?.expiresAt && recentCheck.expiresAt <= new Date() && lead.emailVerifiedAt
+    && (details?.evidenceAt ?? details?.checkedAt) === lead.emailVerifiedAt.toISOString()) {
     reasons.push('email verification is stale or has no verification timestamp');
   }
   reasons.push(...emailVerificationPolicyReasons({
@@ -197,6 +210,16 @@ export async function canContact(workspaceId: string, lead: { id?: string; email
   const decision = evaluateCompliance(rules, { country: lead.country, lawfulBasis: lead.lawfulBasis, workspaceHasPostalAddress: !!ws?.postalAddress?.trim() });
   reasons.push(...decision.reasons);
   let retryAt: Date | undefined;
+  // Checked last among eligibility rules so a DNS lookup only runs for otherwise-sendable recipients.
+  if (!reasons.length && settings.verificationMicrosoftPolicy === 'block' && !opts.skipMailHostCheck) {
+    const domain = lead.emailNormalized.slice(lead.emailNormalized.lastIndexOf('@') + 1);
+    const host = await resolveMailHost(domain);
+    if (host === 'microsoft365' || host === 'microsoft_consumer') reasons.push(MICROSOFT_HOLD_REASONS[host]);
+    else if (host === 'unknown') {
+      reasons.push(MICROSOFT_HOLD_REASONS.unknown);
+      retryAt = new Date(Date.now() + 3_600_000);
+    }
+  }
   if (lead.id && !reasons.length) {
     const now = Date.now();
     const windowMs = 30 * 86_400_000;

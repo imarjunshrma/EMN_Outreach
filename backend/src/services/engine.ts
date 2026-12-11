@@ -1,6 +1,6 @@
 import { matchingUploadedLeadIds, uploadedMessages } from './uploaded-email-sequences.js';
 import { blockBrowserE2eDelivery } from '../core/browser-e2e-safety.js';
-import { CampaignSendingPolicy, mailboxAuthenticationReason, mailboxSendingPolicy, providerFailureClass } from './deliverability.js';
+import { bounceFailureClass, CampaignSendingPolicy, mailboxAuthenticationReason, mailboxSendingPolicy, providerFailureClass } from './deliverability.js';
 import { z } from 'zod';
 import { randomUUID } from 'node:crypto';
 import { db, Prisma } from '../core/db.js';
@@ -673,14 +673,21 @@ type StopStatus = 'STOPPED_REPLIED' | 'STOPPED_BOUNCED' | 'STOPPED_UNSUBSCRIBED'
 export async function stopEnrollmentsForLead(workspaceId: string, leadId: string, status: StopStatus, reason: string, onlyCampaignId?: string) {
   // Enrollments held for send reconciliation are included: a reply, opt-out or bounce must win over a later
   // reconciliation, otherwise proving the first send would resume follow-ups to a prospect who already responded.
-  const enrollments = await db().sequenceEnrollment.findMany({ where: { workspaceId, leadId, OR: [{ status: { in: ['ACTIVE', 'PAUSED'] } }, { status: 'FAILED', stopReason: UNCERTAIN_REASON }], ...(onlyCampaignId ? { campaignId: onlyCampaignId } : {}) } });
-  if (!enrollments.length) return 0;
-  const ids = enrollments.map((e) => e.id);
-  await db().$transaction([
-    db().sequenceEnrollment.updateMany({ where: { id: { in: ids } }, data: { status, stopReason: reason, completedAt: new Date(), nextActionAt: null } }),
-    db().outboundEmail.updateMany({ where: { enrollmentId: { in: ids }, status: { in: ['PENDING', 'AWAITING_APPROVAL', 'QUEUED'] } }, data: { status: 'CANCELLED', lastError: reason } }),
-  ]);
-  return ids.length;
+  return db().$transaction(async tx => {
+    const stopped = await tx.sequenceEnrollment.updateManyAndReturn({
+      where: {
+        workspaceId, leadId, ...(onlyCampaignId ? { campaignId: onlyCampaignId } : {}),
+        OR: [{ status: { in: ['ACTIVE', 'PAUSED'] } }, { status: 'FAILED', stopReason: UNCERTAIN_REASON }],
+      },
+      data: { status, stopReason: reason, completedAt: new Date(), nextActionAt: null },
+      select: { id: true },
+    });
+    if (stopped.length) await tx.outboundEmail.updateMany({
+      where: { enrollmentId: { in: stopped.map(e => e.id) }, status: { in: ['PENDING', 'AWAITING_APPROVAL', 'QUEUED'] } },
+      data: { status: 'CANCELLED', lastError: reason },
+    });
+    return stopped.length;
+  });
 }
 
 export async function stopEnrollment(workspaceId: string, enrollmentId: string, actor: Actor) {
@@ -714,14 +721,19 @@ export function pickVariant<T extends { label: string; weight: number }>(variant
 async function checkThresholds(c: { id: string; workspaceId: string; name: string; maxBounceRatePct: number; maxComplaints: number }) {
   const [sent, bounced, complaints] = await Promise.all([
     db().emailEvent.count({ where: { campaignId: c.id, type: 'SENT' } }),
-    db().emailEvent.count({ where: { campaignId: c.id, type: 'BOUNCED_HARD' } }),
+    db().emailEvent.count({ where: { campaignId: c.id, type: 'BOUNCED_HARD', OR: [{ outboundEmailId: null }, { outboundEmail: { sentAt: { not: null } } }] } }),
     db().emailEvent.count({ where: { campaignId: c.id, type: 'COMPLAINED' } }),
   ]);
   let reason: string | null = null;
   if (sent >= 20 && (bounced / sent) * 100 > c.maxBounceRatePct) reason = `Bounce rate ${((bounced / sent) * 100).toFixed(1)}% exceeded ${c.maxBounceRatePct}%`;
-  if (complaints >= c.maxComplaints) reason = `${complaints} complaint(s) recorded (limit ${c.maxComplaints})`;
+  if (complaints > 0 && complaints >= c.maxComplaints) reason = `${complaints} complaint(s) recorded (limit ${c.maxComplaints})`;
   if (reason) {
-    await pauseCampaign(c.workspaceId, c.id, `Auto-paused: ${reason}`, WORKER_ACTOR);
+    try {
+      await pauseCampaign(c.workspaceId, c.id, `Auto-paused: ${reason}`, WORKER_ACTOR);
+    } catch (error) {
+      if (error instanceof AppError && ['CAMPAIGN_STATE', 'CONFLICT'].includes(error.code)) return true;
+      throw error;
+    }
     await notifyWorkspace(c.workspaceId, 'MANAGER', { type: 'campaign.auto_paused', title: `Campaign "${c.name}" auto-paused`, body: reason, link: `/campaigns/${c.id}` });
     return true;
   }
@@ -948,8 +960,11 @@ async function enrollNew(c: FullCampaign, now: Date, uploadedIds?: string[], res
         for (const reason of ok.reasons) exclude(reason);
         // Queue verification only for potentially eligible addresses. The mail is held from
         // enrollment until the result is known; UNKNOWN and risky outcomes remain held.
-        const needsCheck = lead.emailVerificationStatus !== 'INVALID'
-          && (!lead.emailVerifiedAt || ok.reasons.includes('email verification is stale or has no verification timestamp'));
+        const freshnessMs = automation.verificationFreshnessDays * 86_400_000;
+        const isStale = !lead.emailVerifiedAt || Date.now() - lead.emailVerifiedAt.getTime() >= freshnessMs
+          || ok.reasons.includes('email verification is stale or has no verification timestamp');
+        const needsCheck = lead.emailVerificationStatus !== 'INVALID' && isStale && !ok.reasons.some(reason =>
+          reason.startsWith('suppressed (') || reason.startsWith('lead status ') || reason === 'email verification is pending');
         if (needsCheck && automation.emailVerificationMode === 'custom') {
           const fp = await import('./first-party-verification.js');
           const v = await fp.createVerification(c.workspaceId, lead.emailNormalized, { leadId: lead.id });
@@ -1012,6 +1027,14 @@ async function advanceDue(c: FullCampaign, now: Date) {
       completed++;
       continue;
     }
+    const eligibility = await canContact(c.workspaceId, e.lead, { icpId: c.icpId });
+    if (!eligibility.allowed) {
+      await db().sequenceEnrollment.updateMany({
+        where: { id: e.id, status: 'ACTIVE', nextActionAt: e.nextActionAt },
+        data: { nextActionAt: eligibility.retryAt ?? new Date(now.getTime() + 3_600_000), stopReason: eligibility.reasons.join('; ').slice(0, 500) },
+      });
+      continue;
+    }
     const variant = pickVariant(step.variants, e.variantSeed);
     const id = randomUUID();
     const domain = (await db().emailAccount.findUniqueOrThrow({ where: { id: e.emailAccountId } })).emailAddress.split('@')[1];
@@ -1019,7 +1042,7 @@ async function advanceDue(c: FullCampaign, now: Date) {
       const claimed = await db().$transaction(async tx => {
         const changed = await tx.sequenceEnrollment.updateMany({
           where: { id: e.id, workspaceId: c.workspaceId, status: 'ACTIVE', currentStepOrder: e.currentStepOrder, nextActionAt: e.nextActionAt },
-          data: { nextActionAt: null },
+          data: { nextActionAt: null, stopReason: null },
         });
         if (!changed.count) return false;
         await tx.outboundEmail.create({ data: { id, workspaceId: c.workspaceId, campaignId: c.id, enrollmentId: e.id, stepId: step.id, variantId: variant.id, emailAccountId: e.emailAccountId, idempotencyKey: `${e.id}:${step.id}`, internetMessageId: `<${id}@${domain}>`, toAddress: e.lead.emailNormalized, scheduledFor: now } });
@@ -1549,6 +1572,22 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
       });
       return { outcome: finalEligibility.retryAt ? 'deferred' : 'cancelled', detail: reason };
     }
+    const freshWorkspace = await db().workspace.findUniqueOrThrow({ where: { id: workspaceId }, select: { settings: true } });
+    const freshAutomation = readSettings(freshWorkspace.settings);
+    const freshMailbox = await db().emailAccount.findFirst({
+      where: { workspaceId, id: o.emailAccountId, status: 'CONNECTED', operatorPaused: false },
+    });
+    const senderDomain = freshMailbox?.emailAddress.split('@').at(-1)?.toLowerCase();
+    const domain = senderDomain ? await db().domain.findUnique({ where: { workspaceId_name: { workspaceId, name: senderDomain } } }) : null;
+    const mailboxReason = freshAutomation.emergencyPause || !freshAutomation.automaticCampaignSending
+      ? 'workspace sending is paused'
+      : freshMailbox ? mailboxAuthenticationReason(domain, freshMailbox, now) : 'mailbox is unavailable';
+    if (mailboxReason) {
+      await db().outboundEmail.updateMany({ where: { id: o.id, status: 'SENDING' }, data: {
+        status: 'QUEUED', sendStartedAt: null, scheduledFor: new Date(Date.now() + 15 * 60_000), lastError: mailboxReason,
+      } });
+      return { outcome: 'deferred', detail: mailboxReason };
+    }
     // Read recipient and suppression state in the same database statement as the final send authorization.
     const authorized = await db().$executeRaw`
       UPDATE "OutboundEmail" AS outbound SET "sendStartedAt" = ${now}
@@ -1556,6 +1595,14 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
       WHERE outbound."id" = ${o.id}::uuid AND outbound."workspaceId" = ${workspaceId}::uuid
         AND outbound."status" = 'SENDING' AND outbound."enrollmentId" = enrollment."id"
         AND campaign."id" = outbound."campaignId" AND campaign."status" = 'RUNNING'
+        AND EXISTS (SELECT 1 FROM "EmailAccount" AS mailbox WHERE mailbox."id" = outbound."emailAccountId"
+          AND mailbox."status" = 'CONNECTED' AND NOT mailbox."operatorPaused"
+          AND mailbox."sendingProvider" IS NOT DISTINCT FROM ${freshMailbox?.sendingProvider ?? null}
+          AND mailbox."emailAddress" = ${freshMailbox?.emailAddress ?? ''})
+        AND EXISTS (SELECT 1 FROM "Domain" AS domain WHERE domain."id" = ${domain?.id ?? null}::uuid
+          AND domain."updatedAt" = ${domain?.updatedAt ?? null}::timestamptz)
+        AND EXISTS (SELECT 1 FROM "Workspace" AS workspace WHERE workspace."id" = outbound."workspaceId"
+          AND workspace."settings" IS NOT DISTINCT FROM ${JSON.stringify(freshWorkspace.settings)}::jsonb)
         AND enrollment."status" = 'ACTIVE' AND lead."id" = enrollment."leadId"
         AND lead."emailNormalized" = outbound."toAddress"
         AND lead."emailVerificationStatus"::text = ${recipient?.emailVerificationStatus ?? ''}
@@ -1595,6 +1642,12 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
       throw e;
     }
     const status = err instanceof ProviderError ? err.status : undefined;
+    const smtp = err instanceof ProviderError ? err.smtp : undefined;
+    const rejection = smtp ? {
+      recipient: o.toAddress, smtpCode: smtp.code, status: smtp.enhancedStatus,
+      failureClass: err.code === 'ROUTING_LOOP' ? 'ROUTING_LOOP'
+        : smtp.code < 500 && !smtp.enhancedStatus ? 'TEMPORARY_RECIPIENT_FAILURE' : bounceFailureClass(smtp.enhancedStatus),
+    } : {};
     const submission = !submissionStarted ? 'DEFINITELY_NOT_SENT'
       : err instanceof ProviderError && err.submissionOutcome ? err.submissionOutcome
       : status && status >= 400 && status < 500 && status !== 408 ? 'PROVIDER_REJECTED'
@@ -1607,18 +1660,19 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
       return { outcome: 'deferred', detail: 'mailbox needs re-authorization' };
     }
     if (status && status >= 400 && status < 500 && status !== 429 && status !== 408) {
-      const suppressed = o.emailAccount.provider === 'SMTP_IMAP' && err.code === 'RECIPIENT_NOT_FOUND';
+      // The receiving server refused this recipient during submission: a missing mailbox or a forwarding loop.
+      const suppressed = o.emailAccount.provider === 'SMTP_IMAP' && (err.code === 'RECIPIENT_NOT_FOUND' || err.code === 'ROUTING_LOOP');
       if (suppressed) {
-        await addSuppression(workspaceId, { type: 'EMAIL', value: o.toAddress, reason: 'HARD_BOUNCE', source: 'smtp_recipient_rejection' }, WORKER_ACTOR);
+        await addSuppression(workspaceId, { type: 'EMAIL', value: o.toAddress, reason: 'HARD_BOUNCE', source: 'smtp_recipient_rejection', note: o.id }, WORKER_ACTOR);
         const dedupeKey = `BOUNCED_HARD:${o.id}:`;
         await db().emailEvent.upsert({ where: { dedupeKey }, update: {}, create: {
           workspaceId, type: 'BOUNCED_HARD', leadId: lead.id, campaignId: o.campaignId, enrollmentId: o.enrollmentId,
           outboundEmailId: o.id, emailAccountId: o.emailAccountId, dedupeKey,
-          metadata: { recipient: o.toAddress, failureClass: 'INVALID_RECIPIENT', diagnostic: err.message.slice(0, 500) },
+          metadata: { ...rejection, recipient: o.toAddress, failureClass: err.code === 'ROUTING_LOOP' ? 'ROUTING_LOOP' : 'INVALID_RECIPIENT', diagnostic: err.message.slice(0, 500) },
         } });
       }
       await db().outboundEmail.update({ where: { id: o.id }, data: { status: 'FAILED', lastError: err.message.slice(0, 500) } });
-      await db().emailEvent.create({ data: { workspaceId, type: 'FAILED', leadId: lead.id, campaignId: o.campaignId, enrollmentId: o.enrollmentId, outboundEmailId: o.id, emailAccountId: o.emailAccountId, metadata: { error: err.message.slice(0, 300) } } });
+      await db().emailEvent.create({ data: { workspaceId, type: 'FAILED', leadId: lead.id, campaignId: o.campaignId, enrollmentId: o.enrollmentId, outboundEmailId: o.id, emailAccountId: o.emailAccountId, metadata: { ...rejection, error: err.message.slice(0, 300) } } });
       await db().sequenceEnrollment.updateMany({ where: { id: o.enrollmentId, status: 'ACTIVE' }, data: { status: 'FAILED', stopReason: err.message.slice(0, 200) } });
       await recordSubmission(submission, 'BLOCKED', status, suppressed, err.code);
       return { outcome: 'failed', detail: err.message };
@@ -1627,12 +1681,15 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
       const message = `Temporary submission failure: ${err.message}`.slice(0, 500);
       const exhausted = o.attempts + 1 >= 5;
       const retryAfterMs = err instanceof ProviderError ? err.retryAfterMs : undefined;
-      const retryAt = retryAfterMs && Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? new Date(Math.min(8.64e15, now.getTime() + retryAfterMs)) : undefined;
+      const delay = 30_000 * 2 ** Math.min(o.attempts, 4);
+      const jitteredDelay = Math.round(delay * (0.5 + Math.random() * 0.5));
+      const providerDelay = retryAfterMs && Number.isFinite(retryAfterMs) ? retryAfterMs : 0;
+      const retryAt = new Date(Math.min(8.64e15, now.getTime() + Math.max(jitteredDelay, providerDelay)));
       await db().$transaction(async tx => {
         await tx.outboundEmail.update({ where: { id: o.id }, data: { status: exhausted ? 'FAILED' : 'QUEUED', lastError: message, scheduledFor: retryAt } });
         if (exhausted) {
           await tx.sequenceEnrollment.updateMany({ where: { id: o.enrollmentId, status: 'ACTIVE' }, data: { status: 'FAILED', stopReason: message.slice(0, 200) } });
-          await tx.emailEvent.upsert({ where: { dedupeKey: `FAILED:${o.id}` }, update: {}, create: { workspaceId, type: 'FAILED', leadId: lead.id, campaignId: o.campaignId, enrollmentId: o.enrollmentId, outboundEmailId: o.id, emailAccountId: o.emailAccountId, dedupeKey: `FAILED:${o.id}`, metadata: { error: message.slice(0, 300) } } });
+          await tx.emailEvent.upsert({ where: { dedupeKey: `FAILED:${o.id}` }, update: {}, create: { workspaceId, type: 'FAILED', leadId: lead.id, campaignId: o.campaignId, enrollmentId: o.enrollmentId, outboundEmailId: o.id, emailAccountId: o.emailAccountId, dedupeKey: `FAILED:${o.id}`, metadata: { ...rejection, error: message.slice(0, 300) } } });
         }
       });
       await maybePauseMailboxAfterProviderErrors(workspaceId, o.emailAccountId, now, err.message);

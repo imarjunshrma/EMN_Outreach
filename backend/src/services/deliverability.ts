@@ -118,7 +118,7 @@ export function providerFailureClass(status?: number, code?: string) {
 
 // Status codes that mean "this mailbox does not exist or can never receive mail": 5.1.1 bad mailbox, 5.1.3 bad address
 // syntax, 5.1.10 Microsoft 365 recipient not found, 5.1.6 mailbox moved, 5.2.1 mailbox disabled.
-const INVALID_RECIPIENT_STATUS = ['5.1.1', '5.1.3', '5.1.10', '5.1.6', '5.2.1'];
+const INVALID_RECIPIENT_STATUS = ['5.1.1', '5.1.3', '5.1.10', '5.1.6'];
 
 /**
  * Classify a bounce from its enhanced status code and the server's diagnostic text. Servers often report a missing
@@ -128,10 +128,32 @@ const INVALID_RECIPIENT_STATUS = ['5.1.1', '5.1.3', '5.1.10', '5.1.6', '5.2.1'];
 export function bounceFailureClass(status: string | null | undefined, diagnostic?: string | null) {
   const text = diagnostic ?? '';
   if (status && INVALID_RECIPIENT_STATUS.includes(status)) return 'INVALID_RECIPIENT';
-  if (status === '5.4.1' && /recipient address rejected/i.test(text)) return 'INVALID_RECIPIENT';
+  if ((status && ['4.4.6', '5.4.6', '5.4.14'].includes(status)) || /hop count exceeded|(?:mail|routing) loop/i.test(text)) return 'ROUTING_LOOP';
+  if (status === '5.7.26') return 'AUTHENTICATION_REJECTION';
+  if (status === '5.2.1') return 'MAILBOX_UNAVAILABLE';
   if (/^[45]\.2\.2$/.test(status ?? '')) return 'MAILBOX_FULL';
-  if (/^[45]\.7\./.test(status ?? '')) return 'POLICY_REJECTION';
+  if (/^5\.7\./.test(status ?? '')) return 'POLICY_REJECTION';
   if (status?.startsWith('4.')) return 'TEMPORARY_RECIPIENT_FAILURE';
-  if ((!status || status.startsWith('5.')) && UNKNOWN_USER_TEXT.test(text)) return 'INVALID_RECIPIENT';
+  if ((!status || status === '5.0.0' || status === '5.4.1') && UNKNOWN_USER_TEXT.test(text)) return 'INVALID_RECIPIENT';
+  // Microsoft 365 Directory-Based Edge Blocking rejects recipients that do not exist in the tenant with this wording.
+  if (status === '5.4.1' && /recipient address rejected:\s*access denied/i.test(text)
+    && /EXOSmtpErrors|\.protection\.outlook\.com|\.prod\.outlook\.com/i.test(text)) return 'INVALID_RECIPIENT';
   return 'UNKNOWN_RECIPIENT_FAILURE';
+}
+
+/** Permanent failures that prove the address will not receive mail: suppress it and mark the address invalid. */
+export const DEAD_ADDRESS_CLASSES: readonly string[] = ['INVALID_RECIPIENT', 'MAILBOX_UNAVAILABLE'];
+/** Permanent failures caused by the sender's reputation, content or DNS rather than by the recipient address. */
+const SENDER_SIDE_CLASSES: readonly string[] = ['POLICY_REJECTION', 'AUTHENTICATION_REJECTION'];
+
+/**
+ * What to do with a recipient after a hard bounce. 'invalidate': the address is dead (suppress, lead BOUNCED, verification
+ * INVALID). 'suppress': any other recipient-side permanent failure such as a forwarding loop (5.4.14) or a full mailbox;
+ * sending again would bounce again (suppress, lead BOUNCED, verification kept). 'stop': the rejection is about the
+ * sender, so only that campaign's sequence stops.
+ */
+export function hardBounceAction(failureClass: string): 'invalidate' | 'suppress' | 'stop' {
+  if (DEAD_ADDRESS_CLASSES.includes(failureClass)) return 'invalidate';
+  if (SENDER_SIDE_CLASSES.includes(failureClass)) return 'stop';
+  return 'suppress';
 }

@@ -68,6 +68,11 @@ export interface BounceInfo {
   /** The receiving server's explanation (Diagnostic-Code or the bounce text), trimmed. */
   diagnostic?: string | null;
   originalMessageId: string | null;
+  originalSender?: string | null;
+  smtpCode?: number | null;
+  remoteMta?: string | null;
+  action?: string | null;
+  report?: string | null;
   outboundId: string | null;
 }
 

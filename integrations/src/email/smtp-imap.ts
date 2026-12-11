@@ -29,11 +29,18 @@ type SmtpSubmissionError = Error & { responseCode?: number; code?: string; comma
 export function smtpError(err: SmtpSubmissionError): ProviderError {
   const c = err.responseCode;
   if (err.code === 'EAUTH' || c === 530 || c === 534 || c === 535) return new ProviderError('smtp', 'SMTP authentication failed', 401, false, undefined, undefined, 'PROVIDER_REJECTED');
-  if (c && c >= 500 && err.command === 'RCPT TO' && /\b5\.1\.1\b/.test(err.response ?? '')) {
-    return new ProviderError('smtp', 'SMTP rejected the recipient as nonexistent', 400, false, undefined, 'RECIPIENT_NOT_FOUND', 'PROVIDER_REJECTED');
+  if (c && c >= 400) {
+    const enhancedStatus = /\b[45]\.\d{1,3}\.\d{1,3}\b/.exec(err.response ?? '')?.[0] ?? null;
+    const smtp = { code: c, enhancedStatus };
+    if (c >= 500 && err.command === 'RCPT TO' && ['5.1.1', '5.1.10'].includes(enhancedStatus ?? '')) {
+      return new ProviderError('smtp', 'SMTP rejected the recipient as nonexistent', 400, false, undefined, 'RECIPIENT_NOT_FOUND', 'PROVIDER_REJECTED', smtp);
+    }
+    if (['4.4.6', '5.4.6', '5.4.14'].includes(enhancedStatus ?? '') || /hop count exceeded/i.test(err.response ?? '')) {
+      return new ProviderError('smtp', 'SMTP provider reported a mail routing loop', 400, false, undefined, 'ROUTING_LOOP', 'PROVIDER_REJECTED', smtp);
+    }
+    if (c >= 500) return new ProviderError('smtp', `SMTP provider rejected the message (${c})`, 400, false, undefined, undefined, 'PROVIDER_REJECTED', smtp);
+    return new ProviderError('smtp', `SMTP provider temporarily unavailable (${c})`, 503, true, undefined, undefined, 'PROVIDER_REJECTED', smtp);
   }
-  if (c && c >= 500) return new ProviderError('smtp', `SMTP provider rejected the message (${c})`, 400, false, undefined, undefined, 'PROVIDER_REJECTED');
-  if (c && c >= 400) return new ProviderError('smtp', `SMTP provider temporarily unavailable (${c})`, 503, true, undefined, undefined, 'PROVIDER_REJECTED');
   return new ProviderError('smtp', 'SMTP connection failed or timed out', undefined, true);
 }
 
@@ -132,6 +139,10 @@ export class SmtpImapProvider implements EmailProvider {
     try { await client.connect(); } catch (e) { throw imapError(e); }
     const messages: NormalizedMessage[] = [];
     try {
+      const listed = await client.list().catch(() => []);
+      const junk = listed.find((folder) => folder.specialUse?.toLowerCase() === '\\junk')
+        ?? listed.find((folder) => /^(?:inbox[./])?(?:junk|spam)$/i.test(folder.path));
+      if (junk && !folders.includes(junk.path)) folders.push(junk.path);
       for (const configuredFolder of folders) {
         let folder = configuredFolder;
         let lock;
@@ -139,6 +150,7 @@ export class SmtpImapProvider implements EmailProvider {
           // INBOX is required for reply tracking. The sent folder is optional;
           // discover providers' special-use Sent folder if the configured name is absent.
           if (folder === 'INBOX') throw e;
+          if (folder === junk?.path) continue;
           try {
             const sent = (await client.list()).find((f) => f.specialUse?.toLowerCase() === '\\sent');
             if (!sent || sent.path === folder) continue;
@@ -153,8 +165,9 @@ export class SmtpImapProvider implements EmailProvider {
           const range = prev && prev.uidValidity === uidValidity ? { uid: `${prev.lastUid + 1}:*` } : { since };
           let lastUid = prev && prev.uidValidity === uidValidity ? prev.lastUid : 0;
           for await (const m of client.fetch(range as never, { source: true, uid: true }, { uid: true })) {
-            if (!m.source || (prev && m.uid <= prev.lastUid)) continue;
-            messages.push(await parseRawMessage(m.source, { providerMessageId: `${folder}:${uidValidity}:${m.uid}` }));
+            if (!m.source || (prev?.uidValidity === uidValidity && m.uid <= prev.lastUid)) continue;
+            const parsed = await parseRawMessage(m.source, { providerMessageId: `${folder}:${uidValidity}:${m.uid}` });
+            if (folder !== junk?.path || parsed.bounce) messages.push(parsed);
             lastUid = Math.max(lastUid, m.uid);
           }
           cur[folder] = { uidValidity, lastUid };

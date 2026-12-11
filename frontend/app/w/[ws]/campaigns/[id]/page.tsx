@@ -394,6 +394,7 @@ function CampaignActivity({ id }: { id: string }) {
   const [page, setPage] = useState(1);
   const activity = useWsQuery<Paged<{
     id: string; type: string; occurredAt: string;
+    deliveryFailure?: { category: string; smtpCode: number | null; status: string | null; diagnostic: string | null; remoteMta: string | null } | null;
     lead: { id: string; email: string; firstName: string | null; lastName: string | null } | null;
     emailAccount: { emailAddress: string } | null;
   }> & { lifetimeTracking: TrackingCounts }>(`/campaigns/${id}/activity${qs({ page, pageSize: 30 })}`);
@@ -402,11 +403,16 @@ function CampaignActivity({ id }: { id: string }) {
       {data => <>
         <p className="mb-2 text-xs font-medium">Tracking across all dates</p>
         <TrackingTotals totals={data.lifetimeTracking} />
-        <Table head={['When', 'Event', 'Prospect', 'Mailbox']}>{data.data.map(event => <tr key={event.id}>
+        <Table head={['When', 'Event', 'Prospect', 'Mailbox', 'Delivery details']}>{data.data.map(event => <tr key={event.id}>
           <td className="td">{fmtDate(event.occurredAt)}</td>
           <td className="td"><Badge>{event.type === 'SENT' ? 'Provider accepted' : event.type === 'OPENED' ? 'Estimated open' : event.type === 'CLICKED' ? 'Estimated click' : event.type === 'COMPLAINED' ? 'Reply complaint signal' : event.type}</Badge></td>
           <td className="td">{event.lead ? <Link className="underline" href={`/w/${ws}/leads/${event.lead.id}`}>{fullName(event.lead)}</Link> : '—'}</td>
           <td className="td">{event.emailAccount?.emailAddress ?? '—'}</td>
+          <td className="td max-w-md">{event.deliveryFailure ? <>
+            <div className="font-medium">{event.deliveryFailure.category.replaceAll('_', ' ').toLowerCase()}</div>
+            <div className="text-xs text-slate-600">{[event.deliveryFailure.smtpCode, event.deliveryFailure.status, event.deliveryFailure.remoteMta].filter(Boolean).join(' · ')}</div>
+            {event.deliveryFailure.diagnostic && <div className="text-xs text-slate-600">{event.deliveryFailure.diagnostic}</div>}
+          </> : '—'}</td>
         </tr>)}</Table>
         <Pagination page={data.page} totalPages={data.totalPages} total={data.total} onPage={setPage} />
       </>}

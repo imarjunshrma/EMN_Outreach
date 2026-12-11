@@ -376,7 +376,7 @@ export async function mailboxBounceRisk(workspaceId: string, accountId: string, 
   const where = { workspaceId, emailAccountId: accountId, occurredAt: { gte: since } };
   const [sent, bounced] = await Promise.all([
     db().emailEvent.count({ where: { ...where, type: 'SENT' } }),
-    db().emailEvent.count({ where: { ...where, type: 'BOUNCED_HARD' } }),
+    db().emailEvent.count({ where: { ...where, type: 'BOUNCED_HARD', OR: [{ outboundEmailId: null }, { outboundEmail: { sentAt: { gte: since } } }] } }),
   ]);
   if (!sent || sent < (limits?.bounceMinimumSends ?? settings.mailboxAutoPauseMinSends) || 100 * bounced / sent < threshold) return null;
   return { sent, bounced, threshold, windowDays, cooldownMinutes: limits?.recoveryCooldownMinutes ?? 30 };

@@ -37,7 +37,7 @@ vi.mock('imapflow', () => ({
   },
 }));
 
-import { SmtpImapProvider } from '../../integrations/src/email/smtp-imap.js';
+import { smtpError, SmtpImapProvider } from '../../integrations/src/email/smtp-imap.js';
 
 const auth = {
   kind: 'password' as const,
@@ -86,6 +86,27 @@ describe('SMTP/IMAP connection verification (mocked providers)', () => {
     const result = await new SmtpImapProvider().sync(auth, null, new Date('2026-01-01T00:00:00Z'));
     expect(result.messages).toHaveLength(2);
     expect(JSON.parse(result.nextCursor)).toMatchObject({ INBOX: { uidValidity: '42', lastUid: 7 }, 'Sent Items': { uidValidity: '42', lastUid: 7 } });
+  });
+
+  it('reads delivery reports from Junk and resets the cursor on UIDVALIDITY change', async () => {
+    mocks.imapList.mockResolvedValue([{ path: 'Junk', specialUse: '\\Junk' }]);
+    mocks.imapMessages = [
+      { uid: 1, source: Buffer.from('From: postmaster@example.test\r\nSubject: Delivery failed\r\nMessage-ID: <dsn@example.test>\r\n\r\n550 5.1.10 Recipient not found') },
+      { uid: 2, source: Buffer.from('From: someone@example.test\r\nSubject: Normal message\r\nMessage-ID: <note@example.test>\r\n\r\nHello') },
+    ];
+    const cursor = JSON.stringify({ Junk: { uidValidity: '41', lastUid: 999 } });
+    const result = await new SmtpImapProvider().sync(auth, cursor, new Date('2026-01-01T00:00:00Z'));
+    const junk = result.messages.filter((message) => message.providerMessageId.startsWith('Junk:'));
+    expect(junk).toHaveLength(1);
+    expect(junk[0].bounce).toMatchObject({ status: '5.1.10', hard: true });
+    expect(JSON.parse(result.nextCursor).Junk).toEqual({ uidValidity: '42', lastUid: 2 });
+  });
+
+  it('never retries a routing loop, including a transient SMTP reply code', () => {
+    const err = smtpError(Object.assign(new Error('SMTP rejected'), {
+      responseCode: 451, response: '451 4.4.6 Hop count exceeded', command: 'DATA',
+    }));
+    expect(err).toMatchObject({ code: 'ROUTING_LOOP', retryable: false, smtp: { code: 451, enhancedStatus: '4.4.6' } });
   });
 
   it('returns a sanitized error when SMTP verification fails', async () => {

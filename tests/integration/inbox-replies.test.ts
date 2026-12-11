@@ -19,7 +19,7 @@ async function sentCampaign(stopOnAutoReply = false) {
   const mailbox = await addMailbox(s.workspaceId);
   const lead = await addLead(s.workspaceId, 'jane@acme.io');
   const list = await db().leadList.create({ data: { workspaceId: s.workspaceId, name: 'L', members: { create: { workspaceId: s.workspaceId, leadId: lead.id } } } });
-  const c = await engine.createCampaign(s.workspaceId, engine.CampaignSettingsSchema.parse({ name: 'C', sendingWindow: { days: [1, 2, 3, 4, 5, 6, 7], start: '00:00', end: '23:59' }, reviewMode: 'NONE', stopOnAutoReply }), { type: 'SYSTEM' });
+  const c = await engine.createCampaign(s.workspaceId, engine.CampaignSettingsSchema.parse({ name: 'C', sendingWindow: { days: [1, 2, 3, 4, 5, 6, 7], start: '00:00', end: '23:59', spreadNewLeads: false }, reviewMode: 'NONE', stopOnAutoReply }), { type: 'SYSTEM' });
   await engine.saveSequence(s.workspaceId, c.id, { steps: [
     { delayDays: 0, threadMode: 'NEW_THREAD', personalizationMode: 'TEMPLATE_ONLY', condition: 'ALWAYS', variants: [{ label: 'A', subject: 'Hello {{firstName}}', body: 'Hi {{firstName}}, a quick question about your site.', weight: 1 }] },
     { delayDays: 2, threadMode: 'REPLY_IN_THREAD', personalizationMode: 'TEMPLATE_ONLY', condition: 'ALWAYS', variants: [{ label: 'A', subject: '', body: 'Bump', weight: 1 }] },
@@ -245,6 +245,43 @@ describe('reply synchronization & stop rules', () => {
     expect(await db().suppressionEntry.count({ where: { value: 'jane@acme.io' } })).toBe(0);
   });
 
+  it('keeps a copied routing-loop DSN once and suppresses only its recipient, keeping the verification result', async () => {
+    const { s, mailbox, lead, campaignId, sentMsg } = await sentCampaign();
+    const outbound = await db().outboundEmail.findFirstOrThrow({ where: { campaignId } });
+    const dsn = raw([
+      'From: forwarder@example.net', 'To: sender@ourco.com', 'Subject: Fwd: Undeliverable', 'Message-ID: <loop@acme.io>',
+      'Content-Type: multipart/report; report-type=delivery-status; boundary="B"', '', '--B',
+      'Content-Type: message/delivery-status', '', 'Final-Recipient: rfc822; jane@acme.io', 'Action: failed',
+      'Remote-MTA: dns; mx.acme.io', 'Status: 5.4.14', 'Diagnostic-Code: smtp; 554 5.4.14 Hop count exceeded', '--B',
+      'Content-Type: text/rfc822-headers', '', `Message-ID: ${sentMsg.messageId}`, `X-EMN-Outbound-Id: ${outbound.id}`, '--B--',
+    ]);
+    fakes.gmail.inbox.push(
+      await parseRawMessage(dsn, { providerMessageId: 'loop-inbox' }),
+      await parseRawMessage(dsn, { providerMessageId: 'loop-copy' }),
+    );
+    await syncAccount(mailbox.id);
+    const events = await db().emailEvent.findMany({ where: { outboundEmailId: outbound.id, type: 'BOUNCED_HARD' } });
+    expect(events).toHaveLength(1);
+    expect(events[0].metadata).toMatchObject({ failureClass: 'ROUTING_LOOP', status: '5.4.14', smtpCode: 554, action: 'failed', remoteMta: 'mx.acme.io' });
+    // A forwarding loop means the mailbox cannot receive mail; suppress the recipient (never the forwarding sender).
+    expect(await db().suppressionEntry.findMany({ where: { workspaceId: s.workspaceId }, select: { value: true, reason: true } }))
+      .toEqual([{ value: 'jane@acme.io', reason: 'HARD_BOUNCE' }]);
+    expect(await db().lead.findUniqueOrThrow({ where: { id: lead.id } })).toMatchObject({ status: 'BOUNCED', emailVerificationStatus: 'VALID' });
+    expect((await db().sequenceEnrollment.findFirstOrThrow({ where: { campaignId } })).status).toBe('STOPPED_BOUNCED');
+  });
+
+  it('retains an uncorrelated delivery report without counting it as a bounce', async () => {
+    const { mailbox, s } = await sentCampaign();
+    fakes.gmail.inbox.push(await parseRawMessage(raw([
+      'From: postmaster@example.net', 'To: sender@ourco.com', 'Subject: Delivery failure', 'Message-ID: <unknown-dsn@example.net>',
+      'Content-Type: multipart/report; report-type=delivery-status; boundary="B"', '', '--B',
+      'Content-Type: message/delivery-status', '', 'Final-Recipient: rfc822; stranger@example.net', 'Status: 5.0.0', '--B--',
+    ]), { providerMessageId: 'unknown-dsn' }));
+    await syncAccount(mailbox.id);
+    expect(await db().emailEvent.findFirst({ where: { workspaceId: s.workspaceId, type: 'DSN_REPORTED' } }))
+      .toMatchObject({ emailAccountId: mailbox.id, metadata: { correlated: false, status: '5.0.0' } });
+  });
+
   it('auto-replies do not stop the sequence unless configured', async () => {
     const { mailbox, campaignId, sentMsg } = await sentCampaign(false);
     fakes.gmail.inbox.push(await parseRawMessage(raw(['From: jane@acme.io', 'To: sender@ourco.com', 'Subject: Automatic reply: Hello', 'Auto-Submitted: auto-replied', 'Message-ID: <ooo@acme.io>', `In-Reply-To: ${sentMsg.messageId}`, '', 'I am out of office', '']), { providerMessageId: 'ooo-1' }));
@@ -290,6 +327,15 @@ describe('follow-up cancellation races & mailbox resilience', () => {
     return { ...ctx, followUp };
   }
 
+  it('does not create a follow-up when eligibility changes after the first send', async () => {
+    const { s, lead, campaignId } = await sentCampaign();
+    await db().lead.update({ where: { id: lead.id }, data: { emailVerificationStatus: 'UNKNOWN' } });
+    await engine.tick(new Date(MONDAY_10_UTC.getTime() + 2 * 86_400_000));
+    expect(await db().outboundEmail.count({ where: { workspaceId: s.workspaceId, campaignId } })).toBe(1);
+    expect(await db().sequenceEnrollment.findFirstOrThrow({ where: { campaignId } }))
+      .toMatchObject({ stopReason: expect.stringContaining('UNKNOWN') });
+  });
+
   it('a reply that arrives while the follow-up is queued cancels it before submission', async () => {
     const { mailbox, campaignId, sentMsg, followUp, s } = await queuedFollowUp();
     await engine.prepareOutbound(s.workspaceId, followUp.id);
@@ -332,7 +378,7 @@ describe('follow-up cancellation races & mailbox resilience', () => {
     const mailbox = await addMailbox(s.workspaceId);
     const lead = await addLead(s.workspaceId, 'jane@acme.io');
     const list = await db().leadList.create({ data: { workspaceId: s.workspaceId, name: 'L', members: { create: { workspaceId: s.workspaceId, leadId: lead.id } } } });
-    const c = await engine.createCampaign(s.workspaceId, engine.CampaignSettingsSchema.parse({ name: 'C', sendingWindow: { days: [1, 2, 3, 4, 5, 6, 7], start: '00:00', end: '23:59' }, reviewMode: 'NONE' }), { type: 'SYSTEM' });
+    const c = await engine.createCampaign(s.workspaceId, engine.CampaignSettingsSchema.parse({ name: 'C', sendingWindow: { days: [1, 2, 3, 4, 5, 6, 7], start: '00:00', end: '23:59', spreadNewLeads: false }, reviewMode: 'NONE' }), { type: 'SYSTEM' });
     await engine.saveSequence(s.workspaceId, c.id, { steps: [
       { delayDays: 0, threadMode: 'NEW_THREAD', personalizationMode: 'TEMPLATE_ONLY', condition: 'ALWAYS', variants: [{ label: 'A', subject: 'Hello {{firstName}}', body: 'Hi {{firstName}}, a quick question about your site.', weight: 1 }] },
       { delayDays: 2, threadMode: 'REPLY_IN_THREAD', personalizationMode: 'TEMPLATE_ONLY', condition: 'ALWAYS', variants: [{ label: 'A', subject: '', body: 'Bump', weight: 1 }] },

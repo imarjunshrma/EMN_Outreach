@@ -81,6 +81,10 @@ describe('analytics report', () => {
     // The step-2 reply has no outbound id; it is attributed to the step-2 send that preceded it.
     expect((await report(s.workspaceId, q({ ...range, step: 2 }))).summary).toMatchObject({ sent: 1, replies: 1 });
     const all = await report(s.workspaceId, q(range));
+    expect(all.deliveryFailures).toEqual(expect.arrayContaining([expect.objectContaining({
+      campaignId: a.id, sendingDomain: 'agency.example', recipientDomain: 'prospect.example',
+      provider: 'GMAIL', type: 'BOUNCED_HARD', count: 1,
+    })]));
     expect(all.byCampaign.find((c) => c.id === a.id)).toMatchObject({ name: 'Clinics US', sent: 3, replies: 2 });
     expect(all.byMailbox.find((m) => m.name === 'one@agency.example')).toMatchObject({ sent: 2, replies: 1, bounces: 1 });
     expect(all.byStep).toEqual(expect.arrayContaining([
@@ -92,6 +96,7 @@ describe('analytics report', () => {
   it('reports send times in the chosen time zone and groups longer ranges by week or month', async () => {
     const { s } = await fixture();
     const r = await report(s.workspaceId, q({ ...range, tz: 'Asia/Kolkata' }));
+    expect(r.filters.tz).toMatch(/^Asia\/(Kolkata|Calcutta)$/);
     // 09:15 and 09:45 UTC on Monday 2 Nov are 14:45 and 15:15 in India.
     expect(r.sendTimes).toEqual(expect.arrayContaining([expect.objectContaining({ dow: 1, hour: 14, sent: 1, replies: 1 }), expect.objectContaining({ dow: 1, hour: 15, sent: 1 })]));
     expect((await report(s.workspaceId, q({ from: '2026-06-01T00:00:00Z', to: '2026-12-01T00:00:00Z' }))).filters.granularity).toBe('week');

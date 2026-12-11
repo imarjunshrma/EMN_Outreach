@@ -40,18 +40,27 @@ async function cachedMailsResult(workspaceId: string, email: string, freshDays: 
 type VerificationStep = { provider: string; result?: string; error?: string };
 
 export async function verifyWaterfall(workspaceId: string, leadId: string, opts: { force?: boolean; freshDays?: number; backup?: { email: string; checkedAt: Date; primary: string } } = {}): Promise<{ result: string | null; steps: VerificationStep[]; skipped?: string; note?: string }> {
+  const startedAt = new Date();
   const lead = await db().lead.findFirst({ where: { id: leadId, workspaceId } });
   if (!lead) throw NotFound('Lead');
   const address = opts.backup?.email ?? lead.emailNormalized;
-  const fresh = opts.freshDays ?? 90;
-  if (!opts.force && !opts.backup && (lead.emailVerificationStatus === 'VALID' || (lead.emailVerificationStatus === 'INVALID' && !lead.secondaryEmail)) && lead.emailVerifiedAt && lead.emailVerifiedAt > new Date(Date.now() - fresh * 86400_000)) {
+  const workspace = await db().workspace.findUniqueOrThrow({ where: { id: workspaceId }, select: { settings: true } });
+  const settings = readSettings(workspace.settings);
+  const fresh = Math.min(opts.freshDays ?? settings.verificationFreshnessDays, settings.verificationFreshnessDays);
+  const newerMailsEvidence = settings.verifierProvider === 'mailsso' && !opts.backup
+    ? await cachedMailsResult(workspaceId, address, fresh)
+    : null;
+  if (!opts.force && !opts.backup && (!newerMailsEvidence || (lead.emailVerifiedAt && newerMailsEvidence.createdAt <= lead.emailVerifiedAt))
+    && (lead.emailVerificationStatus === 'VALID' || (lead.emailVerificationStatus === 'INVALID' && !lead.secondaryEmail)) && lead.emailVerifiedAt && lead.emailVerifiedAt > new Date(Date.now() - fresh * 86400_000)) {
     return { result: lead.emailVerificationStatus, skipped: 'recently verified', steps: [] };
   }
   const steps: VerificationStep[] = [];
   const { ws: ent } = await import('./entitlements.js');
   const { meter } = await import('./usage.js');
   const save = async (provider: string, result: string, raw: string, step: number, cost: number | null) => {
-    const v = await db().emailVerification.create({ data: { workspaceId, leadId, email: address, provider, result: result as never, rawResult: raw.slice(0, 500), kind: 'VERIFY', step, costCredits: cost } });
+    const v = await db().emailVerification.create({ data: { workspaceId, leadId, email: address, provider, result: result as never, rawResult: raw.slice(0, 500), kind: 'VERIFY', step, costCredits: cost,
+      createdAt: startedAt, expiresAt: new Date(startedAt.getTime() + fresh * 86_400_000),
+      details: { checkedAt: new Date().toISOString() } } });
     if (cost) meter({ workspaceId, metric: 'enrichments', quantity: 1, key: `verify:${v.id}` });
   };
   const domain = address.split('@')[1] ?? '';
@@ -61,15 +70,12 @@ export async function verifyWaterfall(workspaceId: string, leadId: string, opts:
     // Recorded with the disposable attribute and an expiry, because the send-time check (compliance.canContact)
     // only trusts unexpired first-party/offline results. Without these, a workspace that allows UNKNOWN
     // addresses would send to disposable domains even when its disposable policy is "block".
-    const wsRow = await db().workspace.findUniqueOrThrow({ where: { id: workspaceId }, select: { settings: true } });
-    const freshnessDays = readSettings(wsRow.settings).verificationFreshnessDays;
+    const freshnessDays = settings.verificationFreshnessDays;
     await db().emailVerification.create({ data: { workspaceId, leadId, email: address, provider: 'offline-disposable-list', result: 'UNKNOWN', rawResult: 'disposable domain attribute; mailbox validity not checked', kind: 'VERIFY', step: 0, costCredits: 0, details: { attributes: { disposable: true } }, expiresAt: new Date(Date.now() + freshnessDays * 86_400_000) } });
     steps.push({ provider: 'offline-disposable-list', result: 'UNKNOWN' });
     final = 'UNKNOWN';
   } else {
-    const ws = await db().workspace.findUniqueOrThrow({ where: { id: workspaceId } });
-    const st = readSettings(ws.settings);
-    const order = externalVerifierOrder(st);
+    const order = externalVerifierOrder(settings);
     const bill = await import('./billing.js');
     const waterfall = (await bill.billingState(workspaceId)).entitlements.features.waterfall;
     let step = 0;
@@ -123,16 +129,21 @@ export async function verifyWaterfall(workspaceId: string, leadId: string, opts:
     }
     final ??= lastNonDefinitive;
   }
-  const checkedAt = evidenceAt ?? new Date();
+  const checkedAt = evidenceAt ?? startedAt;
   if (opts.backup) {
     const promoted = final === 'VALID' && await promoteVerifiedBackup(workspaceId, leadId, opts.backup.primary, address, opts.backup.checkedAt, checkedAt);
     return { result: promoted ? 'VALID' : lead.emailVerificationStatus, steps };
   }
   const updated = await db().lead.updateMany({
-    where: { id: leadId, workspaceId, emailNormalized: address, emailVerifiedAt: lead.emailVerifiedAt },
+    where: { id: leadId, workspaceId, emailNormalized: address, status: { notIn: ['BOUNCED', 'UNSUBSCRIBED'] },
+      OR: [{ emailVerifiedAt: null }, { emailVerifiedAt: { lt: checkedAt } }] },
     data: { emailVerificationStatus: final as never, emailVerifiedAt: checkedAt },
   });
-  if (updated.count && BACKUP_EMAIL_RESULTS.some(status => status === final)) {
+  if (!updated.count) {
+    const current = await db().lead.findFirst({ where: { id: leadId, workspaceId }, select: { emailVerificationStatus: true } });
+    return { result: current?.emailVerificationStatus ?? null, steps, skipped: 'The lead changed or has newer verification evidence' };
+  }
+  if (BACKUP_EMAIL_RESULTS.some(status => status === final)) {
     const candidate = await findBackupCandidate(workspaceId, leadId, address);
     if (candidate?.checkedAt.getTime() === checkedAt.getTime()) {
       try {

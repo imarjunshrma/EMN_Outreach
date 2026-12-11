@@ -18,7 +18,7 @@ import type { FakeEmailProvider, FakeAi } from '../helpers/fakes.js';
 let fakes: ReturnType<typeof installFakes>;
 beforeEach(async () => { await resetDb(); fakes = installFakes(); });
 
-const ALWAYS = { days: [1, 2, 3, 4, 5, 6, 7], start: '00:00', end: '23:59' };
+const ALWAYS = { days: [1, 2, 3, 4, 5, 6, 7], start: '00:00', end: '23:59', spreadNewLeads: false };
 
 async function setupCampaign(s: Session, opts: { leads?: number; steps?: unknown[]; settings?: Record<string, unknown> } = {}) {
   const h = { 'x-csrf-token': s.csrf };
@@ -444,7 +444,7 @@ describe('sending engine', () => {
 
   it('respects recipient time zone windows, daily mailbox limits and campaign limits', async () => {
     const s = await createUserSession('owner@x.com');
-    const { campaignId, mailbox } = await setupCampaign(s, { leads: 3, settings: { sendingWindow: { days: [1, 2, 3, 4, 5], start: '09:00', end: '17:00' } } });
+    const { campaignId, mailbox } = await setupCampaign(s, { leads: 3, settings: { sendingWindow: { days: [1, 2, 3, 4, 5], start: '09:00', end: '17:00', spreadNewLeads: false } } });
     await db().emailAccount.update({ where: { id: mailbox.id }, data: { dailySendLimit: 2 } });
     await db().lead.updateMany({ where: { workspaceId: s.workspaceId }, data: { timezone: 'America/New_York' } });
     await approveAndStart(s, campaignId);
@@ -691,6 +691,21 @@ describe('duplicate-send prevention & crash recovery', () => {
     expect(await db().outboundEmail.findUniqueOrThrow({ where: { id: outbound.id } })).toMatchObject({ status: 'FAILED', attempts: 5 });
     expect(await db().emailAccount.findUniqueOrThrow({ where: { id: outbound.emailAccountId } })).toMatchObject({ status: 'PAUSED' });
     expect(fakes.gmail.sent).toHaveLength(0);
+  });
+
+  it('rechecks suppression before a scheduled temporary retry', async () => {
+    const s = await createUserSession('retry-suppression@example.test');
+    const { campaignId } = await setupCampaign(s, { settings: { requireVerifiedEmail: false } });
+    await approveAndStart(s, campaignId);
+    await engine.tick(MONDAY_10_UTC);
+    const outbound = await db().outboundEmail.findFirstOrThrow({ where: { campaignId } });
+    await engine.prepareOutbound(s.workspaceId, outbound.id);
+    fakes.gmail.failBeforeSend = new ProviderError('gmail', 'Temporary rejection', 429, true, 120_000);
+    await expect(engine.sendOutbound(s.workspaceId, outbound.id, MONDAY_10_UTC)).rejects.toThrow();
+    await db().globalEmailSuppression.create({ data: { email: outbound.toAddress, reason: 'test suppression' } });
+    await engine.sendOutbound(s.workspaceId, outbound.id, new Date(MONDAY_10_UTC.getTime() + 120_001));
+    expect(fakes.gmail.sent).toHaveLength(0);
+    expect(await db().outboundEmail.findUniqueOrThrow({ where: { id: outbound.id } })).toMatchObject({ status: 'CANCELLED', attempts: 1 });
   });
 
   it('honors Retry-After and records submission decisions without provider payloads', async () => {

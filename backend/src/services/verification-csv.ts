@@ -88,9 +88,10 @@ export async function processVerificationCsvBatch(workspaceId: string, batchId: 
           const leadId = leadIdsByEmail.get(row.email);
           const previous = cached.get(row.email);
           if (!leadId || !previous) continue;
-          const checkedAtValue = (previous.details as { checkedAt?: string } | null)?.checkedAt;
+          const details = previous.details as { checkedAt?: string; evidenceAt?: string } | null;
+          const checkedAtValue = details?.evidenceAt ?? details?.checkedAt;
           const checkedAt = checkedAtValue ? new Date(checkedAtValue) : previous.createdAt;
-          await tx.lead.updateMany({ where: { id: leadId, workspaceId, emailNormalized: row.email, status: { not: 'BOUNCED' }, OR: [{ emailVerifiedAt: null }, { emailVerifiedAt: { lte: checkedAt } }] }, data: { emailVerificationStatus: previous.result, emailVerifiedAt: checkedAt } });
+          await tx.lead.updateMany({ where: { id: leadId, workspaceId, emailNormalized: row.email, status: { notIn: ['BOUNCED', 'UNSUBSCRIBED'] }, OR: [{ emailVerifiedAt: null }, { emailVerifiedAt: { lt: checkedAt } }] }, data: { emailVerificationStatus: previous.result, emailVerifiedAt: checkedAt } });
         }
         await tx.emailVerificationBatch.update({ where: { id: batchId }, data: { total: { increment: created.length }, processed: { increment: created.filter((row) => row.expiresAt).length }, emailColumn: String(emailIndex), csvHeaders: headers as unknown as Prisma.InputJsonValue } });
         return created;

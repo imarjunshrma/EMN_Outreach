@@ -5,6 +5,7 @@ import { createApp } from '../../backend/src/app.js';
 import { db } from '../../backend/src/core/db.js';
 import { redis } from '../../backend/src/core/redis.js';
 import { setAdapters, resetAdapters } from '../../backend/src/core/container.js';
+import { resetMailHostCache } from '../../backend/src/services/mail-host.js';
 import { encryptSecret, initWorkspaceDefaults } from '../../backend/src/services/workspace.js';
 import { hashPassword } from '../../backend/src/services/auth.js';
 import { AUTH_SUMMARY_VERSION, DOMAIN_AUTH_PROFILES } from '../../shared/src/provider-registry.js';
@@ -25,6 +26,7 @@ export async function resetDb() {
 }
 
 export function installFakes() {
+  resetMailHostCache();
   resetAdapters();
   const fakes = {
     gmail: new FakeEmailProvider('GMAIL'), graph: new FakeEmailProvider('MICROSOFT'), smtp: new FakeEmailProvider('SMTP_IMAP'),

@@ -98,7 +98,7 @@ it('delivers exactly the uploaded sequence in the fake adapter and ends before m
   ]), mapping, actor);
   const campaign = await createCampaign(workspaceId, CampaignCreateSchema.parse({
     name: 'Uploaded delivery fixture', emailSequenceUploadId: upload.id,
-    sendingWindow: { days: [1, 2, 3, 4, 5, 6, 7], start: '00:00', end: '23:59' },
+    sendingWindow: { days: [1, 2, 3, 4, 5, 6, 7], start: '00:00', end: '23:59', spreadNewLeads: false },
   }), actor);
   await setCampaignAccounts(workspaceId, campaign.id, [mailbox.id], actor);
   await submitCampaign(workspaceId, campaign.id, actor);

@@ -66,6 +66,24 @@ function Analytics() {
               <Card title="By mailbox"><Breakdown rows={r.byMailbox} label="Mailbox" onPick={(id) => id && set({ mailboxIds: [id] })} /></Card>
             </div>
 
+            <Card title="Delivery failures">
+              <p className="mb-3 text-sm text-slate-600">Soft bounces {r.summary.softBounces} ({fmtPct(r.summary.softBounceRatePct ?? null)}) · Complaints {r.summary.complaints} ({fmtPct(r.summary.complaintRatePct ?? null)})</p>
+              {(r.deliveryFailures ?? []).length ? <Table head={['Category', 'Outcome', 'Campaign', 'Mailbox', 'Sending domain', 'Provider', 'Recipient domain', 'Count']}>
+                {r.deliveryFailures.map((row: any) => (
+                  <tr key={JSON.stringify([row.campaignId, row.mailboxId, row.recipientDomain, row.category, row.type])}>
+                    <td className="td">{row.category.replaceAll('_', ' ').toLowerCase()}</td>
+                    <td className="td">{row.type.replaceAll('_', ' ').toLowerCase()}</td>
+                    <td className="td">{options?.campaigns.find((campaign: any) => campaign.id === row.campaignId)?.name ?? '—'}</td>
+                    <td className="td">{options?.mailboxes.find((mailbox: any) => mailbox.id === row.mailboxId)?.emailAddress ?? '—'}</td>
+                    <td className="td">{row.sendingDomain ?? '—'}</td>
+                    <td className="td">{row.provider ?? '—'}</td>
+                    <td className="td">{row.recipientDomain ?? '—'}</td>
+                    <td className="td tnum">{row.count}</td>
+                  </tr>
+                ))}
+              </Table> : <Empty title="No delivery failures in this period" />}
+            </Card>
+
             <Card title="By step and variant (A/B)">
               {r.byStep.length ? <Table head={['Campaign', 'Step', 'Variant', 'Sent', 'Replies', 'Reply rate', 'Bounces', 'Opened']}>
                 {r.byStep.map((s: any) => <tr key={`${s.campaignId}-${s.stepOrder}-${s.variant}`}><td className="td">{s.campaign}</td><td className="td">{s.stepOrder}</td><td className="td"><Badge>{s.variant}</Badge></td><td className="td tnum">{s.sent}</td><td className="td tnum">{s.replies}</td><td className="td tnum">{fmtPct(s.replyRatePct)}</td><td className="td tnum">{s.bounces}</td><td className="td tnum">{s.opens}</td></tr>)}

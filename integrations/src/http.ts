@@ -12,6 +12,7 @@ export class ProviderError extends Error {
     public readonly retryAfterMs?: number,
     public readonly code?: string,
     public readonly submissionOutcome?: SubmissionOutcome,
+    public readonly smtp?: { code: number; enhancedStatus: string | null },
   ) {
     super(`[${provider}] ${message}`);
     this.name = 'ProviderError';

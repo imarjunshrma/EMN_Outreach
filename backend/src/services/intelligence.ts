@@ -168,14 +168,23 @@ export async function verifyLead(workspaceId: string, leadId: string) {
   const provider = readSettings(ws.settings).verifierProvider;
   if (provider === 'none') throw new AppError('PROVIDER_NOT_CONFIGURED', 'No email verifier selected (Settings → System).', 400);
   const { secret } = await requireSecret(workspaceId, provider);
+  const startedAt = new Date();
   const r = await adapters().verifiers[provider].verify(secret, lead.emailNormalized);
-  await db().$transaction([
-    db().emailVerification.create({ data: { workspaceId, leadId, email: lead.emailNormalized, provider, result: r.result, rawResult: r.raw } }),
-    db().lead.update({ where: { id: leadId }, data: { emailVerificationStatus: r.result, emailVerifiedAt: new Date() } }),
+  const checkedAt = new Date();
+  const expiresAt = new Date(startedAt.getTime() + readSettings(ws.settings).verificationFreshnessDays * 86_400_000);
+  const [, applied] = await db().$transaction([
+    db().emailVerification.create({ data: { workspaceId, leadId, email: lead.emailNormalized, provider, result: r.result, rawResult: r.raw.slice(0, 500), createdAt: startedAt, expiresAt, details: { checkedAt: checkedAt.toISOString() } } }),
+    db().lead.updateMany({
+      where: { id: leadId, workspaceId, emailNormalized: lead.emailNormalized, status: { notIn: ['BOUNCED', 'UNSUBSCRIBED'] },
+        OR: [{ emailVerifiedAt: null }, { emailVerifiedAt: { lt: startedAt } }] },
+      data: { emailVerificationStatus: r.result, emailVerifiedAt: startedAt },
+    }),
   ]);
   await recordUsage(workspaceId, provider, 'verify', 1);
   await publish(workspaceId, 'lead.updated', { leadId });
-  return r;
+  if (applied.count) return r;
+  const current = await db().lead.findFirst({ where: { id: leadId, workspaceId }, select: { emailVerificationStatus: true } });
+  return { result: current?.emailVerificationStatus ?? 'UNKNOWN', raw: 'Verification retained as history. The lead changed or has newer verification evidence.' };
 }
 
 // ---------------------------------------------------------------- research

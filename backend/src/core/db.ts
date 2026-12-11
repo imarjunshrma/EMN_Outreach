@@ -8,7 +8,9 @@ export type { PrismaClient };
 let client: PrismaClient | null = null;
 
 export function createPrisma(url: string): PrismaClient {
-  const adapter = new PrismaPg({ connectionString: url, max: Number(process.env.DB_POOL_MAX ?? 10) });
+  // The Prisma adapter binds Date parameters as UTC wall time without an offset.
+  // Keep PostgreSQL sessions in UTC so timestamps don't shift with the server's local time zone.
+  const adapter = new PrismaPg({ connectionString: url, options: '-c timezone=UTC', max: Number(process.env.DB_POOL_MAX ?? 10) });
   return new PrismaClient({ adapter });
 }
 

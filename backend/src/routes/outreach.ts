@@ -52,12 +52,19 @@ route({ method: 'get', path: '/w/:workspaceId/campaigns/:id/activity', tag: 'Cam
       db().emailEvent.findMany({
         where, orderBy: [{ occurredAt: 'desc' }, { id: 'desc' }],
         skip: (c.query.page - 1) * c.query.pageSize, take: c.query.pageSize,
-        select: { id: true, occurredAt: true, type: true, lead: { select: { id: true, email: true, firstName: true, lastName: true } }, emailAccount: { select: { emailAddress: true } } },
+        select: { id: true, occurredAt: true, type: true, metadata: true, outboundEmailId: true, lead: { select: { id: true, email: true, firstName: true, lastName: true } }, emailAccount: { select: { emailAddress: true } } },
       }),
       db().emailEvent.count({ where }),
       trackingTotals(c.workspaceId, 'campaign', c.params.id),
     ]);
-    return { ...paged(events, total, c.query.page, c.query.pageSize), lifetimeTracking: tracking.get(c.params.id) ?? emptyTracking };
+    const activity = events.map(({ metadata, ...event }) => {
+      const details = metadata as { failureClass?: string; smtpCode?: number; status?: string; diagnostic?: string; remoteMta?: string; action?: string } | null;
+      return { ...event, deliveryFailure: details?.failureClass ? {
+        category: details.failureClass, smtpCode: details.smtpCode ?? null, status: details.status ?? null,
+        diagnostic: details.diagnostic ?? null, remoteMta: details.remoteMta ?? null, action: details.action ?? null,
+      } : null };
+    });
+    return { ...paged(activity, total, c.query.page, c.query.pageSize), lifetimeTracking: tracking.get(c.params.id) ?? emptyTracking };
   } });
 route({ method: 'patch', path: '/w/:workspaceId/campaigns/:id', tag: 'Campaigns', summary: 'Update settings (invalidates approval)', auth: 'workspace', role: 'MEMBER', body: engine.CampaignUpdateSchema, handler: (c) => engine.updateCampaign(c.workspaceId, c.params.id, c.body, c.actor) });
 route({ method: 'delete', path: '/w/:workspaceId/campaigns/:id', tag: 'Campaigns', summary: 'Delete a never-sent draft', auth: 'workspace', role: 'MANAGER', handler: async (c) => { await engine.deleteCampaign(c.workspaceId, c.params.id, c.actor); return { ok: true }; } });
@@ -83,6 +90,7 @@ route({ method: 'post', path: '/w/:workspaceId/campaigns/:id/export-smartlead', 
     const camp = await engine.getCampaign(c.workspaceId, c.params.id);
     if (camp.emailSequenceUploadId) throw BadRequest('VALIDATION_FAILED', 'Uploaded sequences are sent through Outvexa mailboxes.');
     await engine.assertManualCampaignDelivery(c.workspaceId, camp);
+    if (['PAUSED', 'ARCHIVED'].includes(camp.status)) throw BadRequest('CAMPAIGN_STATE', 'This campaign cannot export recipients while paused or archived.');
     const { secret } = await requireSecret(c.workspaceId, 'smartlead');
     const members = await db().leadListMember.findMany({ where: { workspaceId: c.workspaceId, listId: { in: camp.lists.map((l) => l.listId) } }, include: { lead: { include: { company: true } } }, distinct: ['leadId'] });
     const eligible = [];

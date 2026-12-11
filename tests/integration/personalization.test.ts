@@ -312,7 +312,7 @@ describe('AI personalization engine', () => {
     const s = await createUserSession('owner@x.com');
     ai.on('FACT_CHECK', factChecker);
     ai.on('PERSONALIZATION', () => { throw new Error('model overloaded'); });
-    const { campaignId, steps, leads } = await setup(s, { settings: { reviewMode: 'AI_CONTENT_ONLY' }, steps: [{ delayDays: 0, personalizationMode: 'AI_FULL', variants: [{ label: 'A', subject: 'Idea', body: 'Hi' }] }] });
+    const { campaignId, steps, leads } = await setup(s, { settings: { reviewMode: 'AI_CONTENT_ONLY', sendingWindow: { ...ALWAYS, spreadNewLeads: false } }, steps: [{ delayDays: 0, personalizationMode: 'AI_FULL', variants: [{ label: 'A', subject: 'Idea', body: 'Hi' }] }] });
     await engine.submitCampaign(s.workspaceId, campaignId, ACTOR);
     await engine.approveCampaign(s.workspaceId, campaignId, ACTOR);
     await engine.startCampaign(s.workspaceId, campaignId, ACTOR);
