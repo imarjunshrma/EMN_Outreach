@@ -10,6 +10,7 @@ import { getReport, runResearch, scoreLead, setClaimStatus, supportedClaims } fr
 import { indexMemoryItems, resetMemoryFetchForTests, searchMemory, setMemoryFetchForTests } from '../../backend/src/services/intelligence-memory.js';
 import * as business from '../../backend/src/services/business-knowledge.js';
 import * as pz from '../../backend/src/services/personalization.js';
+import * as externalPz from '../../backend/src/services/external-personalization.js';
 import { resetDb, installFakes, createUserSession, addMailbox, addLead, addAiProvider, MONDAY_10_UTC, type Session } from '../helpers/harness.js';
 import type { FakeAi } from '../helpers/fakes.js';
 import type { StructuredRequest } from '../../integrations/src/ai/types.js';
@@ -109,6 +110,63 @@ async function setup(s: Session, opts: { leads?: Array<{ email: string; facts: s
 const personalizationCalls = () => ai.calls.filter((c) => c.schemaName === 'personalization');
 
 describe('AI personalization engine', () => {
+  it('saves external client drafts in batches, retries idempotently, and preserves protected content without sending', async () => {
+    const s = await createUserSession('external-drafts@x.com');
+    const { campaignId, steps, leads, mailbox } = await setup(s);
+    const enrollment = await db().sequenceEnrollment.create({ data: { workspaceId: s.workspaceId, campaignId, leadId: leads[0].id, emailAccountId: mailbox.id, variantSeed: 12 } });
+    const input = externalPz.ExternalDraftBatchSchema.parse({ drafts: [{ leadId: leads[0].id, enrollmentId: enrollment.id, stepId: steps[0].id,
+      subject: 'A specific idea for Studio A', body: 'Hi Asha, I saw the weekly podcast on hiring designers. Would a short video series help extend its reach?',
+      researchSummary: 'Website describes the hiring podcast.', evidence: [{ url: 'https://studio-a.example/podcast', detail: 'Podcast page' }], rationale: 'Connect the existing podcast to short-form distribution.' }] });
+    const created = await externalPz.upsertCampaignDrafts(s.workspaceId, campaignId, input, ACTOR);
+    expect(created.counts).toMatchObject({ created: 1, failed: 0 });
+    const row = await db().leadPersonalization.findUniqueOrThrow({ where: { campaignId_leadId_stepId: { campaignId, leadId: leads[0].id, stepId: steps[0].id } } });
+    expect(row).toMatchObject({ status: 'GENERATED', manuallyEdited: true, qualityPassed: false, subject: 'A specific idea for Studio A' });
+    expect(row.scoreExplanation).toMatchObject({ source: 'external_mcp_client' });
+    expect(await db().outboundEmail.count({ where: { workspaceId: s.workspaceId, campaignId } })).toBe(0);
+    expect((await db().campaign.findUniqueOrThrow({ where: { id: campaignId } })).status).toBe('DRAFT');
+    const retry = await externalPz.upsertCampaignDrafts(s.workspaceId, campaignId, input, ACTOR);
+    expect(retry.counts).toMatchObject({ preserved: 1, created: 0, updated: 0 });
+    expect(await db().leadPersonalization.count({ where: { workspaceId: s.workspaceId, campaignId } })).toBe(1);
+    const forced = await externalPz.upsertCampaignDrafts(s.workspaceId, campaignId, { drafts: [{ ...input.drafts[0], body: 'Updated by explicit force.', force: true }] }, ACTOR);
+    expect(forced.counts.updated).toBe(1);
+    expect((await db().leadPersonalization.findUniqueOrThrow({ where: { id: row.id } })).body).toBe('Updated by explicit force.');
+    expect((await externalPz.campaignProgress(s.workspaceId, campaignId)).draftsSaved).toBe(1);
+  });
+
+  it('rejects cross-campaign steps and foreign workspace prospects independently within a batch', async () => {
+    const s = await createUserSession('external-validation@x.com');
+    const other = await createUserSession('external-validation-other@x.com');
+    const { campaignId, steps, leads } = await setup(s);
+    const otherCampaign = await setup(other);
+    const results = await externalPz.upsertCampaignDrafts(s.workspaceId, campaignId, externalPz.ExternalDraftBatchSchema.parse({ drafts: [
+      { leadId: otherCampaign.leads[0].id, stepId: steps[0].id, subject: 'Hi', body: 'A message.' },
+      { leadId: leads[0].id, stepId: otherCampaign.steps[0].id, subject: 'Hi', body: 'A message.' },
+    ] }), ACTOR);
+    expect(results.counts.failed).toBe(2);
+    expect(await db().leadPersonalization.count({ where: { workspaceId: s.workspaceId, campaignId } })).toBe(0);
+  });
+
+  it('pages the selected campaign audience before enrollment and saves list-member drafts without an enrollment id', async () => {
+    const s = await createUserSession('external-audience@x.com');
+    const { campaignId, steps, leads } = await setup(s, { leads: [
+      { email: 'one@studio-a.com', facts: ['Studio A runs a design podcast.'] },
+      { email: 'two@studio-b.com', facts: ['Studio B publishes a weekly design newsletter.'] },
+    ] });
+    const first = await externalPz.campaignProspects(s.workspaceId, campaignId, 1, 1, false);
+    const second = await externalPz.campaignProspects(s.workspaceId, campaignId, 2, 1, false);
+    expect(first.total).toBe(2);
+    expect(first.data).toHaveLength(1);
+    expect(second.data).toHaveLength(1);
+    expect(first.data[0].leadId).not.toBe(second.data[0].leadId);
+    expect(first.data[0].enrollmentId).toBeNull();
+    const saved = await externalPz.upsertCampaignDrafts(s.workspaceId, campaignId, externalPz.ExternalDraftBatchSchema.parse({ drafts: [{
+      leadId: leads[1].id, stepId: steps[0].id, subject: 'A design newsletter idea', body: 'I saw Studio B publishes a weekly design newsletter. Would a short video version help it reach more designers?',
+    }] }), ACTOR);
+    expect(saved.counts.created).toBe(1);
+    expect(saved.results[0]).toMatchObject({ enrollmentId: null, status: 'created' });
+    expect((await externalPz.campaignProgress(s.workspaceId, campaignId)).totalEligibleProspects).toBe(2);
+  });
+
   it('1. gives two leads genuinely different emails built from their own research', async () => {
     const s = await createUserSession('owner@x.com');
     ai.on('PERSONALIZATION', honestWriter()).on('FACT_CHECK', factChecker);

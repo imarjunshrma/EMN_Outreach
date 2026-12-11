@@ -10,6 +10,7 @@ import { route, Paging, paged } from '../http/router.js';
 import { db } from '../core/db.js';
 import { BadRequest, NotFound } from '../core/errors.js';
 import * as engine from '../services/engine.js';
+import * as aiStudio from '../services/ai-studio.js';
 import * as accounts from '../services/accounts.js';
 import * as mailboxImport from '../services/mailbox-import.js';
 import * as domainImport from '../services/domain-import.js';
@@ -24,7 +25,7 @@ import { exportSmartleadRecipients } from '../services/smartlead-sync.js';
 import { requireSecret } from '../services/integrations.js';
 
 // ---------------------------------------------------------------- campaigns
-route({ method: 'get', path: '/w/:workspaceId/campaigns', tag: 'Campaigns', summary: 'Campaigns with headline stats', auth: 'workspace', role: 'VIEWER', handler: (c) => engine.listCampaigns(c.workspaceId) });
+route({ method: 'get', path: '/w/:workspaceId/campaigns', tag: 'Campaigns', summary: 'Campaigns with headline stats; search by name with query.q', auth: 'workspace', role: 'VIEWER', query: z.object({ q: z.string().trim().max(150).optional() }), handler: async (c) => { const rows = await engine.listCampaigns(c.workspaceId); return c.query.q ? rows.filter(x => x.name.toLocaleLowerCase().includes(c.query.q!.toLocaleLowerCase())) : rows; } });
 route({ method: 'post', path: '/w/:workspaceId/campaigns', tag: 'Campaigns', summary: 'Create a campaign (DRAFT)', auth: 'workspace', role: 'MEMBER', body: engine.CampaignCreateSchema, handler: (c) => engine.createCampaign(c.workspaceId, c.body, c.actor) });
 route({ method: 'get', path: '/w/:workspaceId/email-sequence-uploads', tag: 'Campaigns', summary: 'List uploaded sequence sets', auth: 'workspace', role: 'VIEWER', handler: c => sheets.listUploads(c.workspaceId) });
 route({ method: 'post', path: '/w/:workspaceId/email-sequence-uploads/preview', tag: 'Campaigns', summary: 'Read email sheet headers', auth: 'workspace', role: 'MEMBER', rateLimit: { limit: 30, windowSec: 3600, key: 'workspace' },
@@ -43,7 +44,10 @@ route({ method: 'post', path: '/w/:workspaceId/campaigns/:id/uploaded-sequences'
   body: z.object({ uploadId: z.uuid() }), handler: c => engine.appendCampaignSheet(c.workspaceId, c.params.id, c.body.uploadId, c.actor) });
 route({ method: 'get', path: '/w/:workspaceId/campaigns/:id/uploaded-sequences', tag: 'Campaigns', summary: 'Preview the selected uploaded sequences', auth: 'workspace', role: 'VIEWER', query: Paging.extend({ leadId: z.uuid().optional() }),
   handler: c => sheets.campaignSheet(c.workspaceId, c.params.id, c.query.page, c.query.pageSize, c.query.leadId) });
-route({ method: 'get', path: '/w/:workspaceId/campaigns/:id', tag: 'Campaigns', summary: 'Campaign with sequence, lists and mailboxes', auth: 'workspace', role: 'VIEWER', handler: async (c) => ({ ...await engine.getCampaign(c.workspaceId, c.params.id), workspaceDeliveryEnabled: await engine.workspaceCampaignDeliveryEnabled(c.workspaceId) }) });
+route({ method: 'get', path: '/w/:workspaceId/campaigns/:id', tag: 'Campaigns', summary: 'Campaign with sequence, lists, mailboxes and writing instructions', auth: 'workspace', role: 'VIEWER', handler: async (c) => {
+  const [campaign, writingInstructions] = await Promise.all([engine.getCampaign(c.workspaceId, c.params.id), aiStudio.getConfig(c.workspaceId, 'WRITING')]);
+  return { ...campaign, writingInstructions: { ...writingInstructions, source: 'workspace writing settings; sequence-step instructions take precedence where specific' }, workspaceDeliveryEnabled: await engine.workspaceCampaignDeliveryEnabled(c.workspaceId) };
+} });
 route({ method: 'get', path: '/w/:workspaceId/campaigns/:id/activity', tag: 'Campaigns', summary: 'Campaign activity for sent messages, engagement, replies, and opt-outs', auth: 'workspace', role: 'VIEWER', query: Paging,
   handler: async (c) => {
     if (!(await db().campaign.findFirst({ where: { id: c.params.id, workspaceId: c.workspaceId }, select: { id: true } }))) throw NotFound('Campaign');

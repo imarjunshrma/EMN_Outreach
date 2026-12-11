@@ -8,6 +8,7 @@ import { AppError, NotFound } from '../core/errors.js';
 import { audit } from '../core/audit.js';
 import * as studio from '../services/ai-studio.js';
 import * as pz from '../services/personalization.js';
+import * as externalPz from '../services/external-personalization.js';
 import * as brain from '../services/outreach-brain.js';
 import * as businessKnowledge from '../services/business-knowledge.js';
 import * as businessOnboarding from '../services/business-onboarding.js';
@@ -194,6 +195,9 @@ route({ method: 'put', path: '/w/:workspaceId/leads/:id/ai-instructions', tag: '
   } });
 
 // ---------------------------------------------------------------- campaign personalization
+route({ method: 'get', path: '/w/:workspaceId/campaigns/:id/external-prospects', tag: 'Personalization', summary: 'Paginated enrolled prospects with lead details, research and existing draft state for external AI clients', auth: 'workspace', role: 'VIEWER', query: z.object({ page: z.coerce.number().int().min(1).default(1), pageSize: z.coerce.number().int().min(1).max(100).default(50), includeResearch: z.enum(['true', 'false']).default('true').transform(v => v === 'true') }), handler: c => externalPz.campaignProspects(c.workspaceId, c.params.id, c.query.page, c.query.pageSize, c.query.includeResearch) });
+route({ method: 'post', path: '/w/:workspaceId/campaigns/:id/external-personalized-drafts', tag: 'Personalization', summary: 'Save externally researched and written campaign drafts without invoking AI or sending email', auth: 'workspace', role: 'MEMBER', rateLimit: { limit: 300, windowSec: 3600, key: 'workspace' }, body: externalPz.ExternalDraftBatchSchema, handler: c => externalPz.upsertCampaignDrafts(c.workspaceId, c.params.id, c.body, c.actor) });
+route({ method: 'get', path: '/w/:workspaceId/campaigns/:id/external-personalization-progress', tag: 'Personalization', summary: 'Progress counts for campaign drafts saved by external MCP clients', auth: 'workspace', role: 'VIEWER', handler: c => externalPz.campaignProgress(c.workspaceId, c.params.id) });
 route({ method: 'put', path: '/w/:workspaceId/campaigns/:id/ai', tag: 'Personalization', summary: 'Campaign AI profile, ICP, overrides and cost limit (requires re-approval)', auth: 'workspace', role: 'MEMBER', status: 200, body: engine.CampaignAiSchema, handler: (c) => engine.updateCampaignAi(c.workspaceId, c.params.id, c.body, c.actor) });
 route({ method: 'get', path: '/w/:workspaceId/campaigns/:id/personalizations', tag: 'Personalization', summary: 'Per-lead generated content, status, score, warnings and cost', auth: 'workspace', role: 'VIEWER', query: pz.ListSchema,
   handler: async (c) => { const r = await pz.listForCampaign(c.workspaceId, c.params.id, c.query); return { data: r.items, page: c.query.page, pageSize: c.query.pageSize, total: r.total, totalPages: Math.max(1, Math.ceil(r.total / c.query.pageSize)), summary: r.summary }; } });

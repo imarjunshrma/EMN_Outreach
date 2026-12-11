@@ -62,7 +62,12 @@ describe('MCP endpoint: protocol', () => {
     expect(note.status).toBe(202);
     const list = await rpc('tools/list');
     const names = list.body.result.tools.map((t: { name: string }) => t.name);
-    expect(names).toEqual(expect.arrayContaining(['get_dashboard', 'create_campaign', 'start_campaign', 'send_reply', 'call_api', 'upload_leads_csv']));
+    expect(names).toEqual(expect.arrayContaining(['get_dashboard', 'create_campaign', 'start_campaign', 'send_reply', 'call_api', 'upload_leads_csv', 'get_campaign_prospects', 'upsert_campaign_personalized_drafts', 'get_campaign_personalization_progress']));
+    const externalSave = list.body.result.tools.find((t: { name: string }) => t.name === 'upsert_campaign_personalized_drafts');
+    expect(externalSave.description).toMatch(/never invokes AI.*sends email/i);
+    expect(externalSave.inputSchema.properties.body.properties.drafts.maxItems).toBe(50);
+    const chatgptToolNames = mcpTools(true).map(t => t.name);
+    expect(chatgptToolNames).toEqual(expect.arrayContaining(['get_campaign_prospects', 'upsert_campaign_personalized_drafts', 'get_campaign_personalization_progress']));
     const start = list.body.result.tools.find((t: { name: string }) => t.name === 'start_campaign');
     expect(start.inputSchema.properties).toHaveProperty('confirm');
     expect(start.annotations).toMatchObject({ destructiveHint: true });

@@ -32,6 +32,7 @@ const MAX_RESULT_CHARS = 60_000;
 
 const INSTRUCTIONS = `Outvexa is an AI cold-email platform. These tools act on one workspace (the one the API key belongs to).
 Start with get_dashboard or get_performance_report to see how things stand, and list_campaigns to find ids.
+For client-authored personalization, use list_campaigns (query.q searches names), get_campaign for campaign instructions and steps, get_campaign_prospects for paginated enrollment and research data, then upsert_campaign_personalized_drafts in batches of up to 50. The connected AI client researches and writes the content; this save operation stores drafts only and never sends email. Use get_campaign_personalization_progress and list_personalizations to verify results. Do not call generate_ai_drafts for this workflow.
 Rules:
 - Anything that emails prospects (starting or resuming a campaign, approving a campaign, approving drafts or reply suggestions, sending a reply, resuming a mailbox, enrolling someone into a running campaign) and every delete needs confirm: true. Call without it first: the tool answers with what would happen. Tell the person, wait for their clear yes in the conversation, then call again with confirm: true. Never set confirm on your own initiative.
 - Campaign changes made with update/set tools invalidate an existing approval; the campaign must be submitted and approved again before it can send.
@@ -415,13 +416,15 @@ export function mcpTools(chatgpt = false): Tool[] {
     t('get_performance_report', 'Performance report', 'get', '/analytics/report', 'Sends, replies, positive replies, bounces with previous-period comparison, breakdowns by campaign, mailbox and step, and why prospects were held. Filter with query.days or from/to, campaignIds, mailboxIds.'),
     t('list_sent_emails', 'Sent emails', 'get', '/analytics/sent', 'Search sent emails and their outcomes.'),
     t('list_campaigns', 'Campaigns', 'get', '/campaigns'),
-    t('get_campaign', 'Campaign details', 'get', '/campaigns/:id'),
+    t('get_campaign', 'Campaign details', 'get', '/campaigns/:id', 'Includes sequence steps, campaign settings, selected lists and services, plus workspace writing instructions used when drafting.'),
     t('get_campaign_diagnostics', 'Campaign diagnostics', 'get', '/campaigns/:id/diagnostics', 'Use this when a campaign is not sending: it shows what the scheduler is waiting on.'),
     t('get_campaign_activity', 'Campaign activity', 'get', '/campaigns/:id/activity'),
     t('get_step_performance', 'Step performance', 'get', '/campaigns/:id/steps'),
     t('list_campaign_recipients', 'Campaign recipients', 'get', '/campaigns/:id/recipients'),
+    t('get_campaign_prospects', 'Campaign prospects for external personalization', 'get', '/campaigns/:id/external-prospects', 'Use page/pageSize to retrieve prospects in manageable batches. Includes stable enrollment and lead ids, available profile fields, existing draft states, and research evidence. No writing or AI call occurs.'),
     t('list_personalizations', 'AI drafts for a campaign', 'get', '/campaigns/:id/personalizations', 'Generated emails per prospect with status, quality checks and hold reasons.'),
     t('get_prospect_drafts', 'One prospect’s drafts', 'get', '/campaigns/:id/personalizations/lead/:leadId', 'Research, evidence, every step’s draft and warnings for one prospect.'),
+    t('get_campaign_personalization_progress', 'External draft progress', 'get', '/campaigns/:id/external-personalization-progress', 'Counts externally saved drafts and drafts requiring attention.'),
     t('preview_email', 'Preview an email', 'get', '/campaigns/:id/preview'),
     t('list_conversations', 'Inbox conversations', 'get', '/conversations', 'Replies from prospects. Filter to find ones that need an answer.'),
     t('get_conversation', 'Conversation', 'get', '/conversations/:id'),
@@ -448,6 +451,7 @@ export function mcpTools(chatgpt = false): Tool[] {
     t('estimate_ai_drafts', 'Estimate AI draft cost', 'post', '/campaigns/:id/personalizations/estimate'),
     t('generate_ai_drafts', 'Generate AI drafts', 'post', '/campaigns/:id/personalizations/batches', 'Queues AI research and writing for the campaign’s prospects (costs money; estimate first). Nothing is sent.'),
     t('edit_draft', 'Edit a draft', 'patch', '/personalizations/:pid'),
+    t('upsert_campaign_personalized_drafts', 'Save externally written campaign drafts', 'post', '/campaigns/:id/external-personalized-drafts', 'Stores subject/body written by the connected AI client. Supports 1–50 drafts, per-prospect results and retries. Existing manually edited or approved drafts are preserved unless that individual draft explicitly sets force: true. This operation never invokes AI, approves content, changes campaign state, or sends email.'),
     // Act
     t('validate_campaign', 'Validate campaign', 'post', '/campaigns/:id/validate', 'Checks everything needed to send and previews eligible recipients.'),
     t('submit_campaign', 'Submit for approval', 'post', '/campaigns/:id/submit'),
