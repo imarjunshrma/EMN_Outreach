@@ -33,7 +33,7 @@ export async function api<T = unknown>(path: string, init: { method?: string; bo
     if (res.status === 401 && typeof window !== 'undefined' && !window.location.pathname.startsWith('/login') && !path.startsWith('/auth/')) {
       window.location.href = `/login?next=${encodeURIComponent(window.location.pathname)}`;
     }
-    if (err?.code === 'MFA_REQUIRED' && typeof window !== 'undefined') {
+    if (err?.code === 'MFA_REQUIRED' && (err.details as { platform?: boolean } | undefined)?.platform !== true && typeof window !== 'undefined') {
       const m = window.location.pathname.match(/^\/w\/([^/]+)/);
       if (m && !window.location.pathname.endsWith('/settings/account')) window.location.href = `/w/${m[1]}/settings/account?mfa=required`;
     }

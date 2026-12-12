@@ -193,7 +193,7 @@ export function mountRoutes(app: Express) {
           if (!auth?.userId || auth.apiKeyWorkspaceId) throw Unauthorized();
           const pr = res.locals.platformRole as PlatformRole | null;
           if (!pr || (def.platformPermission && !PLATFORM_PERMISSIONS[pr].includes(def.platformPermission))) throw new AppError('NOT_FOUND', 'Not found', 404); // platform area is invisible to tenants
-          // Privileged staff must use two-factor sign-in unless PLATFORM_MFA_REQUIRED=false (private install, not production).
+          // Privileged staff must use two-factor sign-in unless the installation explicitly sets PLATFORM_MFA_REQUIRED=false.
           if (!res.locals.mfaEnabled && !def.allowWithoutMfa && platformMfaRequired()) throw new AppError('MFA_REQUIRED', 'Platform staff must turn on two-factor authentication (My account → Security) before using the platform console.', 403, { platform: true });
           ctx.platformRole = pr;
         }

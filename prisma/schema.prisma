@@ -1621,6 +1621,9 @@ model Template {
 
 model Campaign {
   singleEmail Boolean @default(false)
+  // Emails are written per lead by the connected Claude client (MCP) and stored as the campaign's uploaded sequence set.
+  claudeWritten Boolean @default(false)
+  writingPrompt String?
   id                   String         @id @default(uuid()) @db.Uuid
   workspaceId          String         @db.Uuid
   name                 String

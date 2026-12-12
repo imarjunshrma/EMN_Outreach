@@ -1,6 +1,7 @@
 import type { Response } from 'express';
 import { readFile } from './leads.js';
 import * as sheets from '../services/uploaded-email-sequences.js';
+import * as claudeEmails from '../services/claude-emails.js';
 import { blockBrowserE2eDelivery } from '../core/browser-e2e-safety.js';
 import * as warmup from '../services/warmup.js';
 import { listUncertainSends, ReconciliationSchema, resolveUncertainSend } from '../services/send-reconciliation.js';
@@ -42,6 +43,19 @@ route({ method: 'post', path: '/w/:workspaceId/email-sequence-uploads', tag: 'Ca
   } });
 route({ method: 'post', path: '/w/:workspaceId/campaigns/:id/uploaded-sequences', tag: 'Campaigns', summary: 'Append a sheet to an uploaded-email campaign', auth: 'workspace', role: 'MEMBER',
   body: z.object({ uploadId: z.uuid() }), handler: c => engine.appendCampaignSheet(c.workspaceId, c.params.id, c.body.uploadId, c.actor) });
+// Claude-written campaigns: Claude writes each lead's emails from a prompt given in chat (via MCP). Saving never sends.
+route({ method: 'get', path: '/w/:workspaceId/campaigns/:id/claude-prospects', tag: 'Campaigns', summary: 'Sendable prospects (VALID, never contacted, in no other campaign) for Claude to write emails for; compact, cursor paged', auth: 'workspace', role: 'VIEWER',
+  query: claudeEmails.ClaudeProspectQuery, handler: c => claudeEmails.claudeProspects(c.workspaceId, c.params.id, c.query) });
+route({ method: 'post', path: '/w/:workspaceId/campaigns/:id/claude-emails', tag: 'Campaigns', summary: 'Save Claude-written emails for up to 50 leads (never sends, never needs re-approval)', auth: 'workspace', role: 'MEMBER', rateLimit: { limit: 600, windowSec: 3600, key: 'workspace' },
+  body: claudeEmails.ClaudeEmailBatchSchema, handler: c => claudeEmails.saveClaudeEmails(c.workspaceId, c.params.id, c.body, c.actor) });
+route({ method: 'put', path: '/w/:workspaceId/campaigns/:id/claude-emails/:leadId', tag: 'Campaigns', summary: 'Edit one lead\'s Claude-written emails from the panel', auth: 'workspace', role: 'MEMBER',
+  body: claudeEmails.ClaudeEmailEditSchema, handler: c => claudeEmails.editClaudeEmail(c.workspaceId, c.params.id, c.params.leadId, c.body, c.actor) });
+route({ method: 'delete', path: '/w/:workspaceId/campaigns/:id/claude-emails/:leadId', tag: 'Campaigns', summary: 'Remove a lead\'s Claude-written emails before it is enrolled', auth: 'workspace', role: 'MEMBER',
+  handler: c => claudeEmails.removeClaudeEmail(c.workspaceId, c.params.id, c.params.leadId, c.actor) });
+route({ method: 'get', path: '/w/:workspaceId/campaigns/:id/claude-progress', tag: 'Campaigns', summary: 'How many leads have Claude-written emails', auth: 'workspace', role: 'VIEWER',
+  handler: c => claudeEmails.claudeProgress(c.workspaceId, c.params.id) });
+route({ method: 'put', path: '/w/:workspaceId/campaigns/:id/writing-prompt', tag: 'Campaigns', summary: 'Save the writing prompt Claude uses for this campaign (does not affect approval)', auth: 'workspace', role: 'MEMBER',
+  body: z.object({ writingPrompt: z.string().max(20000).nullable() }), handler: c => claudeEmails.setWritingPrompt(c.workspaceId, c.params.id, c.body.writingPrompt, c.actor) });
 route({ method: 'get', path: '/w/:workspaceId/campaigns/:id/uploaded-sequences', tag: 'Campaigns', summary: 'Preview the selected uploaded sequences', auth: 'workspace', role: 'VIEWER', query: Paging.extend({ leadId: z.uuid().optional() }),
   handler: c => sheets.campaignSheet(c.workspaceId, c.params.id, c.query.page, c.query.pageSize, c.query.leadId) });
 route({ method: 'get', path: '/w/:workspaceId/campaigns/:id', tag: 'Campaigns', summary: 'Campaign with sequence, lists, mailboxes and writing instructions', auth: 'workspace', role: 'VIEWER', handler: async (c) => {

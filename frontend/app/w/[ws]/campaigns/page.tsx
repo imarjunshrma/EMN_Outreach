@@ -22,11 +22,12 @@ export default function Campaigns() {
   const mailboxes = useWsQuery<Array<{ id: string; emailAddress: string; status: string; operatorPaused: boolean }>>(open && source === 'single' ? '/email-accounts' : null);
   const singleReady = !!(singleMessage.subject.trim() && singleMessage.body.trim() && singleMessage.listId && singleMessage.accountId);
   const [uploadId, setUploadId] = useState('');
+  const [writingPrompt, setWritingPrompt] = useState('');
   const [folder, setFolder] = useState('');
   const [tag, setTag] = useState('');
   const [org, setOrg] = useState<{ id: string; folder: string; tags: string } | null>(null);
   const organize = useWsMutation(() => ({ path: `/campaigns/${org!.id}/organize`, method: 'PATCH', body: { folder: org!.folder.trim() || null, tags: org!.tags.split(',').map((t) => t.trim()).filter(Boolean) } }), { success: 'Saved', onSuccess: () => setOrg(null) });
-  const create = useWsMutation(() => ({ path: '/campaigns', body: { name, contentSource: source, ...(source === 'single' ? { singleMessage } : {}), ...(source === 'uploaded' && uploadId ? { emailSequenceUploadId: uploadId } : {}) } }), { success: 'Campaign created', onSuccess: (r: unknown) => router.push(`/w/${ws}/campaigns/${(r as { id: string }).id}`) });
+  const create = useWsMutation(() => ({ path: '/campaigns', body: { name, contentSource: source, ...(source === 'single' ? { singleMessage } : {}), ...(source === 'uploaded' && uploadId ? { emailSequenceUploadId: uploadId } : {}), ...(source === 'claude' && writingPrompt.trim() ? { writingPrompt } : {}) } }), { success: 'Campaign created', onSuccess: (r: unknown) => router.push(`/w/${ws}/campaigns/${(r as { id: string }).id}`) });
   return (
     <>
       <PageHeader title="Campaigns & sequences" subtitle="Build a sequence, pick lists and mailboxes, submit for approval. Nothing is sent until a manager approves the exact content." actions={<Button onClick={() => setOpen(true)}>New campaign</Button>} />
@@ -57,7 +58,7 @@ export default function Campaigns() {
       <Modal open={open} onClose={() => setOpen(false)} title="New campaign" footer={<Button disabled={!name.trim() || (source === 'single' && !singleReady)} loading={create.isPending} onClick={() => create.mutate()}>Create</Button>}>
         <Field label="Name"><Input value={name} onChange={(e) => setName(e.target.value)} aria-label="Campaign name" placeholder="UK consultants — podcast growth" /></Field>
         <Field label="Campaign type"><Select value={source} onChange={event => setSource(event.target.value)} options={[
-          { value: 'single', label: 'Single email (job applications)' }, { value: 'ai', label: 'AI-generated emails' }, { value: 'uploaded', label: 'Uploaded Email Sheet' },
+          { value: 'single', label: 'Single email (job applications)' }, { value: 'ai', label: 'AI-generated emails' }, { value: 'uploaded', label: 'Uploaded Email Sheet' }, { value: 'claude', label: 'Written by Claude (prompt in chat)' },
         ]} /></Field>
         {source === 'single' && <>
           <Field label="Lead list"><Select value={singleMessage.listId} onChange={e => setSingleMessage({ ...singleMessage, listId: e.target.value })} options={[
@@ -69,6 +70,12 @@ export default function Campaigns() {
           <Field label="Subject"><Input maxLength={300} value={singleMessage.subject} onChange={e => setSingleMessage({ ...singleMessage, subject: e.target.value })} /></Field>
           <Field label="Message" hint="Use {{firstName|there}} to greet each recipient by first name, with ‘there’ as the fallback. You can paste a link to your CV.">
             <textarea className="input min-h-32 w-full" maxLength={10000} value={singleMessage.body} onChange={e => setSingleMessage({ ...singleMessage, body: e.target.value })} />
+          </Field>
+        </>}
+        {source === 'claude' && <>
+          <p className="mb-3 text-sm text-slate-600">Add lead lists and mailboxes after creating. Then ask Claude in chat to write the emails for this campaign: it writes a personal email for every sendable lead and saves it here. Nothing is sent until you start the campaign, and you can edit any email from the campaign page.</p>
+          <Field label="Writing prompt (optional)" hint="What Claude should write: angle, offer, tone, length. You can also give it in chat.">
+            <textarea className="input min-h-32 w-full" maxLength={20000} value={writingPrompt} onChange={e => setWritingPrompt(e.target.value)} placeholder="Short, plain email. One specific observation about their business, how we help with website + content growth, soft question at the end. Under 90 words." />
           </Field>
         </>}
         {source === 'uploaded' && <><p className="mb-3 text-sm text-slate-600">Create now and add sheets from the campaign, or choose your first sheet below.</p><EmailSheetPicker uploadId={uploadId} onChange={setUploadId} /></>}

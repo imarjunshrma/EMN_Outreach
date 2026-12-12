@@ -5,6 +5,7 @@ import { campaignStartFromLocal, campaignStartToLocal } from '../../../../../../
 import { TrackingTotals, type TrackingCounts } from '@/components/tracking-totals';
 
 import { CampaignEmailSheets, EmailSheetPreview, EmailSheetSchedule } from '@/components/uploaded-email-sequences';
+import { ClaudeEmailsPanel } from '@/components/claude-emails';
 import Link from 'next/link';
 import { useParams } from 'next/navigation';
 import { useEffect, useState } from 'react';
@@ -84,8 +85,8 @@ export default function CampaignDetail() {
           <Tabs active={tab} onChange={setTab} tabs={c.singleEmail ? [
             { id: 'sequence', label: 'Message' }, { id: 'audience', label: 'List & mailbox' }, { id: 'preview', label: 'Preview & test' },
             { id: 'recipients', label: 'Recipients' }, { id: 'log', label: 'Send log' },
-          ] : [...(c.emailSequenceUploadId ? [{ id: 'sheets', label: 'Email sheets' }] : []), { id: 'sequence', label: c.emailSequenceUploadId ? 'Sequence timing' : 'Sequence builder' }, ...(!c.emailSequenceUploadId ? [{ id: 'ai', label: 'AI personalization' }, ...(owner.allowed ? [{ id: 'mygen', label: 'Generate with my AI' }] : [])] : []), { id: 'preview', label: c.emailSequenceUploadId ? 'Preview uploaded emails' : 'Preview & test' }, { id: 'settings', label: 'Settings & schedule' }, { id: 'audience', label: 'Lists & mailboxes' }, { id: 'recipients', label: 'Recipients' }, { id: 'review', label: 'Review queue' }, { id: 'log', label: 'Send log' }, { id: 'activity', label: 'Activity' }, { id: 'results', label: 'A/B & step results' }, { id: 'versions', label: 'Versions' }]} />
-          {tab === 'sheets' && c.emailSequenceUploadId && <CampaignEmailSheets campaignId={c.id} status={c.status} />}
+          ] : [...(c.emailSequenceUploadId ? [{ id: 'sheets', label: c.claudeWritten ? 'Claude emails' : 'Email sheets' }] : []), { id: 'sequence', label: c.emailSequenceUploadId ? 'Sequence timing' : 'Sequence builder' }, ...(!c.emailSequenceUploadId ? [{ id: 'ai', label: 'AI personalization' }, ...(owner.allowed ? [{ id: 'mygen', label: 'Generate with my AI' }] : [])] : []), { id: 'preview', label: c.emailSequenceUploadId ? 'Preview uploaded emails' : 'Preview & test' }, { id: 'settings', label: 'Settings & schedule' }, { id: 'audience', label: 'Lists & mailboxes' }, { id: 'recipients', label: 'Recipients' }, { id: 'review', label: 'Review queue' }, { id: 'log', label: 'Send log' }, { id: 'activity', label: 'Activity' }, { id: 'results', label: 'A/B & step results' }, { id: 'versions', label: 'Versions' }]} />
+          {tab === 'sheets' && c.emailSequenceUploadId && (c.claudeWritten ? <ClaudeEmailsPanel campaign={c} /> : <CampaignEmailSheets campaignId={c.id} status={c.status} />)}
           {tab === 'sequence' && (c.emailSequenceUploadId ? <EmailSheetSchedule campaignId={c.id} steps={c.sequence?.steps ?? []} /> : c.singleEmail ? <SingleEmailEditor key={c.sequence?.steps?.[0]?.variants?.[0]?.id} campaign={c} /> : <SequenceBuilder campaign={c} />)}
           {tab === 'ai' && !c.emailSequenceUploadId && <CampaignAiPanel campaign={c} />}
           {tab === 'mygen' && !c.emailSequenceUploadId && owner.allowed && <MyAiGenerate campaignId={c.id} />}

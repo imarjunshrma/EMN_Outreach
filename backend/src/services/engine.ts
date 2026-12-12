@@ -62,7 +62,7 @@ const patchSettingsShape = Object.fromEntries(Object.entries(campaignSettingsSha
 };
 export const CampaignUpdateSchema = z.object(patchSettingsShape).partial();
 
-export const CampaignCreateSchema = CampaignSettingsSchema.extend({ emailSequenceUploadId: z.uuid().optional(), contentSource: z.enum(['ai', 'uploaded', 'single']).optional(),
+export const CampaignCreateSchema = CampaignSettingsSchema.extend({ emailSequenceUploadId: z.uuid().optional(), contentSource: z.enum(['ai', 'uploaded', 'single', 'claude']).optional(), writingPrompt: z.string().trim().max(20000).optional(),
   singleMessage: z.object({ subject: z.string().trim().min(1).max(300), body: z.string().trim().min(1).max(10000), listId: z.uuid(), accountId: z.uuid() }).optional() });
 
 export const CampaignAiSchema = z.object({
@@ -109,9 +109,10 @@ async function findListWithExactLeads(tx: Prisma.TransactionClient, workspaceId:
 }
 
 export async function createCampaign(workspaceId: string, input: z.infer<typeof CampaignCreateSchema>, actor: Actor) {
-  const { contentSource, singleMessage, ...settings } = input;
+  const { contentSource, singleMessage, writingPrompt, ...settings } = input;
   const singleEmail = contentSource === 'single';
-  if ((singleEmail && input.emailSequenceUploadId) || (!singleEmail && singleMessage)) {
+  const claudeWritten = contentSource === 'claude';
+  if ((singleEmail && input.emailSequenceUploadId) || (!singleEmail && singleMessage) || (claudeWritten && input.emailSequenceUploadId)) {
     throw BadRequest('VALIDATION_FAILED', 'Choose one campaign content source.');
   }
   const defaultSteps: Array<{ order: number; delayDays: number; threadMode: 'NEW_THREAD' | 'REPLY_IN_THREAD'; subject: string; body: string }> = [
@@ -146,12 +147,14 @@ export async function createCampaign(workspaceId: string, input: z.infer<typeof 
         await tx.leadListMember.createMany({ data: leadIds.map((leadId) => ({ workspaceId, listId: list.id, leadId })) });
       }
     }
-    const emailSequenceUploadId = input.emailSequenceUploadId ?? (contentSource === 'uploaded'
-      ? (await tx.emailSequenceUpload.create({ data: { workspaceId, fileName: 'Campaign email sheets', summary: {}, errors: [] } })).id
+    const emailSequenceUploadId = input.emailSequenceUploadId ?? (contentSource === 'uploaded' || claudeWritten
+      ? (await tx.emailSequenceUpload.create({ data: { workspaceId, fileName: claudeWritten ? 'Claude-written emails' : 'Campaign email sheets', summary: claudeWritten ? { claudeWritten: true } : {}, errors: [] } })).id
       : undefined);
     return tx.campaign.create({
       data: {
-        workspaceId, ...settings, singleEmail, ...(singleEmail ? { reviewMode: 'NONE' as const, usePregeneratedAi: false } : {}), emailSequenceUploadId, sendingPolicy: input.sendingPolicy ?? Prisma.DbNull, sendingWindow: input.sendingWindow as Prisma.InputJsonValue,
+        workspaceId, ...settings, singleEmail, ...(singleEmail ? { reviewMode: 'NONE' as const, usePregeneratedAi: false } : {}),
+        // Claude-written campaigns: the person reviews in the panel whenever they like; content is never held per email.
+        ...(claudeWritten ? { claudeWritten: true, writingPrompt: writingPrompt || null, reviewMode: 'NONE' as const, usePregeneratedAi: false } : {}), emailSequenceUploadId, sendingPolicy: input.sendingPolicy ?? Prisma.DbNull, sendingWindow: input.sendingWindow as Prisma.InputJsonValue,
         ...(listId ? { lists: { create: { workspaceId, listId } } } : {}),
         ...(singleMessage ? { accounts: { create: { workspaceId, emailAccountId: singleMessage.accountId } } } : {}),
         sequence: { create: { workspaceId, steps: { create: steps.map(step => ({
@@ -838,12 +841,14 @@ export async function tick(now = new Date(), onlyCampaignId?: string, workspaceI
       }
       const uploadedIds = full.emailSequenceUploadId ? await matchingUploadedLeadIds(c.workspaceId, full.emailSequenceUploadId) : undefined;
       const enrollment = await enrollNew(full, now, uploadedIds, previous.enrollCursor ?? null);
+      // Claude-written campaigns keep running while list members still wait for their emails to be written.
+      const pendingScope = full.claudeWritten ? undefined : uploadedIds;
       summary.enrolled += enrollment.created;
       const r = await advanceDue(full, now);
       summary.outboundCreated += r.created;
       summary.completed += r.completed;
       const remaining = await db().sequenceEnrollment.count({ where: { workspaceId: c.workspaceId, campaignId: c.id, status: { in: ['ACTIVE', 'PAUSED'] } } });
-      const pendingMembers = await db().leadListMember.count({ where: { workspaceId: c.workspaceId, ...(uploadedIds ? { leadId: { in: uploadedIds } } : {}), listId: { in: full.lists.map((l) => l.listId) }, lead: { enrollments: { none: { campaignId: c.id } } } } });
+      const pendingMembers = await db().leadListMember.count({ where: { workspaceId: c.workspaceId, ...(pendingScope ? { leadId: { in: pendingScope } } : {}), listId: { in: full.lists.map((l) => l.listId) }, lead: { enrollments: { none: { campaignId: c.id } } } } });
       // A reason is only actionable when nothing else is progressing, or when recipients are waiting but cannot enroll.
       const reason = remaining === 0 || pendingMembers > 0 ? enrollment.reason : null;
       const counts = { enrolled: enrollment.created, outboundCreated: r.created, scanned: enrollment.scanned, skipped: enrollment.skipped, enrollCursor: enrollment.cursor };
@@ -1843,8 +1848,8 @@ export async function duplicateCampaign(workspaceId: string, id: string, name: s
     where: { workspaceId, uploadId: c.emailSequenceUploadId }, select: { leadId: true },
   });
   const copy = await createCampaign(workspaceId, {
-    ...settings, contentSource: c.singleEmail ? 'single' : c.emailSequenceUploadId ? 'uploaded' : undefined,
-    emailSequenceUploadId: hasUploadedSequences ? c.emailSequenceUploadId! : undefined,
+    ...settings, contentSource: c.singleEmail ? 'single' : c.claudeWritten ? 'claude' : c.emailSequenceUploadId ? 'uploaded' : undefined,
+    ...(c.claudeWritten ? { writingPrompt: c.writingPrompt ?? undefined } : { emailSequenceUploadId: hasUploadedSequences ? c.emailSequenceUploadId! : undefined }),
   }, actor);
   await saveSequence(workspaceId, copy.id, SequenceSchema.parse({ steps: stepsOf(c) }), actor);
   await db().campaign.update({ where: { id: copy.id }, data: { aiProfileId: c.aiProfileId, icpId: c.icpId, aiOverrides: c.aiOverrides as Prisma.InputJsonValue, maxAiCostPerLeadUsd: c.maxAiCostPerLeadUsd } });

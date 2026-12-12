@@ -5,7 +5,7 @@ Two supported topologies: **systemd/PM2 on a VM** (`scripts/install.sh`, `script
 ## 1. Deploy
 
 1. Copy `.env.example` to the server's `.env` (VM: `/opt/emn/shared/.env`). Generate keys with `node scripts/gen-keys.mjs`. Never commit `.env`.
-2. Required in production: `NODE_ENV=production`, `DATABASE_URL` (runtime role), `DATABASE_MIGRATION_URL` (owner role), `REDIS_URL`, `ENCRYPTION_KEYS`, `SESSION_SECRET`, `APP_URL`, `SYSTEM_SMTP_URL`, payment keys if billing is on. Leave `PLATFORM_MFA_REQUIRED` unset: setting it to `false` is ignored when `NODE_ENV=production`, so staff 2FA is always enforced there.
+2. Required in production: `NODE_ENV=production`, `DATABASE_URL` (runtime role), `DATABASE_MIGRATION_URL` (owner role), `REDIS_URL`, `ENCRYPTION_KEYS`, `SESSION_SECRET`, `APP_URL`, `SYSTEM_SMTP_URL`, payment keys if billing is on. Leave `PLATFORM_MFA_REQUIRED` unset or set it to `true` to enforce staff two-factor authentication. Setting it to `false` makes staff two-factor authentication optional.
 3. Optional v1.4 settings: `METRICS_TOKEN` (enables `/metrics`), `MAX_ORGS_PER_USER` (default 5), `JOB_TIMEOUT_MS`.
 4. VM: `bash scripts/deploy.sh` (build, migrate, restart). Compose: `docker compose --profile tools run --rm migrate` then `docker compose up -d`.
 

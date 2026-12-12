@@ -36,8 +36,8 @@ export async function platformAudit(e: { actorUserId?: string | null; action: st
 
 /**
  * Whether platform staff must use two-factor sign-in. On by default. PLATFORM_MFA_REQUIRED=false turns it off
- * for a private install outside production (the console, support access and personal AI subscriptions all follow this).
+ * for the installation (the console, support access and personal AI subscriptions all follow this).
  */
 export function platformMfaRequired() {
-  return !(process.env.PLATFORM_MFA_REQUIRED === 'false' && process.env.NODE_ENV !== 'production');
+  return process.env.PLATFORM_MFA_REQUIRED !== 'false';
 }
