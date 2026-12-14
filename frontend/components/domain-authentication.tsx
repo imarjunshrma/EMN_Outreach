@@ -50,6 +50,9 @@ export function DomainAuthentication({ domainId }: { domainId: string }) {
   const setProvider = useWsMutation<{ id: string; provider: string }>((x) => ({ path: `/email-accounts/${x.id}/sending-provider`, method: 'PUT', body: { provider: x.provider } }), { success: 'Mailbox provider saved; the domain is being re-checked' });
   return (
     <QueryView q={q}>{(a) => {
+      if (a.providerManaged) return <Card title="Google-managed authentication" className="mb-4">
+        <Notice>Google manages SPF, DKIM and DMARC for {a.domain}. Mailboxes still need a working Google connection.</Notice>
+      </Card>;
       const dkim = a.summary?.dkim;
       const profile = a.providers.find((p: any) => p.id === f.provider);
       const configured = [...new Set(a.requirements.filter((r: any) => !r.legacy).map((r: any) => r.providerLabel))];
@@ -71,15 +74,15 @@ export function DomainAuthentication({ domainId }: { domainId: string }) {
                   <tr key={m.id}>
                     <td className="td text-xs">{m.emailAddress}</td>
                     <td className="td text-xs">{m.provider}</td>
-                    <td className="td text-xs">{m.provider === 'SMTP_IMAP'
+                    <td className="td text-xs">{m.provider === 'SMTP_IMAP' && !m.googleTransport
                       ? <Select className="w-44" value={m.sendingProvider ?? ''} onChange={(e) => e.target.value && setProvider.mutate({ id: m.id, provider: e.target.value })}
                         options={[{ value: '', label: 'Not selected' }, ...a.providers.filter((p: any) => !p.hasDefaults).map((p: any) => ({ value: p.id, label: p.label }))]} />
                       : a.providers.find((p: any) => p.id === m.providerId)?.label ?? m.providerId}</td>
-                    <td className="td text-xs">{m.authentication ? <span className="text-red-700">{m.authentication}</span> : <Badge color="green">Authenticated</Badge>}</td>
+                    <td className="td text-xs">{m.authentication ? <span className="text-red-700">{m.authentication}</span> : <Badge color="green">{m.providerManaged ? 'Managed by Google' : 'Authenticated'}</Badge>}</td>
                   </tr>
                 ))}
               </Table>
-              <p className="mt-1 text-xs text-slate-600">Each mailbox is authenticated only by the DNS records of the provider it sends through. SMTP mailboxes need their provider selected; it is never guessed from host names.</p>
+              <p className="mt-1 text-xs text-slate-600">Each mailbox is authenticated only by the DNS records of the provider it sends through. Select a provider for custom SMTP mailboxes. Gmail SMTP uses Google’s provider profile.</p>
             </div>
           )}
           {a.requirements.length > 0 ? (

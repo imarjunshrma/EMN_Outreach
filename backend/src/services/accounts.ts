@@ -1,3 +1,4 @@
+import { isGoogleConsumerDomain, usesGoogleSmtp } from '../../../shared/src/provider-registry.js';
 import { config } from '../core/config.js';
 import { blockBrowserE2eDelivery } from '../core/browser-e2e-safety.js';
 import { z } from 'zod';
@@ -118,7 +119,7 @@ export async function connectSmtp(workspaceId: string, input: z.infer<typeof Smt
   const imapUsername = input.imapUsername ?? input.username!;
   const smtpPassword = input.smtpPassword ?? input.password!;
   const imapPassword = input.imapPassword ?? input.password!;
-  const config: SmtpImapConfig = { smtpHost: input.smtpHost, smtpPort: input.smtpPort, smtpSecure: input.smtpSecure, imapHost: input.imapHost, imapPort: input.imapPort, imapSecure: input.imapSecure, username: smtpUsername, smtpUsername, imapUsername, sentFolder: input.sentFolder, appendToSent: input.appendToSent };
+  const config: SmtpImapConfig = { smtpHost: input.smtpHost.trim(), smtpPort: input.smtpPort, smtpSecure: input.smtpSecure, imapHost: input.imapHost, imapPort: input.imapPort, imapSecure: input.imapSecure, username: smtpUsername, smtpUsername, imapUsername, sentFolder: input.sentFolder, appendToSent: input.appendToSent };
   // The username is a credential too. Encrypt it in the existing JSON column so
   // this connection does not require a schema migration.
   let connectionCheck: ConnectionCheck | null = null;
@@ -150,7 +151,9 @@ export async function connectSmtp(workspaceId: string, input: z.infer<typeof Smt
   const persistedConfig = { ...config, username: encryptSecret(smtpUsername), smtpUsername: encryptSecret(smtpUsername), imapUsername: encryptSecret(imapUsername), usernameEncrypted: true, smtpUsernameEncrypted: true, imapUsernameEncrypted: true, smtpPasswordEncrypted: encryptSecret(smtpPassword), imapPasswordEncrypted: encryptSecret(imapPassword), connectionHealth: { ...verifiedHealth, checkedAt: new Date().toISOString() }, ...(priorReadiness ? { readiness: priorReadiness } : {}) } as unknown as Prisma.InputJsonValue;
   const domainName = email.split('@')[1];
   const domain = await db().domain.upsert({ where: { workspaceId_name: { workspaceId, name: domainName } }, update: {}, create: { workspaceId, name: domainName } });
-  await (await import('./domain-auth.js')).ensureProviderDefaults(workspaceId, domain, 'SMTP_IMAP');
+  if (usesGoogleSmtp(config) && !isGoogleConsumerDomain(domainName)) {
+    await (await import('./domain-auth.js')).ensureProviderDefaults(workspaceId, domain, 'GMAIL');
+  }
   const account = await db().$transaction(async tx => {
     const account = await tx.emailAccount.upsert({
       where: { workspaceId_emailAddress: { workspaceId, emailAddress: email } },

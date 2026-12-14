@@ -1,6 +1,6 @@
 import { beforeEach, expect, it } from 'vitest';
 import { db } from '../../backend/src/core/db.js';
-import { domainAuthenticationReason, mailboxSendingPolicy } from '../../backend/src/services/deliverability.js';
+import { domainAuthenticationReason, mailboxAuthenticationReason, mailboxSendingPolicy } from '../../backend/src/services/deliverability.js';
 import { addMailbox, createUserSession, installFakes, resetDb, setProviderVerdict, verifiedAuthSummary } from '../helpers/harness.js';
 
 beforeEach(async () => { await resetDb(); installFakes(); });
@@ -39,4 +39,19 @@ it('blocks missing, incomplete and stale domain authentication, but permits fres
   // Statuses alone (for example written by the previous checker) are not trusted: a current verdict is required.
   expect(domainAuthenticationReason({ spfStatus: 'PASS', dkimStatus: 'PASS', dmarcStatus: 'PASS', lastCheckedAt: now }, now)).toMatch(/current checker/);
   expect(domainAuthenticationReason({ spfStatus: 'PASS', dkimStatus: 'PASS', dmarcStatus: 'PASS', lastCheckedAt: now, authSummary: verifiedAuthSummary() }, now)).toBeNull();
+});
+
+
+it('trusts only Google transport for consumer Gmail and verifies custom From domains', () => {
+  const google = { provider: 'SMTP_IMAP', sendingProvider: 'custom_smtp', connectionConfig: { smtpHost: 'smtp.gmail.com', smtpPort: 587, smtpSecure: false } };
+  expect(mailboxAuthenticationReason(null, { ...google, emailAddress: 'sender+tag@gmail.com' })).toBeNull();
+  expect(mailboxAuthenticationReason(null, { ...google, emailAddress: 'sender@googlemail.com' })).toBeNull();
+  expect(mailboxAuthenticationReason(null, { provider: 'GMAIL', emailAddress: 'sender@gmail.com' })).toBeNull();
+  expect(mailboxAuthenticationReason(null, { ...google, emailAddress: 'alias@company.example' })).toMatch(/not been configured/);
+  expect(mailboxAuthenticationReason(null, { ...google, emailAddress: 'sender@gmail.com', connectionConfig: { ...google.connectionConfig, smtpHost: 'smtp.gmail.com.example' } })).toMatch(/not been configured/);
+  const now = new Date();
+  const authSummary = verifiedAuthSummary();
+  const verified = { spfStatus: 'PASS', dmarcStatus: 'PASS', lastCheckedAt: now, authSummary };
+  expect(mailboxAuthenticationReason(verified, { ...google, emailAddress: 'alias@company.example' }, now)).toBeNull();
+  expect(mailboxAuthenticationReason({ ...verified, spfStatus: 'FAIL' }, { ...google, emailAddress: 'alias@company.example' }, now)).toMatch(/SPF/);
 });

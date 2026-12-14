@@ -60,13 +60,27 @@ export const LEGACY_DKIM_PROVIDER = 'legacy';
 export const authProfile = (providerId: string) => DOMAIN_AUTH_PROFILES.find(p => p.providerId === providerId) ?? null;
 export const providerLabel = (providerId: string) => providerId === LEGACY_DKIM_PROVIDER ? 'Unspecified (legacy selector)' : authProfile(providerId)?.label ?? providerId;
 
-/**
- * The provider profile a mailbox sends through. Gmail and Microsoft connections identify their provider; an SMTP/IMAP
- * mailbox is identified only by its administrator-selected sendingProvider. Unknown or mismatched values return null
- * (unidentified), which can never satisfy domain authentication.
- */
-export function mailboxProviderId(account: { provider: string; sendingProvider?: string | null }): string | null {
-  if (account.provider === 'GMAIL') return 'google_workspace';
+export type MailboxAuthenticationIdentity = { provider: string; sendingProvider?: string | null; emailAddress?: string; connectionConfig?: unknown };
+
+export function usesGoogleSmtp(config: unknown) {
+  const smtp = config as { smtpHost?: unknown; smtpPort?: unknown; smtpSecure?: unknown } | null;
+  return typeof smtp?.smtpHost === 'string' && smtp.smtpHost.trim().toLowerCase() === 'smtp.gmail.com'
+    && ((smtp.smtpPort === 465 && smtp.smtpSecure === true) || (smtp.smtpPort === 587 && smtp.smtpSecure === false));
+}
+
+export function isGoogleConsumerDomain(domain: string | undefined) {
+  return domain === 'gmail.com' || domain === 'googlemail.com';
+}
+
+export function googleManagesMailboxAuthentication(account: MailboxAuthenticationIdentity) {
+  const domain = account.emailAddress?.split('@').at(-1)?.toLowerCase();
+  return isGoogleConsumerDomain(domain)
+    && (account.provider === 'GMAIL' || (account.provider === 'SMTP_IMAP' && usesGoogleSmtp(account.connectionConfig)));
+}
+
+/** Resolve the actual Google transport first, then use the administrator's profile for other SMTP connections. */
+export function mailboxProviderId(account: MailboxAuthenticationIdentity): string | null {
+  if (account.provider === 'GMAIL' || (account.provider === 'SMTP_IMAP' && usesGoogleSmtp(account.connectionConfig))) return 'google_workspace';
   if (account.provider === 'MICROSOFT') return 'microsoft_365';
   const profile = account.sendingProvider ? authProfile(account.sendingProvider) : null;
   return account.provider === 'SMTP_IMAP' && profile?.mailboxConnections.includes('SMTP_IMAP') ? profile.providerId : null;

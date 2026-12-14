@@ -68,6 +68,13 @@ describe('SMTP/IMAP connection verification (mocked providers)', () => {
     expect(mocks.imapLogout).toHaveBeenCalledOnce();
   });
 
+  it('requires STARTTLS when authenticating to Gmail on port 587', async () => {
+    await new SmtpImapProvider().testConnection({
+      ...auth, config: { ...auth.config, smtpHost: 'smtp.gmail.com', smtpPort: 587, smtpSecure: false },
+    });
+    expect(mocks.transportOptions).toMatchObject({ host: 'smtp.gmail.com', port: 587, secure: false, requireTLS: true });
+  });
+
   it('uses independent SMTP and IMAP usernames and passwords when configured', async () => {
     await new SmtpImapProvider().testConnection({
       ...auth,

@@ -1,3 +1,4 @@
+import { googleManagesMailboxAuthentication } from '../../../shared/src/provider-registry.js';
 import { once } from 'node:events';
 import type { Response } from 'express';
 import { Queue } from 'bullmq';
@@ -42,7 +43,14 @@ export async function dashboard(workspaceId: string) {
 // ---------------------------------------------------------------- domains
 
 export async function listDomains(workspaceId: string) {
-  return db().domain.findMany({ where: { workspaceId }, orderBy: { name: 'asc' }, include: { _count: { select: { emailAccounts: true } }, checks: { orderBy: { checkedAt: 'desc' }, take: 1 } } });
+  const domains = await db().domain.findMany({
+    where: { workspaceId }, orderBy: { name: 'asc' },
+    include: { _count: { select: { emailAccounts: true } }, checks: { orderBy: { checkedAt: 'desc' }, take: 1 },
+      emailAccounts: { select: { emailAddress: true, provider: true, connectionConfig: true } } },
+  });
+  return domains.map(({ emailAccounts, ...domain }) => ({
+    ...domain, providerManaged: emailAccounts.length > 0 && emailAccounts.every(googleManagesMailboxAuthentication),
+  }));
 }
 
 export async function addDomain(workspaceId: string, name: string, selectors: string[] | undefined, actor: Actor) {
@@ -74,9 +82,10 @@ export async function runDomainCheck(workspaceId: string, domainId: string) {
 }
 
 export async function getDomain(workspaceId: string, id: string) {
-  const d = await db().domain.findFirst({ where: { id, workspaceId }, include: { checks: { orderBy: { checkedAt: 'desc' }, take: 20 }, emailAccounts: { select: { id: true, emailAddress: true, provider: true } }, dnsRequirements: { orderBy: [{ purpose: 'asc' }, { provider: 'asc' }, { hostname: 'asc' }] } } });
+  const d = await db().domain.findFirst({ where: { id, workspaceId }, include: { checks: { orderBy: { checkedAt: 'desc' }, take: 20 }, emailAccounts: { select: { id: true, emailAddress: true, provider: true, connectionConfig: true } }, dnsRequirements: { orderBy: [{ purpose: 'asc' }, { provider: 'asc' }, { hostname: 'asc' }] } } });
   if (!d) throw NotFound('Domain');
-  return d;
+  return { ...d, providerManaged: d.emailAccounts.length > 0 && d.emailAccounts.every(googleManagesMailboxAuthentication),
+    emailAccounts: d.emailAccounts.map(({ connectionConfig: _internal, ...account }) => account) };
 }
 
 // ---------------------------------------------------------------- job monitoring

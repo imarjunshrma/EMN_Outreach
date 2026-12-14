@@ -7,6 +7,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { encryptSecret } from '../../backend/src/services/workspace.js';
 import { db, Prisma } from '../../backend/src/core/db.js';
 import { bulkAction, BulkActionSchema } from '../../backend/src/services/leads.js';
+import { sendReply } from '../../backend/src/services/inbox.js';
+import { domainAuthentication } from '../../backend/src/services/domain-auth.js';
 import * as engine from '../../backend/src/services/engine.js';
 import * as business from '../../backend/src/services/business-knowledge.js';
 import * as personalization from '../../backend/src/services/personalization.js';
@@ -58,6 +60,41 @@ async function runPipeline(now: Date) {
   for (const o of await db().outboundEmail.findMany({ where: { status: 'QUEUED' } })) results.push(await engine.sendOutbound(o.workspaceId, o.id, now));
   return results;
 }
+
+it('connects Gmail SMTP and sends a campaign, follow-up and inbox reply without customer DNS records', async () => {
+  const s = await createUserSession('gmail-smtp-owner@example.test');
+  const { campaignId, h } = await setupCampaign(s);
+  const config = {
+    emailAddress: 'fixture@gmail.com', username: 'fixture@gmail.com', password: 'mock-app-password',
+    smtpHost: 'smtp.gmail.com', smtpPort: 587, smtpSecure: false,
+    imapHost: 'imap.gmail.com', imapPort: 993, imapSecure: true,
+  };
+  const url = `/api/v1/w/${s.workspaceId}/email-accounts/smtp`;
+  const connected = await s.agent.post(url).set(h).send(config);
+  expect(connected.status).toBe(201);
+  const mailbox = connected.body;
+  expect(mailbox).not.toHaveProperty('connectionConfig');
+  expect(await db().domainDnsRequirement.count({ where: { domainId: mailbox.domainId } })).toBe(0);
+  expect(await domainAuthentication(s.workspaceId, mailbox.domainId)).toMatchObject({ providerManaged: true, sendingHoldReason: null, mailboxes: [{ authentication: null }] });
+  const domains = await s.agent.get(`/api/v1/w/${s.workspaceId}/domains`);
+  expect(domains.body).toEqual(expect.arrayContaining([expect.objectContaining({ name: 'gmail.com', providerManaged: true })]));
+  expect(JSON.stringify(domains.body)).not.toContain('connectionConfig');
+  const guidance = await s.agent.get(`/api/v1/w/${s.workspaceId}/domains/${mailbox.domainId}/recommended-records`);
+  expect(guidance.body).toMatchObject({ providerManaged: true, records: [] });
+
+  await engine.setCampaignAccounts(s.workspaceId, campaignId, [mailbox.id], { type: 'SYSTEM' });
+  await approveAndStart(s, campaignId);
+  expect(await runPipeline(MONDAY_10_UTC)).toMatchObject([{ outcome: 'sent' }]);
+  const enrollment = await db().sequenceEnrollment.findFirstOrThrow({ where: { campaignId } });
+  expect(await runPipeline(enrollment.nextActionAt!)).toMatchObject([{ outcome: 'sent' }]);
+  const conversation = await db().conversation.findFirstOrThrow({ where: { campaignId } });
+  await sendReply(s.workspaceId, conversation.id, 'A mock inbox reply', s.userId);
+  expect(fakes.smtp.sent).toHaveLength(3);
+  expect(fakes.smtp.sent.every(message => message.from.address === config.emailAddress)).toBe(true);
+
+  vi.spyOn(fakes.smtp, 'testConnection').mockRejectedValueOnce(new ProviderError('smtp', 'SMTP authentication failed', 401));
+  expect((await s.agent.post(url).set(h).send({ ...config, emailAddress: 'another@gmail.com' })).status).toBe(400);
+});
 
 describe('campaign lifecycle & approval', () => {
   it('sends one personalized message for a single email campaign', async () => {

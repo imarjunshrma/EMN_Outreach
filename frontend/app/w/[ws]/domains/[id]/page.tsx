@@ -18,10 +18,10 @@ export default function DomainDetail() {
         const last = d.checks[0];
         return (
           <>
-            <PageHeader title={d.name} subtitle={<>Health <Badge>{d.healthStatus}</Badge> · last checked {fmtDate(d.lastCheckedAt)}</>} actions={<Button loading={check.isPending} onClick={() => check.mutate()}>Check now</Button>} />
+            <PageHeader title={d.name} subtitle={d.providerManaged ? 'Authentication managed by Google' : <>Health <Badge>{d.healthStatus}</Badge> · last checked {fmtDate(d.lastCheckedAt)}</>} actions={<Button loading={check.isPending} onClick={() => check.mutate()}>Check now</Button>} />
             <DomainAuthentication domainId={d.id} />
-            <DomainManager domain={d} />
-            {last ? (
+            {!d.providerManaged && <DomainManager domain={d} />}
+            {!d.providerManaged && (last ? (
               <div className="grid gap-4 lg:grid-cols-2">
                 <Card title="Issues & guidance">{(last.issues as any[]).length === 0 ? <Notice>No issues found.</Notice> : <ul className="space-y-2">{(last.issues as any[]).map((i) => <li key={i.code}><Notice kind={i.severity === 'critical' ? 'danger' : 'warning'}><b>{i.code}</b>: {i.message}</Notice></li>)}</ul>}</Card>
                 <Card title="Records found">
@@ -42,7 +42,7 @@ export default function DomainDetail() {
                 </Card>
                 <Card title="Check history" className="lg:col-span-2"><Table head={['When', 'SPF', 'DKIM', 'DMARC', 'MX', 'Issues']}>{d.checks.map((c: any) => <tr key={c.id}><td className="td text-xs">{fmtDate(c.checkedAt)}</td><td className="td"><Badge>{c.spfStatus}</Badge></td><td className="td"><Badge>{c.dkimStatus}</Badge></td><td className="td"><Badge>{c.dmarcStatus}</Badge></td><td className="td"><Badge>{c.mxStatus}</Badge></td><td className="td">{(c.issues as any[]).length}</td></tr>)}</Table></Card>
               </div>
-            ) : <Notice>No check has run yet. Click “Check now”.</Notice>}
+            ) : <Notice>No check has run yet. Click “Check now”.</Notice>)}
           </>
         );
       }}

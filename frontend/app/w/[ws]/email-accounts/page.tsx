@@ -128,7 +128,7 @@ function SmtpModal({ onClose }: { onClose: () => void }) {
   const t = (k: keyof typeof f, label: string, type = 'text') => <Field label={label}><Input type={type} value={String(f[k])} onChange={(e) => setF({ ...f, [k]: type === 'number' ? Number(e.target.value) : e.target.value })} /></Field>;
   return (
     <Modal open wide title="Connect via SMTP / IMAP" onClose={onClose} footer={<Button loading={m.isPending} onClick={() => m.mutate()}>Test & connect</Button>}>
-      <Notice kind="warning">Use only where your mailbox provider permits SMTP/IMAP with an app password (for example Zoho, Fastmail or a self-hosted server). Google and Microsoft accounts should use OAuth.</Notice>
+      <Notice kind="warning">Use only where your mailbox provider permits SMTP/IMAP with an app password (for example Zoho, Fastmail or a self-hosted server). Google and Microsoft accounts can connect via OAuth. For Gmail SMTP, use smtp.gmail.com with port 465 and implicit TLS or port 587 and STARTTLS, your full Google email address, and an app password if your account allows it.</Notice>
       <div className="mt-3 grid gap-3 md:grid-cols-2">
         {t('emailAddress', 'Email address')}{t('displayName', 'Sender name')}{t('smtpHost', 'SMTP host')}{t('smtpPort', 'SMTP port', 'number')}
         {t('smtpUsername', 'SMTP username')}{t('smtpPassword', 'SMTP password / app password', 'password')}

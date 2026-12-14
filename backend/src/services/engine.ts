@@ -1,3 +1,4 @@
+import { googleManagesMailboxAuthentication } from '../../../shared/src/provider-registry.js';
 import { matchingUploadedLeadIds, uploadedMessages } from './uploaded-email-sequences.js';
 import { blockBrowserE2eDelivery } from '../core/browser-e2e-safety.js';
 import { bounceFailureClass, CampaignSendingPolicy, mailboxAuthenticationReason, mailboxSendingPolicy, providerFailureClass } from './deliverability.js';
@@ -408,8 +409,9 @@ export async function validateCampaign(workspaceId: string, id: string) {
     // Same authoritative verdict as enrollment and send time: a campaign is blocked only if no selected mailbox can send.
     const domainRows = await db().domain.findMany({ where: { workspaceId }, select: { name: true, spfStatus: true, dkimStatus: true, dmarcStatus: true, lastCheckedAt: true, sendingHoldReason: true, authSummary: true } });
     const byName = new Map(domainRows.map(d => [d.name.toLowerCase(), d]));
+    const connections = await campaignSmtpConfigs(workspaceId, connected.map(({ emailAccountId }) => emailAccountId));
     const unauthenticated = connected.map(({ emailAccount }) => ({ email: emailAccount.emailAddress,
-      reason: mailboxAuthenticationReason(byName.get(emailAccount.emailAddress.split('@').at(-1)?.toLowerCase() ?? '') ?? null, emailAccount) })).filter(m => m.reason);
+      reason: mailboxAuthenticationReason(byName.get(emailAccount.emailAddress.split('@').at(-1)?.toLowerCase() ?? '') ?? null, { ...emailAccount, connectionConfig: connections.get(emailAccount.id) }) })).filter(m => m.reason);
     if (unauthenticated.length === connected.length) blocking.push(`No selected mailbox passes domain authentication. ${unauthenticated.map(m => `${m.email}: ${m.reason}`).join(' ')}`.slice(0, 2000));
     else if (unauthenticated.length) warnings.push(`${unauthenticated.length} selected mailbox(es) will not send until domain authentication passes: ${unauthenticated.map(m => `${m.email}: ${m.reason}`).join(' ')}`.slice(0, 2000));
   }
@@ -884,13 +886,21 @@ export async function tick(now = new Date(), onlyCampaignId?: string, workspaceI
   return summary;
 }
 
+async function campaignSmtpConfigs(workspaceId: string, ids: string[]) {
+  const accounts = await db().emailAccount.findMany({
+    where: { workspaceId, id: { in: ids }, provider: 'SMTP_IMAP' }, select: { id: true, connectionConfig: true },
+  });
+  return new Map(accounts.map(account => [account.id, account.connectionConfig]));
+}
+
 async function eligibleCampaignMailboxes(c: FullCampaign) {
   const connected = c.accounts.filter(({ emailAccount }) => emailAccount.status === 'CONNECTED' && !emailAccount.operatorPaused
     && (emailAccount.sendingWindow as { participateInRotation?: boolean })?.participateInRotation !== false);
   const domainRows = await db().domain.findMany({ where: { workspaceId: c.workspaceId }, select: { name: true, spfStatus: true, dkimStatus: true, dmarcStatus: true, lastCheckedAt: true, sendingHoldReason: true, authSummary: true } });
   const domains = new Map(domainRows.map(domain => [domain.name.toLowerCase(), domain]));
+  const connections = await campaignSmtpConfigs(c.workspaceId, connected.map(({ emailAccountId }) => emailAccountId));
   // Per mailbox: on a domain shared by several providers, only mailboxes whose own provider verifies may enroll.
-  return connected.filter(({ emailAccount }) => !mailboxAuthenticationReason(domains.get(emailAccount.emailAddress.split('@').at(-1)?.toLowerCase() ?? '') ?? null, emailAccount));
+  return connected.filter(({ emailAccount }) => !mailboxAuthenticationReason(domains.get(emailAccount.emailAddress.split('@').at(-1)?.toLowerCase() ?? '') ?? null, { ...emailAccount, connectionConfig: connections.get(emailAccount.id) }));
 }
 
 type EnrollResult = { created: number; reason: string | null; scanned: number; skipped: Record<string, number>; cursor: EnrollCursor | null };
@@ -1584,6 +1594,7 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
     });
     const senderDomain = freshMailbox?.emailAddress.split('@').at(-1)?.toLowerCase();
     const domain = senderDomain ? await db().domain.findUnique({ where: { workspaceId_name: { workspaceId, name: senderDomain } } }) : null;
+    const transport = freshMailbox?.connectionConfig as { smtpHost?: string; smtpPort?: number; smtpSecure?: boolean } | null;
     const mailboxReason = freshAutomation.emergencyPause || !freshAutomation.automaticCampaignSending
       ? 'workspace sending is paused'
       : freshMailbox ? mailboxAuthenticationReason(domain, freshMailbox, now) : 'mailbox is unavailable';
@@ -1603,9 +1614,14 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
         AND EXISTS (SELECT 1 FROM "EmailAccount" AS mailbox WHERE mailbox."id" = outbound."emailAccountId"
           AND mailbox."status" = 'CONNECTED' AND NOT mailbox."operatorPaused"
           AND mailbox."sendingProvider" IS NOT DISTINCT FROM ${freshMailbox?.sendingProvider ?? null}
-          AND mailbox."emailAddress" = ${freshMailbox?.emailAddress ?? ''})
-        AND EXISTS (SELECT 1 FROM "Domain" AS domain WHERE domain."id" = ${domain?.id ?? null}::uuid
-          AND domain."updatedAt" = ${domain?.updatedAt ?? null}::timestamptz)
+          AND mailbox."emailAddress" = ${freshMailbox?.emailAddress ?? ''}
+          AND mailbox.provider::text = ${freshMailbox?.provider ?? ''}
+          AND mailbox."connectionConfig"->>'smtpHost' IS NOT DISTINCT FROM ${transport?.smtpHost ?? null}::text
+          AND mailbox."connectionConfig"->>'smtpPort' IS NOT DISTINCT FROM ${transport?.smtpPort?.toString() ?? null}::text
+          AND mailbox."connectionConfig"->>'smtpSecure' IS NOT DISTINCT FROM ${transport?.smtpSecure?.toString() ?? null}::text)
+        AND (${!!freshMailbox && googleManagesMailboxAuthentication(freshMailbox)} OR EXISTS
+          (SELECT 1 FROM "Domain" AS domain WHERE domain."id" = ${domain?.id ?? null}::uuid
+            AND domain."updatedAt" = ${domain?.updatedAt ?? null}::timestamptz))
         AND EXISTS (SELECT 1 FROM "Workspace" AS workspace WHERE workspace."id" = outbound."workspaceId"
           AND workspace."settings" IS NOT DISTINCT FROM ${JSON.stringify(freshWorkspace.settings)}::jsonb)
         AND enrollment."status" = 'ACTIVE' AND lead."id" = enrollment."leadId"

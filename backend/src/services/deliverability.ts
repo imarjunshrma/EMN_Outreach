@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { UNKNOWN_USER_TEXT } from '../../../integrations/src/email-verification-smtp.js';
 import { DateTime } from 'luxon';
 import { db, Prisma } from '../core/db.js';
-import { AUTH_SUMMARY_VERSION, mailboxProviderId, providerLabel } from '../../../shared/src/provider-registry.js';
+import { AUTH_SUMMARY_VERSION, googleManagesMailboxAuthentication, mailboxProviderId, providerLabel, type MailboxAuthenticationIdentity } from '../../../shared/src/provider-registry.js';
 
 export const CampaignSendingPolicy = z.discriminatedUnion('mode', [
   z.object({ mode: z.literal('MANUAL'), maximum: z.number().int().min(1).max(2000) }),
@@ -59,7 +59,8 @@ export function domainAuthenticationReason(domain: AuthDomain, now = new Date())
  * The sending gate for one mailbox (campaign validation, enrollment, send time, warm-up, Mailbox Health): the domain's
  * shared records plus the DKIM and SPF records of the provider this mailbox actually sends through.
  */
-export function mailboxAuthenticationReason(domain: AuthDomain, account: { provider: string; sendingProvider?: string | null; emailAddress?: string }, now = new Date()) {
+export function mailboxAuthenticationReason(domain: AuthDomain, account: MailboxAuthenticationIdentity, now = new Date()) {
+  if (googleManagesMailboxAuthentication(account)) return null;
   const shared = sharedAuthenticationReason(domain, now);
   if (shared.reason) return shared.reason;
   const providerId = mailboxProviderId(account);
@@ -73,7 +74,7 @@ export async function mailboxSendingPolicy(workspaceId: string, mailboxId: strin
   const name = address.split('@').at(-1)?.toLowerCase() ?? '';
   const [domain, account, allocations] = await Promise.all([
     db().domain.findUnique({ where: { workspaceId_name: { workspaceId, name } }, select: { name: true, spfStatus: true, dkimStatus: true, dmarcStatus: true, lastCheckedAt: true, sendingHoldReason: true, authSummary: true } }),
-    db().emailAccount.findFirst({ where: { id: mailboxId, workspaceId }, select: { provider: true, sendingProvider: true, emailAddress: true } }),
+    db().emailAccount.findFirst({ where: { id: mailboxId, workspaceId }, select: { provider: true, sendingProvider: true, emailAddress: true, connectionConfig: true } }),
     db().campaignEmailAccount.findMany({ where: { workspaceId, emailAccountId: mailboxId, campaign: { workspaceId, status: 'RUNNING', sendingPolicy: { not: Prisma.DbNull } } },
       select: { campaign: { select: { sendingPolicy: true } } } }),
   ]);

@@ -7,7 +7,7 @@ import { adapters } from '../core/container.js';
 import { randomToken } from '../core/crypto.js';
 import { AppError, NotFound } from '../core/errors.js';
 import { audit, notifyWorkspace, type Actor } from '../core/audit.js';
-import { PROVIDER_REGISTRY, mailboxProviderId } from '../../../shared/src/provider-registry.js';
+import { PROVIDER_REGISTRY, googleManagesMailboxAuthentication, mailboxProviderId } from '../../../shared/src/provider-registry.js';
 import { classifyMailboxHealth } from '../../../shared/src/mailbox-health.js';
 import { getSecret, requireSecret } from './integrations.js';
 import { readSettings } from './workspace.js';
@@ -70,6 +70,10 @@ export async function recommendedRecords(workspaceId: string, id: string) {
   const d = await getDomain(workspaceId, id);
   const auth = await (await import('./domain-auth.js')).domainAuthentication(workspaceId, id);
   const records: Array<{ type: string; name: string; value: string; purpose: string; status?: string }> = [];
+  if (auth.providerManaged) return {
+    domain: d.name, records, providerManaged: true, providersDetected: auth.connections,
+    providersConfigured: [], spfSuggestion: { record: null, note: 'Google manages authentication for this domain.' },
+  };
   if (auth.spfSuggestion.record) records.push({ type: 'TXT', name: d.name, value: auth.spfSuggestion.record, purpose: `SPF — ${auth.spfSuggestion.note ?? 'a domain must have only one SPF record.'}` });
   else if (!auth.requirements.some(r => r.purpose === 'SPF_INCLUDE')) records.push({ type: 'TXT', name: d.name, value: 'v=spf1 <include your sending provider> ~all', purpose: 'SPF — add your provider\'s SPF mechanism under Provider DNS records to get the exact value. Merge with any existing SPF record; a domain must have only one.' });
   records.push({ type: 'TXT', name: `_dmarc.${d.name}`, value: `v=DMARC1; p=none; rua=mailto:dmarc@${d.name}; fo=1`, purpose: 'DMARC — start with p=none to monitor, then tighten to quarantine/reject.' });
@@ -150,14 +154,15 @@ export async function mailboxHealth(workspaceId: string) {
     const authReason = mailboxAuthenticationReason(dom ?? null, a);
     const authSummary = dom?.authSummary as { providers?: Record<string, { code?: string }> } | null | undefined;
     const providerId = mailboxProviderId(a);
+    const providerManaged = googleManagesMailboxAuthentication(a);
     // The code of the provider this mailbox sends through, not the domain aggregate.
-    const domainAuthentication = { ok: !authReason, reason: authReason, providerId, dkimCode: authReason && !providerId ? 'PROVIDER_CONFIGURATION_MISSING' : (providerId && authSummary?.providers?.[providerId]?.code) ?? null, checkedAt: dom?.lastCheckedAt ?? null, dnsProvider: dom?.dnsProvider ?? null };
+    const domainAuthentication = { ok: !authReason, reason: authReason, providerId, providerManaged, dkimCode: providerManaged ? null : authReason && !providerId ? 'PROVIDER_CONFIGURATION_MISSING' : (providerId && authSummary?.providers?.[providerId]?.code) ?? null, checkedAt: dom?.lastCheckedAt ?? null, dnsProvider: dom?.dnsProvider ?? null };
     const hardBounces = n('BOUNCED_HARD');
     const complaints = n('COMPLAINED');
     const mailboxUsage = usage.find(row => row.id === a.id);
     const hourlyLimit = (mailboxUsage?.sendingWindow as { hourlySendLimit?: number | null } | null | undefined)?.hourlySendLimit ?? null;
     const lastAcceptedAt = events.find(event => event.emailAccountId === a.id && event.type === 'SENT')?._max.occurredAt ?? null;
-    const health = classifyMailboxHealth({ connectionStatus: a.status, sent30d: sent, hardBounces30d: hardBounces, complaints30d: complaints, domainHealth: dom?.healthStatus ?? null, domainVerified: !!dom?.verifiedAt, lastSyncedAt: a.lastSyncedAt, lastErrorAt: a.lastErrorAt });
+    const health = classifyMailboxHealth({ connectionStatus: a.status, sent30d: sent, hardBounces30d: hardBounces, complaints30d: complaints, domainHealth: providerManaged ? 'HEALTHY' : dom?.healthStatus ?? null, domainVerified: providerManaged || !!dom?.verifiedAt, lastSyncedAt: a.lastSyncedAt, lastErrorAt: a.lastErrorAt });
     const { connectionConfig, ...publicAccount } = a;
     const privateConfig = connectionConfig as { connectionHealth?: { smtp?: { ok?: boolean; error?: string | null }; imap?: { ok?: boolean; error?: string | null }; checkedAt?: string }; readiness?: Record<string, unknown> } | null;
     const connectionHealth = privateConfig?.connectionHealth;

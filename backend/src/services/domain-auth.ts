@@ -11,7 +11,7 @@ import {
   type DkimOutcome, type DomainIssue, type SpfResult,
 } from '../../../integrations/src/research/dns.js';
 import {
-  AUTH_SUMMARY_VERSION, DOMAIN_AUTH_PROFILES, LEGACY_DKIM_PROVIDER, authProfile, mailboxProviderId, providerLabel, type MailboxConnection,
+  AUTH_SUMMARY_VERSION, DOMAIN_AUTH_PROFILES, LEGACY_DKIM_PROVIDER, authProfile, googleManagesMailboxAuthentication, isGoogleConsumerDomain, mailboxProviderId, usesGoogleSmtp, providerLabel, type MailboxConnection,
 } from '../../../shared/src/provider-registry.js';
 import { AUTH_FRESH_MS, DMARC_SENDABLE, mailboxAuthenticationReason } from './deliverability.js';
 
@@ -148,7 +148,7 @@ function spfRequirementResult(r: Requirement, spf: SpfResult, now: Date): { stat
 }
 
 async function domainMailboxes(workspaceId: string, domain: { id: string; name: string }) {
-  return db().emailAccount.findMany({ where: { workspaceId, OR: [{ domainId: domain.id }, { emailAddress: { endsWith: `@${domain.name}` } }] }, select: { id: true, emailAddress: true, provider: true, sendingProvider: true }, orderBy: { emailAddress: 'asc' } });
+  return db().emailAccount.findMany({ where: { workspaceId, OR: [{ domainId: domain.id }, { emailAddress: { endsWith: `@${domain.name}` } }] }, select: { id: true, emailAddress: true, provider: true, sendingProvider: true, connectionConfig: true }, orderBy: { emailAddress: 'asc' } });
 }
 
 type PriorSummary = { version?: number; spf?: { observedAt?: string | null }; dmarc?: { observedAt?: string | null } } | null;
@@ -175,8 +175,12 @@ export async function verifyDomain(workspaceId: string, domainId: string, now = 
     results.push({ id: r.id, provider: r.provider, purpose: r.purpose, recordType: r.recordType, hostname: r.hostname, selector: r.selector, required: r.required, source: r.source, status: next.status, observed: next.observedValue, error: next.lastError });
   }
   const mailboxes = await domainMailboxes(workspaceId, d);
-  const mailboxProviders = mailboxes.map(m => mailboxProviderId(m));
-  const dkim = evaluateDkim(d.name, updated, mailboxProviders, now);
+  const customerMailboxes = mailboxes.filter(m => !googleManagesMailboxAuthentication(m));
+  const providerManaged = mailboxes.length > 0 && customerMailboxes.length === 0;
+  const mailboxProviders = customerMailboxes.map(m => mailboxProviderId(m));
+  const dkim: DkimVerdict = providerManaged
+    ? { ok: true, code: 'VERIFIED', reason: null, providers: [], legacyOnly: false }
+    : evaluateDkim(d.name, updated, mailboxProviders, now);
   const providers = Object.fromEntries(DOMAIN_AUTH_PROFILES.map(p => [p.providerId, providerVerdict(d.name, p.providerId, updated, now)]));
   // A failed lookup keeps the previous status only while the last successful observation is fresh; after that the
   // record is UNKNOWN, which no gate accepts. A missing or invalid record observed now replaces any earlier PASS.
@@ -190,19 +194,19 @@ export async function verifyDomain(workspaceId: string, domainId: string, now = 
   const dmarcObservedAt = dmarc.lookupFailed ? (dmarcKept ? prior?.dmarc?.observedAt ?? null : null) : now.toISOString();
   const spfIssue = spf.issues.find(i => i.severity === 'critical' || i.code === 'SPF_WEAK')?.message ?? spf.issues[0]?.message ?? null;
   const domainWide = domainWideVerdict({ spfStatus, spfIssue, dmarcStatus, dmarcIssue: dmarc.issues[0]?.message ?? null });
-  const ok = domainWide.ok && dkim.ok;
+  const ok = providerManaged || (domainWide.ok && dkim.ok);
   const reason = ok ? null : `Domain authentication failed for ${d.name}. ${[domainWide.reason, dkim.reason].filter(Boolean).join(' ')}`.slice(0, 1900);
   const dkimIssues: DomainIssue[] = dkim.ok ? [] : [{ code: dkim.code, severity: ['DNS_PROPAGATION_PENDING', 'DNS_LOOKUP_FAILED', 'VERIFICATION_PENDING'].includes(dkim.code) ? 'warning' : 'critical', message: dkim.reason ?? 'DKIM is not verified.' }];
-  const issues = [...spf.issues, ...dkimIssues, ...dmarc.issues, ...mx.issues];
+  const issues = providerManaged ? mx.issues : [...spf.issues, ...dkimIssues, ...dmarc.issues, ...mx.issues];
   const health = issues.some(i => i.severity === 'critical') ? 'CRITICAL' : issues.length ? 'WARNING' : 'HEALTHY';
   const sendingHoldReason = reason;
   const authSummary = {
-    version: AUTH_SUMMARY_VERSION, checkedAt: now.toISOString(), ok, reason, domainWide,
+    version: AUTH_SUMMARY_VERSION, checkedAt: now.toISOString(), ok, reason, domainWide, providerManaged,
     spf: { status: spfStatus, record: spf.record, observedAt: spfObservedAt }, dmarc: { status: dmarcStatus, record: dmarc.record, policy: dmarc.policy, observedAt: dmarcObservedAt },
     dkim: { ok: dkim.ok, code: dkim.code, reason: dkim.reason, legacyOnly: dkim.legacyOnly, providers: dkim.providers },
     providers, connections: [...new Set(mailboxes.map(m => m.provider))],
   };
-  const dkimStatus = dkim.ok ? 'PASS' : 'FAIL';
+  const dkimStatus = providerManaged ? 'UNKNOWN' : dkim.ok ? 'PASS' : 'FAIL';
   const changed = await db().$transaction(async tx => {
     const res = await tx.domain.updateMany({ where: { id: domainId, workspaceId, lastCheckedAt: d.lastCheckedAt }, data: {
       spfStatus, dkimStatus, dmarcStatus, mxStatus, healthStatus: health, lastCheckedAt: now, sendingHoldReason, authSummary: authSummary as unknown as Prisma.InputJsonValue,
@@ -218,12 +222,12 @@ export async function verifyDomain(workspaceId: string, domainId: string, now = 
     await notifyWorkspace(workspaceId, 'ADMIN', {
       type: sendingHoldReason ? 'domain.sending_held' : 'domain.sending_recovered',
       title: sendingHoldReason ? `Sending held for ${d.name}` : `Authentication recovered for ${d.name}`,
-      body: sendingHoldReason ?? 'A fresh DNS check verified SPF, DKIM and DMARC.', link: `/domains/${domainId}`,
+      body: sendingHoldReason ?? (providerManaged ? 'Google manages authentication for this sending domain.' : 'A fresh DNS check verified SPF, DKIM and DMARC.'), link: `/domains/${domainId}`,
     });
   }
   if (changed) logger.info({ workspaceId, domainId, ok, dkimCode: dkim.code, requirements: results.length }, 'domain authentication verified');
   await publish(workspaceId, 'domain.checked', { domainId, health });
-  return { ok, reason, spf: { status: spfStatus, record: spf.record }, dkim, providers, dmarc: { status: dmarcStatus, record: dmarc.record, policy: dmarc.policy }, mx: { status: mxStatus, records: mx.records }, requirements: results, issues };
+  return { ok, reason, providerManaged, spf: { status: spfStatus, record: spf.record }, dkim, providers, dmarc: { status: dmarcStatus, record: dmarc.record, policy: dmarc.policy }, mx: { status: mxStatus, records: mx.records }, requirements: results, issues };
 }
 
 // ---------------------------------------------------------------------------------------------------- configuration
@@ -362,6 +366,7 @@ export async function domainAuthentication(workspaceId: string, domainId: string
   if (!d) throw NotFound('Domain');
   const mailboxes = await domainMailboxes(workspaceId, d);
   const connections = [...new Set(mailboxes.map(m => m.provider))];
+  const providerManaged = mailboxes.length > 0 && mailboxes.every(m => googleManagesMailboxAuthentication(m));
   const summary = d.authSummary as { version?: number; spf?: { record?: string | null }; domainWide?: { ok: boolean; reason: string | null }; providers?: Record<string, ProviderVerdict> } | null;
   const spf = summary?.spf;
   const configured = d.dnsRequirements.filter(r => r.purpose === 'SPF_INCLUDE' && r.required).map(r => r.expectedValue!).filter(Boolean);
@@ -369,8 +374,12 @@ export async function domainAuthentication(workspaceId: string, domainId: string
   const documented = [...new Set(connections.flatMap(c => DOMAIN_AUTH_PROFILES.filter(p => p.mailboxConnections.includes(c)).flatMap(p => p.spfDefaults)))];
   const required = configured.length ? configured : documented;
   return {
-    domain: d.name, dnsProvider: d.dnsProvider, connections, summary: d.authSummary, sendingHoldReason: d.sendingHoldReason, lastCheckedAt: d.lastCheckedAt,
-    mailboxes: mailboxes.map(m => ({ ...m, providerId: mailboxProviderId(m), authentication: mailboxAuthenticationReason(d, m) })),
+    domain: d.name, dnsProvider: d.dnsProvider, connections, providerManaged, summary: d.authSummary, sendingHoldReason: providerManaged ? null : d.sendingHoldReason, lastCheckedAt: d.lastCheckedAt,
+    mailboxes: mailboxes.map(({ connectionConfig, ...m }) => {
+      const account = { ...m, connectionConfig };
+      return { ...m, providerId: mailboxProviderId(account), providerManaged: googleManagesMailboxAuthentication(account),
+        googleTransport: m.provider === 'GMAIL' || (m.provider === 'SMTP_IMAP' && usesGoogleSmtp(connectionConfig)), authentication: mailboxAuthenticationReason(d, account) };
+    }),
     requirements: d.dnsRequirements.map(r => ({ ...r, providerLabel: providerLabel(r.provider), legacy: r.provider === LEGACY_DKIM_PROVIDER })),
     spfSuggestion: spfSuggestion(spf?.record ?? null, required),
     providers: DOMAIN_AUTH_PROFILES.map(p => ({ id: p.providerId, label: p.label, hasDefaults: p.dkimDefaults.length > 0, recordTypes: p.dkimRecordTypes, help: p.configurationHelp,
@@ -395,6 +404,7 @@ export function spfSuggestion(existing: string | null, mechanisms: string[]) {
  * can be edited (for example a custom Google selector prefix). Providers with per-domain selectors get nothing here.
  */
 export async function ensureProviderDefaults(workspaceId: string, domain: { id: string; name: string }, connection: MailboxConnection) {
+  if (connection === 'GMAIL' && isGoogleConsumerDomain(domain.name.toLowerCase())) return [];
   const covering = DOMAIN_AUTH_PROFILES.filter(p => p.mailboxConnections.includes(connection)).map(p => p.providerId);
   const profile = DOMAIN_AUTH_PROFILES.find(p => p.dkimDefaults.length && p.mailboxConnections.includes(connection));
   if (!profile) return [];

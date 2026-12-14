@@ -1,3 +1,4 @@
+import { usesGoogleSmtp } from '../../../shared/src/provider-registry.js';
 import { assertRealEmailProviderAllowed } from './real-provider-safety.js';
 import nodemailer from 'nodemailer';
 import { ImapFlow } from 'imapflow';
@@ -75,7 +76,7 @@ export class SmtpImapProvider implements EmailProvider {
   async testConnectionDetailed(auth: AuthHandle): Promise<ConnectionCheck> {
     const { config, smtpPassword } = creds(auth);
     let smtp: ConnectionCheck['smtp'];
-    const transport = nodemailer.createTransport({ host: config.smtpHost, port: config.smtpPort, secure: config.smtpSecure, auth: { user: config.smtpUsername ?? config.username, pass: smtpPassword } });
+    const transport = nodemailer.createTransport({ host: config.smtpHost, port: config.smtpPort, secure: config.smtpSecure, requireTLS: usesGoogleSmtp(config) && !config.smtpSecure, auth: { user: config.smtpUsername ?? config.username, pass: smtpPassword } });
     try { await transport.verify(); smtp = { ok: true, error: null }; }
     catch (e) { smtp = { ok: false, error: smtpError(e as SmtpSubmissionError).message }; }
 
@@ -90,7 +91,7 @@ export class SmtpImapProvider implements EmailProvider {
   async send(auth: AuthHandle, msg: OutgoingMessage): Promise<SentResult> {
     const { config, smtpPassword } = creds(auth);
     const raw = await buildMime(msg);
-    const transport = nodemailer.createTransport({ host: config.smtpHost, port: config.smtpPort, secure: config.smtpSecure, auth: { user: config.smtpUsername ?? config.username, pass: smtpPassword } });
+    const transport = nodemailer.createTransport({ host: config.smtpHost, port: config.smtpPort, secure: config.smtpSecure, requireTLS: usesGoogleSmtp(config) && !config.smtpSecure, auth: { user: config.smtpUsername ?? config.username, pass: smtpPassword } });
     try {
       await transport.sendMail({ envelope: { from: msg.from.address, to: [msg.to] }, raw });
     } catch (e) {

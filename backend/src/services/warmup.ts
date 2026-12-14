@@ -151,10 +151,6 @@ async function healthIssue(workspaceId: string, mailboxId: string, now: Date) {
   if (account.status !== 'CONNECTED' || account.operatorPaused || (account.autoPauseUntil && account.autoPauseUntil > now)) return { status: 'HEALTH_HOLD' as const, reason: 'Mailbox is held or disconnected.' };
   const domain = account.domain;
   const hold = (reason: string) => ({ status: 'HEALTH_HOLD' as const, reason });
-  if (!domain) return hold('This mailbox has no linked sending domain. Reconnect the mailbox or check its domain under Mailboxes.');
-  if (!domain.lastCheckedAt || now.getTime() - domain.lastCheckedAt.getTime() > 3 * DAY) {
-    return hold(`Run Check now for ${domain.name}. Warm-up requires a domain check from the past three days.`);
-  }
   // The same authoritative verdict as campaign enrollment and send time (services/domain-auth.ts).
   const authReason = (await import('./deliverability.js')).mailboxAuthenticationReason(domain, account, now);
   if (authReason) return hold(`${authReason} Correct the DNS records or provider configuration, then run Check now.`);
