@@ -46,6 +46,8 @@ route({ method: 'post', path: '/w/:workspaceId/campaigns/:id/uploaded-sequences'
 // Claude-written campaigns: Claude writes each lead's emails from a prompt given in chat (via MCP). Saving never sends.
 route({ method: 'get', path: '/w/:workspaceId/campaigns/:id/claude-prospects', tag: 'Campaigns', summary: 'Sendable prospects (VALID, never contacted, in no other campaign) for Claude to write emails for; compact, cursor paged', auth: 'workspace', role: 'VIEWER',
   query: claudeEmails.ClaudeProspectQuery, handler: c => claudeEmails.claudeProspects(c.workspaceId, c.params.id, c.query) });
+route({ method: 'get', path: '/w/:workspaceId/campaigns/:id/claude-emails', tag: 'Campaigns', summary: 'Read saved Claude-written emails with full bodies and research (use a small pageSize or leadId for MCP)', auth: 'workspace', role: 'VIEWER',
+  query: claudeEmails.ClaudeEmailQuery, handler: c => claudeEmails.listClaudeEmails(c.workspaceId, c.params.id, c.query) });
 route({ method: 'post', path: '/w/:workspaceId/campaigns/:id/claude-emails', tag: 'Campaigns', summary: 'Save Claude-written emails for up to 50 leads (never sends, never needs re-approval)', auth: 'workspace', role: 'MEMBER', rateLimit: { limit: 600, windowSec: 3600, key: 'workspace' },
   body: claudeEmails.ClaudeEmailBatchSchema, handler: c => claudeEmails.saveClaudeEmails(c.workspaceId, c.params.id, c.body, c.actor) });
 route({ method: 'put', path: '/w/:workspaceId/campaigns/:id/claude-emails/:leadId', tag: 'Campaigns', summary: 'Edit one lead\'s Claude-written emails from the panel', auth: 'workspace', role: 'MEMBER',

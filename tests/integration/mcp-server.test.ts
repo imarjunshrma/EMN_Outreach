@@ -6,7 +6,7 @@ import { MCP_PATH, downloadRoutes, matchRoute, mcpRoutes, mcpTools } from '../..
 import { routes } from '../../backend/src/http/router.js';
 import { chatgptAllows } from '../../backend/src/mcp/chatgpt-policy.js';
 import * as XLSX from 'xlsx';
-import { addMailbox, resetDb, installFakes, createUserSession, getApp } from '../helpers/harness.js';
+import { addLead, addMailbox, resetDb, installFakes, createUserSession, getApp } from '../helpers/harness.js';
 
 beforeEach(async () => { await resetDb(); installFakes(); });
 
@@ -362,6 +362,54 @@ it('grants the ChatGPT OAuth client workspace operations while isolating its cre
   const campaign = await call('create_campaign', { body: { name: 'ChatGPT campaign' } });
   expect(campaign.isError).toBeUndefined();
   expect(campaign.content[0].text).toContain('ChatGPT campaign');
+  const createdDraftCampaign = await call('create_campaign', { body: { name: 'Existing Claude drafts', contentSource: 'claude' } });
+  const draftCampaignId = JSON.parse(createdDraftCampaign.content[0].text).id;
+  const draftCampaign = await db().campaign.findUniqueOrThrow({ where: { id: draftCampaignId }, include: { sequence: true } });
+  const originalSteps = await db().sequenceStep.findMany({ where: { sequenceId: draftCampaign.sequence!.id }, orderBy: { order: 'asc' } });
+  expect(originalSteps).toHaveLength(4);
+  const draftLeads = await Promise.all([addLead(s.workspaceId, 'fixture-one@example.test'), addLead(s.workspaceId, 'fixture-two@example.test')]);
+  await db().researchReport.create({ data: {
+    workspaceId: s.workspaceId, leadId: draftLeads[0].id, summary: 'Fixture prospect research',
+  } });
+  const unsaved = await addLead(s.workspaceId, 'no-draft@example.test');
+  const steps = Array.from({ length: 4 }, (_, index) => ({
+    subject: `Draft step ${index + 1}`, body: `Hello, here is a full draft for step ${index + 1}.
+${'More context for this prospect. '.repeat(300)}Thanks for reading.`,
+  }));
+  const uploadId = draftCampaign.emailSequenceUploadId!;
+  await db().uploadedEmailSequence.createMany({
+    data: draftLeads.map(lead => ({ workspaceId: s.workspaceId, uploadId, leadId: lead.id, email: lead.email, messages: steps })),
+  });
+  const draftPath = `/campaigns/${draftCampaign.id}/claude-emails`;
+  const catalog = await call('list_api_operations', { search: 'claude-emails' });
+  expect(JSON.parse(catalog.content[0].text).operations).toEqual(expect.arrayContaining([expect.objectContaining({ method: 'GET', path: '/campaigns/:id/claude-emails' })]));
+  const details = await call('describe_api_operation', { method: 'GET', path: '/campaigns/:id/claude-emails' });
+  expect(JSON.parse(details.content[0].text).query.properties).toHaveProperty('leadId');
+  const readDrafts = (query: Record<string, unknown>) => call('call_api', { method: 'GET', path: draftPath, query });
+  const first = JSON.parse((await readDrafts({ pageSize: 1 })).content[0].text);
+  const second = JSON.parse((await readDrafts({ page: 2, pageSize: 1 })).content[0].text);
+  expect(first).toMatchObject({ total: 2, totalPages: 2, page: 1 });
+  expect(second.data[0].leadId).not.toBe(first.data[0].leadId);
+  expect((await readDrafts({})).isError).toBe(true);
+  const filtered = JSON.parse((await readDrafts({ leadId: draftLeads[0].id })).content[0].text);
+  expect(filtered.data[0].research.lead).toMatchObject([{ summary: 'Fixture prospect research' }]);
+  expect(filtered.data[0].steps).toMatchObject(steps.map((step, index) => ({ ...step, order: index + 1 })));
+  expect(JSON.parse((await readDrafts({ leadId: unsaved.id })).content[0].text).data).toEqual([]);
+  const put = (leadId: string, body: unknown) => call('call_api', { method: 'PUT', path: `${draftPath}/${leadId}`, body });
+  expect((await put(draftLeads[0].id, { steps: steps.slice(0, 3) })).isError).toBe(true);
+  const updatedSteps = steps.map(step => ({ ...step, subject: `Updated ${step.subject}` }));
+  const updated = JSON.parse((await put(draftLeads[0].id, { steps: updatedSteps })).content[0].text);
+  expect(updated.emails).toMatchObject(updatedSteps.map((step, index) => ({ ...step, order: index + 1 })));
+  expect(JSON.parse((await readDrafts({ leadId: draftLeads[0].id })).content[0].text).data[0].steps).toMatchObject(updatedSteps);
+  const other = await createUserSession('other-claude-workspace@fixture.example');
+  const foreign = await addLead(other.workspaceId, 'foreign@example.test');
+  expect((await put(foreign.id, { steps })).isError).toBe(true);
+  expect((await other.agent.get(`/api/v1/w/${other.workspaceId}${draftPath}`)).status).toBe(404);
+  expect(await db().uploadedEmailSequence.count({ where: { workspaceId: s.workspaceId, uploadId } })).toBe(2);
+  expect(await db().outboundEmail.count({ where: { campaignId: draftCampaign.id } })).toBe(0);
+  expect(await db().sequenceEnrollment.count({ where: { campaignId: draftCampaign.id } })).toBe(0);
+  expect(await db().sequenceStep.findMany({ where: { sequenceId: draftCampaign.sequence!.id }, orderBy: { order: 'asc' } })).toEqual(originalSteps);
+
   const mailbox = await addMailbox(s.workspaceId);
   expect(mcpTools(false).some((tool) => tool.name === 'remove_mailbox')).toBe(false);
   const preview = await call('remove_mailbox', { id: mailbox.id });

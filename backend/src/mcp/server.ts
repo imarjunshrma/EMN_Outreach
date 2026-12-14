@@ -186,10 +186,18 @@ const text = (value: unknown, isError = false): ToolResult => {
   return { content: [{ type: 'text', text: s }], ...(isError ? { isError: true } : {}) };
 };
 
-function apiResult(r: { status: number; data: unknown }) {
+function apiResult(r: { status: number; data: unknown }, fullDrafts = false): ToolResult {
   if (r.status >= 400) {
     const err = (r.data as { error?: { code?: string; message?: string; details?: unknown } } | null)?.error;
     return text(`Outvexa refused this request (HTTP ${r.status}${err?.code ? `, ${err.code}` : ''}): ${err?.message ?? (typeof r.data === 'string' ? r.data.slice(0, 500) : 'unknown error')}${err?.details ? `\nDetails: ${JSON.stringify(err.details).slice(0, 2000)}` : ''}`, true);
+  }
+  if (fullDrafts) {
+    const value = JSON.stringify(r.data ?? { ok: true });
+    const page = r.data as { data?: unknown[] } | null;
+    if (value.length > MAX_RESULT_CHARS && (page?.data?.length ?? 0) > 1) {
+      return text('This draft page is too large to return intact. Retry with a smaller pageSize, or use leadId to retrieve one complete draft.', true);
+    }
+    return { content: [{ type: 'text', text: value }] };
   }
   return text(r.data ?? { ok: true });
 }
@@ -281,7 +289,8 @@ function genericTools(chatgpt: boolean): Tool[] {
         if (!hit) return text('That operation is not available through this connector (unknown, blocked for safety, or a file upload/download). Use list_api_operations.', true);
         const gate = gateOf(hit.def);
         if (gate && args.confirm !== true) return confirmNotice(gate, effectOf(hit.def), hit.def, hit.path, c.chatgpt);
-        return apiResult(await callApi(c, hit.def.method, hit.path, { query: args.query as Record<string, unknown> | undefined, body: args.body }));
+        return apiResult(await callApi(c, hit.def.method, hit.path, { query: args.query as Record<string, unknown> | undefined, body: args.body }), (hit.def.method === 'get' && hit.def.path.endsWith('/claude-emails'))
+          || (hit.def.method === 'put' && hit.def.path.endsWith('/claude-emails/:leadId')));
       },
     },
     {

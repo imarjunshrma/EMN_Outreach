@@ -31,6 +31,12 @@ export const ClaudeEmailBatchSchema = z.object({
 
 export const ClaudeEmailEditSchema = z.object({ steps: z.array(MessageSchema).min(1).max(4) });
 
+export const ClaudeEmailQuery = z.object({
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(100).default(50),
+  leadId: z.uuid().optional(),
+});
+
 export const ClaudeProspectQuery = z.object({
   pageSize: z.coerce.number().int().min(1).max(100).default(50),
   after: z.uuid().optional(),
@@ -49,6 +55,53 @@ async function claudeCampaign(workspaceId: string, campaignId: string) {
   if (!c) throw NotFound('Campaign');
   if (!c.claudeWritten || !c.emailSequenceUploadId) throw BadRequest('VALIDATION_FAILED', 'This campaign is not a Claude-written campaign. Create it with the "Written by Claude" content source.');
   return { ...c, uploadId: c.emailSequenceUploadId, steps: c.sequence?.steps ?? [] };
+}
+
+function savedSteps(messages: StoredMessage[]) {
+  return messages.map((message, index) => ({
+    order: index + 1, subject: message.subject, body: message.body,
+    author: message.by ?? null, updatedAt: message.at ?? null,
+  }));
+}
+
+export async function listClaudeEmails(workspaceId: string, campaignId: string, q: z.infer<typeof ClaudeEmailQuery>) {
+  const campaign = await claudeCampaign(workspaceId, campaignId);
+  const where = { workspaceId, uploadId: campaign.uploadId, leadId: q.leadId, NOT: { messages: { equals: [] } } } satisfies Prisma.UploadedEmailSequenceWhereInput;
+  const research = {
+    where: { workspaceId },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    take: 3,
+    select: {
+      id: true, summary: true, completedAt: true,
+      evidence: { where: { workspaceId }, select: { url: true, title: true } },
+      claims: { where: { workspaceId, status: 'SUPPORTED' }, select: { text: true, category: true, confidence: true, evidence: { select: { url: true } } } },
+    },
+  } satisfies Prisma.ResearchReportFindManyArgs;
+  const [total, rows] = await db().$transaction([
+    db().uploadedEmailSequence.count({ where }),
+    db().uploadedEmailSequence.findMany({
+      where, orderBy: { leadId: 'asc' }, skip: (q.page - 1) * q.pageSize, take: q.pageSize,
+      select: {
+        leadId: true, email: true, messages: true,
+        lead: { select: {
+          firstName: true, lastName: true, title: true, website: true, linkedinUrl: true, city: true, country: true,
+          researchReports: research,
+          company: { select: { name: true, domain: true, industry: true, description: true, researchReports: research } },
+        } },
+      },
+    }),
+  ], { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
+  const data = rows.map(({ leadId, email, messages, lead }) => {
+    const { company, researchReports, ...prospect } = lead;
+    const steps = savedSteps(messages as StoredMessage[]);
+    const { researchReports: companyResearch, ...companyInfo } = company ?? {};
+    return {
+      leadId, email, ...prospect, company: company?.name ?? null, companyInfo: company ? companyInfo : null,
+      steps, research: { lead: researchReports, company: companyResearch ?? [] },
+      updatedAt: steps.flatMap(step => step.updatedAt ? [step.updatedAt] : []).sort().at(-1) ?? null,
+    };
+  });
+  return { campaignId, data, page: q.page, pageSize: q.pageSize, total, totalPages: Math.max(1, Math.ceil(total / q.pageSize)) };
 }
 
 function contentProblem(message: { subject: string; body: string }, index: number) {
@@ -139,27 +192,37 @@ async function saveOne(workspaceId: string, c: Awaited<ReturnType<typeof claudeC
   steps.forEach((m, i) => { const p = contentProblem(m, i); if (p) throw BadRequest('VALIDATION_FAILED', p); });
   const lead = await db().lead.findFirst({ where: { id: leadId, workspaceId }, select: leadSelect });
   if (!lead) throw NotFound('Lead');
-  const inList = await db().leadListMember.findFirst({ where: { workspaceId, leadId, listId: { in: c.lists.map(l => l.listId) } }, select: { leadId: true } });
-  if (!inList) throw BadRequest('VALIDATION_FAILED', 'Lead is not in this campaign\'s lead lists.');
-  const existing = await db().uploadedEmailSequence.findUnique({ where: { uploadId_leadId: { uploadId: c.uploadId, leadId } }, select: { messages: true, email: true } });
+  const existing = await db().uploadedEmailSequence.findUnique({ where: { uploadId_leadId: { uploadId: c.uploadId, leadId }, workspaceId }, select: { messages: true } });
+  if (!existing || by === 'claude') {
+    const inList = await db().leadListMember.findFirst({ where: { workspaceId, leadId, listId: { in: c.lists.map(l => l.listId) } }, select: { leadId: true } });
+    if (!inList) throw BadRequest('VALIDATION_FAILED', 'Lead is not in this campaign\'s lead lists.');
+  }
   const enrollment = await db().sequenceEnrollment.findFirst({ where: { workspaceId, campaignId: c.id, leadId }, select: { currentStepOrder: true } });
-  if (!enrollment) {
+  if ((!existing || by === 'claude') && !enrollment) {
     // Never prepare content for someone this campaign must not email (no bounce risk, no duplicates).
     const reason = await blockReason(workspaceId, c, lead);
     if (reason) return { leadId, status: 'skipped' as const, reason };
   }
   const prior = (existing?.messages as StoredMessage[] | undefined) ?? [];
   if (by === 'claude' && !force && prior.some(m => m.by === 'user')) return { leadId, status: 'preserved' as const, reason: 'edited in the panel' };
+  if (by === 'user' && steps.length < prior.length) {
+    throw BadRequest('VALIDATION_FAILED', `Provide all ${prior.length} existing steps with a subject and body.`);
+  }
   const sent = enrollment?.currentStepOrder ?? 0; // steps already delivered keep their exact text
   const at = new Date().toISOString();
   const messages: StoredMessage[] = steps.map((m, i) => i < sent && prior[i] ? prior[i] : { subject: m.subject, body: m.body, by, at });
-  for (let i = steps.length; i < sent && prior[i]; i++) messages[i] = prior[i];
-  await db().uploadedEmailSequence.upsert({
-    where: { uploadId_leadId: { uploadId: c.uploadId, leadId } },
-    create: { workspaceId, uploadId: c.uploadId, leadId, email: lead.emailNormalized, messages: messages as unknown as Prisma.InputJsonValue },
-    update: { email: lead.emailNormalized, messages: messages as unknown as Prisma.InputJsonValue },
-  });
-  return { leadId, status: existing ? 'updated' as const : 'created' as const, steps: messages.length, keptSentSteps: Math.min(sent, messages.length) };
+  for (let i = steps.length; i < prior.length; i++) messages[i] = prior[i];
+  const payload = messages as unknown as Prisma.InputJsonValue;
+  if (existing) {
+    const changed = await db().uploadedEmailSequence.updateMany({
+      where: { workspaceId, uploadId: c.uploadId, leadId, messages: { equals: existing.messages as Prisma.InputJsonValue } },
+      data: { messages: payload },
+    });
+    if (!changed.count) throw new AppError('CONFLICT', 'The saved emails changed. Read them again before editing.', 409);
+  } else {
+    await db().uploadedEmailSequence.create({ data: { workspaceId, uploadId: c.uploadId, leadId, email: lead.emailNormalized, messages: payload } });
+  }
+  return { leadId, status: existing ? 'updated' as const : 'created' as const, steps: messages.length, keptSentSteps: Math.min(sent, messages.length), emails: savedSteps(messages) };
 }
 
 /** Save up to 50 leads' emails written by Claude. Never sends and never changes campaign approval. */
