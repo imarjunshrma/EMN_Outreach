@@ -121,5 +121,25 @@ export async function addLead(workspaceId: string, email: string, extra: Record<
   return db().lead.create({ data: { workspaceId, email, emailNormalized: email.toLowerCase(), firstName: 'Jane', country: 'US', lawfulBasis: 'LEGITIMATE_INTEREST', emailVerificationStatus: 'VALID', emailVerifiedAt: new Date(), ...extra } });
 }
 
+/** Existing campaign tests can opt into pre-established synthetic ownership. */
+export async function addCampaignLead(workspaceId: string, email: string, extra: Record<string, unknown> = {}) {
+  const lead = await addLead(workspaceId, email, extra);
+  await confirmCampaignLeadFixture(workspaceId, lead.id);
+  return lead;
+}
+
+export async function confirmCampaignLeadFixture(workspaceId: string, leadId: string) {
+  const record = await db().lead.findUniqueOrThrow({
+    where: { workspaceId_id: { workspaceId, id: leadId } }, include: { company: true },
+  });
+  const { prospectAddressFingerprint } = await import('../../backend/src/services/prospect-address.js');
+  await db().prospectAddressAssessment.create({ data: {
+    workspaceId, leadId, email: record.emailNormalized, fingerprint: prospectAddressFingerprint(record),
+    status: 'VERIFIED', confidence: 95, reason: 'Synthetic contact fixture',
+    evidence: [{ url: 'https://contacts.example.test/fixture', quote: record.emailNormalized }],
+    expiresAt: new Date(Date.now() + 30 * 86_400_000),
+  } });
+}
+
 /** A Monday 10:00 UTC — inside default windows. */
 export const MONDAY_10_UTC = new Date('2026-11-23T10:00:00Z');

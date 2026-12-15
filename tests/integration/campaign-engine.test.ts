@@ -14,7 +14,7 @@ import * as business from '../../backend/src/services/business-knowledge.js';
 import * as personalization from '../../backend/src/services/personalization.js';
 import { sha256 } from '../../backend/src/core/crypto.js';
 import { ProviderError } from '../../integrations/src/http.js';
-import { resetDb, installFakes, createUserSession, addMailbox, addLead, addAiProvider, MONDAY_10_UTC, type Session } from '../helpers/harness.js';
+import { resetDb, installFakes, createUserSession, addMailbox, addCampaignLead, confirmCampaignLeadFixture, addAiProvider, MONDAY_10_UTC, type Session } from '../helpers/harness.js';
 import type { FakeEmailProvider, FakeAi } from '../helpers/fakes.js';
 
 let fakes: ReturnType<typeof installFakes>;
@@ -28,7 +28,7 @@ async function setupCampaign(s: Session, opts: { leads?: number; steps?: unknown
   const list = await db().leadList.create({ data: { workspaceId: s.workspaceId, name: 'Targets' } });
   const leads = [];
   for (let i = 0; i < (opts.leads ?? 1); i++) {
-    const l = await addLead(s.workspaceId, `lead${i}@client${i}.com`, { firstName: `Lead${i}`, timezone: 'UTC' });
+    const l = await addCampaignLead(s.workspaceId, `lead${i}@client${i}.com`, { firstName: `Lead${i}`, timezone: 'UTC' });
     await db().leadListMember.create({ data: { workspaceId: s.workspaceId, listId: list.id, leadId: l.id } });
     leads.push(l);
   }
@@ -100,7 +100,7 @@ describe('campaign lifecycle & approval', () => {
   it('sends one personalized message for a single email campaign', async () => {
     const s = await createUserSession('owner@x.com');
     const mailbox = await addMailbox(s.workspaceId);
-    const lead = await addLead(s.workspaceId, 'recruiter@example.com', { firstName: 'Morgan' });
+    const lead = await addCampaignLead(s.workspaceId, 'recruiter@example.com', { firstName: 'Morgan' });
     const list = await db().leadList.create({ data: {
       workspaceId: s.workspaceId, name: 'Recruiters',
       members: { create: { workspaceId: s.workspaceId, leadId: lead.id } },
@@ -312,7 +312,7 @@ describe('scheduling persistence, gates and observability', () => {
     })) });
     const optedOut = await db().lead.findMany({ where: { workspaceId: s.workspaceId }, select: { id: true } });
     await db().leadListMember.createMany({ data: optedOut.map(l => ({ workspaceId: s.workspaceId, listId: list.id, leadId: l.id, addedAt: new Date('2026-01-01T00:00:00Z') })) });
-    const eligible = await addLead(s.workspaceId, 'eligible@fixture.example', { timezone: 'UTC' });
+    const eligible = await addCampaignLead(s.workspaceId, 'eligible@fixture.example', { timezone: 'UTC' });
     const second = await db().leadList.create({ data: { workspaceId: s.workspaceId, name: 'Overlap' } });
     await db().leadListMember.createMany({ data: [list.id, second.id].map(listId => ({ workspaceId: s.workspaceId, listId, leadId: eligible.id, addedAt: new Date('2026-02-01T00:00:00Z') })) });
     await engine.setCampaignLists(s.workspaceId, campaignId, [list.id, second.id], { type: 'SYSTEM' });
@@ -353,8 +353,8 @@ describe('scheduling persistence, gates and observability', () => {
     expect(cursorMember.leadId).toBe(leads[0].id);
     // Remove the member the cursor points at, plus the remaining original recipient.
     await db().leadListMember.deleteMany({ where: { listId: list.id } });
-    const behind = await addLead(s.workspaceId, 'behind@fixture.example', { timezone: 'UTC' });
-    const ahead = await addLead(s.workspaceId, 'ahead@fixture.example', { timezone: 'UTC' });
+    const behind = await addCampaignLead(s.workspaceId, 'behind@fixture.example', { timezone: 'UTC' });
+    const ahead = await addCampaignLead(s.workspaceId, 'ahead@fixture.example', { timezone: 'UTC' });
     await db().leadListMember.create({ data: { workspaceId: s.workspaceId, listId: list.id, leadId: behind.id, addedAt: new Date(cursorMember.addedAt.getTime() - 60_000) } });
     await db().leadListMember.create({ data: { workspaceId: s.workspaceId, listId: list.id, leadId: ahead.id, addedAt: new Date(cursorMember.addedAt.getTime() + 60_000) } });
     // enrolledAt defaults to the database clock; align it with the simulated day so the daily limit sees a new day.
@@ -508,7 +508,7 @@ describe('sending engine', () => {
       data: { minSecondsBetweenSends: 30, sendingWindow: { ...ALWAYS, enabled: false, timezone: 'UTC', hourlySendLimit: 1, maxSecondsBetweenSends: 75 } },
     });
     const secondCampaign = await engine.duplicateCampaign(s.workspaceId, campaignId, 'Second campaign', { type: 'SYSTEM' });
-    const lead = await addLead(s.workspaceId, 'second-slot@client.com', { timezone: 'UTC' });
+    const lead = await addCampaignLead(s.workspaceId, 'second-slot@client.com', { timezone: 'UTC' });
     const list = await db().leadList.create({
       data: { workspaceId: s.workspaceId, name: 'Second targets', members: { create: { workspaceId: s.workspaceId, leadId: lead.id } } },
     });
@@ -800,6 +800,7 @@ async function seedCampaignEvidence(workspaceId: string, campaignId: string, lea
   for (const lead of leads) {
     const company = await db().company.create({ data: { workspaceId, name: `Fixture Studio ${lead.firstName}` } });
     await db().lead.update({ where: { id: lead.id }, data: { companyId: company.id, lastName: 'Example' } });
+    await confirmCampaignLeadFixture(workspaceId, lead.id);
     const identity = `${lead.firstName} Example works at ${company.name}.`;
     const content = `${identity} ${supportedSignal}`;
     const report = await db().researchReport.create({ data: { workspaceId, leadId: lead.id, status: 'COMPLETED', completedAt: new Date() } });
@@ -920,4 +921,39 @@ describe('never sends an email without a message (the "Hi Test, … Best" incide
     }
     expect(fakes.gmail.sent).toHaveLength(0);
   });
+});
+
+it('keeps the prepared signature and footer through content-only edits, repeated review, and dispatch', async () => {
+  const s = await createUserSession('managed-review@example.test');
+  const { campaignId, mailbox } = await setupCampaign(s, { leads: 2, settings: { reviewMode: 'ALL', trackClicks: true } });
+  await db().emailAccount.update({ where: { id: mailbox.id }, data: { signatureText: 'Fixture signature' } });
+  await approveAndStart(s, campaignId);
+  await engine.tick(MONDAY_10_UTC);
+  const messages = await db().outboundEmail.findMany({ where: { campaignId }, orderBy: { toAddress: 'asc' } });
+  expect(messages).toHaveLength(2);
+  for (const message of messages) await engine.prepareOutbound(s.workspaceId, message.id);
+  const [edited, unchanged] = await Promise.all(messages.map(message => engine.getOutbound(s.workspaceId, message.id)));
+  expect(edited.editableBodyText).not.toContain('Fixture signature');
+  expect(edited.managedBodyText).toContain('unsubscribe here:');
+  const destination = 'https://example.test/query?value=hello!#fragment(a)';
+  const edit = `Replacement message. See (${destination}).`;
+
+  // A blocked review saves a revision and lets the reviewer return to it without duplicating the suffix.
+  await db().outboundEmail.update({ where: { id: edited.id }, data: { factCheckStatus: 'FAILED' } });
+  await expect(engine.reviewOutbound(s.workspaceId, edited.id, { decision: 'approve', bodyText: edit }, fixtureActor))
+    .rejects.toMatchObject({ code: 'FACT_CHECK_FAILED' });
+  const restored = await engine.getOutbound(s.workspaceId, edited.id);
+  expect(restored.editableBodyText).toBe(edit);
+  expect(restored.bodyText).toBe(edit + edited.managedBodyText);
+  await db().outboundEmail.update({ where: { id: edited.id }, data: { factCheckStatus: 'PASSED' } });
+  await engine.reviewOutbound(s.workspaceId, edited.id, { decision: 'approve', bodyText: 'Second edit. ' + restored.bodyText + '\n' }, fixtureActor);
+  await db().outboundEmail.update({ where: { id: unchanged.id }, data: { managedSignature: null, managedFooter: null } });
+  await engine.reviewOutbound(s.workspaceId, unchanged.id, { decision: 'approve' }, fixtureActor);
+  expect((await engine.getOutbound(s.workspaceId, unchanged.id)).bodyText).toBe(unchanged.bodyText);
+  expect((await engine.sendOutbound(s.workspaceId, edited.id, MONDAY_10_UTC)).outcome).toBe('sent');
+  expect(fakes.gmail.sent[0]?.text).toBe('Second edit. ' + edit + edited.managedBodyText);
+  const tracked = await db().trackedLink.findFirstOrThrow({ where: { outboundEmailId: edited.id, url: destination } });
+  expect(fakes.gmail.sent[0]?.html).toContain(`/t/c/${tracked.token}`);
+  const { recordClick } = await import('../../backend/src/services/ops.js');
+  expect(await recordClick(tracked.token)).toBe(destination);
 });

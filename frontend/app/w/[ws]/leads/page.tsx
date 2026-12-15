@@ -27,6 +27,16 @@ function LeadTable({ listId }: { listId: string }) {
   const ws = useWs();
   const router = useRouter();
   const [f, setF] = useState({ q: '', status: '', qualificationReview: '', research: '', verification: '', minScore: '', country: '', sort: 'createdAt', page: 1 });
+  const search = f.q.trim().replace(/\s+/g, ' ').toLowerCase();
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  useEffect(() => {
+    if (!search) {
+      setDebouncedSearch('');
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedSearch(search), 300);
+    return () => window.clearTimeout(timer);
+  }, [search]);
   const [selected, setSelected] = useState<string[]>([]);
   const [allMatching, setAllMatching] = useState(false);
   const [showNew, setShowNew] = useState(false);
@@ -37,8 +47,9 @@ function LeadTable({ listId }: { listId: string }) {
     setF(current => ({ ...current, page: 1 }));
     setBulk(current => ({ ...current, action: listId ? 'remove_from_list' : 'add_to_list', listId }));
   }, [listId]);
-  const query = qs({ ...f, listId, pageSize: 50 });
-  const q = useWsQuery<Paged<Lead>>(`/leads${query}`);
+  const query = qs({ ...f, q: search, listId, pageSize: 50 });
+  const searchPending = search !== '' && search !== debouncedSearch;
+  const q = useWsQuery<Paged<Lead>>(searchPending ? null : `/leads${query}`);
   const lists = useWsQuery<Array<{ id: string; name: string; memberCount: number }>>('/lists');
   const currentList = lists.data?.find(list => list.id === listId);
   const listUrl = `/w/${ws}/leads`;
@@ -59,7 +70,7 @@ function LeadTable({ listId }: { listId: string }) {
     path: '/enrichment/verify-bulk',
     body: allMatching
       ? { force, filters: Object.fromEntries(Object.entries({
-        q: f.q, status: f.status, qualificationReview: f.qualificationReview, research: f.research,
+        q: search, status: f.status, qualificationReview: f.qualificationReview, research: f.research,
         verification: f.verification, minScore: f.minScore, country: f.country, listId,
       }).filter(([, value]) => value !== '')) }
       : { leadIds: selected, force },
@@ -71,7 +82,7 @@ function LeadTable({ listId }: { listId: string }) {
   });
   const set = (k: keyof typeof f, v: string | number) => {
     if (k !== 'page' && k !== 'sort') { setSelected([]); setAllMatching(false); }
-    setF({ ...f, [k]: v, page: k === 'page' ? Number(v) : 1 });
+    setF(current => ({ ...current, [k]: v, page: k === 'page' ? Number(v) : 1 }));
   };
 
   return (
@@ -79,7 +90,7 @@ function LeadTable({ listId }: { listId: string }) {
       <PageHeader title={currentList?.name ?? (listId ? 'Lead list' : 'Leads')} subtitle={listId ? "Manage the leads in this list." : "Browse your workspace contacts or open a lead list."}
         actions={<><Link className="inline-flex items-center rounded-md border border-slate-300 bg-white px-3 py-2 text-sm" href={`/w/${ws}/leads/lists`}>Lists</Link><a className="inline-flex items-center rounded-md border border-slate-300 bg-white px-3 py-2 text-sm" href={`/api/v1/w/${ws}/leads/export${query}`}>Export CSV</a><Link className="inline-flex items-center rounded-md border border-slate-300 bg-white px-3 py-2 text-sm" href={importUrl}>{listId ? "Upload to this list" : "Upload leads"}</Link>{!listId && <Button onClick={() => setShowNew(true)}>Add lead</Button>}</>} />
       <div className="card mb-4 grid gap-3 p-3 md:grid-cols-7">
-        <Input placeholder="Search name, email, company" value={f.q} onChange={(e) => set('q', e.target.value)} className="md:col-span-2" />
+        <Input aria-label="Search leads" placeholder="Search leads" value={f.q} onChange={(e) => set('q', e.target.value)} className="md:col-span-2" />
         <Select value={f.status} onChange={(e) => set('status', e.target.value)} options={[{ value: '', label: 'Any status' }, ...LEAD_STATUSES.map((s) => ({ value: s, label: s.replace(/_/g, ' ').toLowerCase() }))]} />
         <Select aria-label="Lead list" value={listId} onChange={(e) => router.push(`${listUrl}${qs({ listId: e.target.value })}`)} options={[{ value: '', label: 'All leads' }, ...(lists.data ?? []).map((l) => ({ value: l.id, label: `${l.name} (${l.memberCount})` }))]} />
         <Select aria-label="Email verification filter" value={f.verification} onChange={(e) => set('verification', e.target.value)} options={[
@@ -135,7 +146,7 @@ function LeadTable({ listId }: { listId: string }) {
           <Button variant="ghost" onClick={() => setSelected([])}>Clear</Button>
         </div>
       )}
-      <QueryView q={q} isEmpty={(d) => d.total === 0} empty={<Empty title={listId ? "No leads match in this list" : "No leads match"} action={<Link className="text-brand-700 underline" href={importUrl}>{listId ? "Upload to this list" : "Upload leads"}</Link>} />}>
+      <QueryView q={{ ...q, isLoading: searchPending || q.isLoading }} isEmpty={(d) => d.total === 0} empty={<Empty title={listId ? "No leads match in this list" : "No leads match"} action={<Link className="text-brand-700 underline" href={importUrl}>{listId ? "Upload to this list" : "Upload leads"}</Link>} />}>
         {(d) => (
           <div className="card p-2">
             <div className="flex flex-wrap items-center gap-2 px-2 py-3">

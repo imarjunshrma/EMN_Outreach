@@ -136,14 +136,26 @@ export const LeadQuerySchema = z.object({
 });
 
 export function leadWhere(workspaceId: string, q: Partial<z.infer<typeof LeadQuerySchema>>): Prisma.LeadWhereInput {
+  const searchTerms = [...new Set(q.q?.trim().toLowerCase().split(/\s+/).filter(Boolean))];
+  const searchFilters: Prisma.LeadWhereInput[] = searchTerms.map(term => {
+    const match = { contains: term.replace(/[\\%_]/g, '\\$&'), mode: 'insensitive' as const };
+    return { OR: [
+      { emailNormalized: match }, { secondaryEmail: match },
+      { firstName: match }, { lastName: match }, { title: match },
+      { website: match }, { phone: match }, { linkedinUrl: match },
+      { city: match }, { country: match }, { externalId: match },
+      { company: { is: { workspaceId, OR: [{ name: match }, { website: match }, { domain: match }] } } },
+    ] };
+  });
+  if (q.qualificationReview === 'NEEDS_REVIEW') {
+    searchFilters.push({ OR: [{ qualificationReview: null }, { qualificationReview: 'NEEDS_REVIEW' }] });
+  }
   return {
     workspaceId,
     ...(q.status ? { status: q.status } : {}),
     ...(q.companyId ? { companyId: q.companyId } : {}),
     ...(q.selectedIds ? { id: { in: q.selectedIds } } : {}),
-    ...(q.qualificationReview === 'NEEDS_REVIEW'
-      ? { AND: [{ OR: [{ qualificationReview: null }, { qualificationReview: 'NEEDS_REVIEW' }] }] }
-      : q.qualificationReview ? { qualificationReview: q.qualificationReview } : {}),
+    ...(q.qualificationReview && q.qualificationReview !== 'NEEDS_REVIEW' ? { qualificationReview: q.qualificationReview } : {}),
     ...(q.research === 'NOT_RESEARCHED' ? { researchReports: { none: { status: 'COMPLETED' } } }
       : q.research === 'FAILED' ? { researchReports: { some: { status: 'FAILED' }, none: { status: 'COMPLETED' } } } : {}),
     ...(q.verification === 'EXCLUDE_UNKNOWN_INVALID' ? { emailVerificationStatus: { notIn: ['UNKNOWN', 'INVALID'] } }
@@ -153,12 +165,7 @@ export function leadWhere(workspaceId: string, q: Partial<z.infer<typeof LeadQue
     ...(q.country ? { country: q.country.toUpperCase() } : {}),
     ...(q.tag ? { tags: { has: q.tag } } : {}),
     ...(q.listId ? { listMembers: { some: { listId: q.listId } } } : {}),
-    ...(q.q ? { OR: [
-      { emailNormalized: { contains: q.q.toLowerCase() } },
-      { firstName: { contains: q.q, mode: 'insensitive' } },
-      { lastName: { contains: q.q, mode: 'insensitive' } },
-      { company: { name: { contains: q.q, mode: 'insensitive' } } },
-    ] } : {}),
+    ...(searchFilters.length ? { AND: searchFilters } : {}),
   };
 }
 
@@ -166,10 +173,10 @@ export async function listLeads(workspaceId: string, q: z.infer<typeof LeadQuery
   const where = leadWhere(workspaceId, q);
   const orderBy: Prisma.LeadOrderByWithRelationInput =
     q.sort === 'score' ? { currentScore: { sort: 'desc', nulls: 'last' } } : q.sort === 'lastRepliedAt' ? { lastRepliedAt: { sort: 'desc', nulls: 'last' } } : q.sort === 'email' ? { emailNormalized: 'asc' } : { createdAt: 'desc' };
-  const [items, total] = await Promise.all([
-    db().lead.findMany({ where, orderBy, skip: (q.page - 1) * q.pageSize, take: q.pageSize, include: { company: { select: { id: true, name: true, domain: true } }, source: { select: { name: true } }, verifications: { where: { workspaceId }, orderBy: { createdAt: 'desc' }, take: 1, select: { result: true, provider: true, createdAt: true } } } }),
+  const [items, total] = await db().$transaction([
+    db().lead.findMany({ where, orderBy: [orderBy, { id: 'asc' }], skip: (q.page - 1) * q.pageSize, take: q.pageSize, include: { company: { select: { id: true, name: true, domain: true } }, source: { select: { name: true } }, verifications: { where: { workspaceId }, orderBy: { createdAt: 'desc' }, take: 1, select: { result: true, provider: true, createdAt: true } } } }),
     db().lead.count({ where }),
-  ]);
+  ], { isolationLevel: 'RepeatableRead' });
   return { items, total };
 }
 

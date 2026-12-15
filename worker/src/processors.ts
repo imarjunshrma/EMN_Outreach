@@ -123,6 +123,7 @@ export const HANDLERS: Record<QueueName, Record<string, Handler>> = {
     },
   },
   [QUEUES.research]: {
+    'prospect.address': async (j) => (await import('../../backend/src/services/prospect-address.js')).researchProspectAddress(s(j.data.workspaceId), s(j.data.leadId), s(j.data.fingerprint)),
     'research.lead': async (j) => {
       const r = await intel.runResearch(s(j.data.workspaceId), { leadId: s(j.data.leadId), campaignId: typeof j.data.campaignId === 'string' ? j.data.campaignId : undefined, depth: j.data.depth === 'DEEP' ? 'DEEP' : 'INITIAL', refresh: j.data.refresh === true, retryMissing: j.data.retryMissing === true, retryReportId: typeof j.data.retryReportId === 'string' ? j.data.retryReportId : undefined, sourceUrl: typeof j.data.sourceUrl === 'string' ? j.data.sourceUrl : undefined });
       if (j.data.thenScore && r?.reused && (await intel.supportedClaims(s(j.data.workspaceId), s(j.data.leadId))).length) await enqueue(QUEUES.ai, 'ai.qualify', { workspaceId: j.data.workspaceId, leadId: j.data.leadId, icpId: j.data.icpId ?? null, campaignId: j.data.campaignId ?? null });

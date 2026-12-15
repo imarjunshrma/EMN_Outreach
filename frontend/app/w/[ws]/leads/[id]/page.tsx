@@ -23,6 +23,7 @@ function LeadDetailInner() {
   const owner = useAiOwner();
   const q = useWsQuery<any>(`/leads/${id}`);
   const check = useWsQuery<{ allowed: boolean; reasons: string[] }>(`/compliance/check/${id}`);
+  const identity = useWsQuery<{ status: string; reason: string; checkedAt: string | null; evidence: Array<{ url: string }> }>(`/leads/${id}/address-identity`);
   const [tab, setTab] = useState(params.get('tab') ?? 'overview');
   const [note, setNote] = useState('');
   const research = useWsMutation<boolean>((refresh) => ({ path: `/leads/${id}/research`, body: { thenScore: true, refresh, campaignId: params.get('campaign') ?? undefined } }), { success: 'Research queued (results appear in a minute)' });
@@ -77,6 +78,13 @@ function LeadDetailInner() {
                 firstName: l.firstName ?? '', lastName: l.lastName ?? '', title: l.title ?? '', email: l.email ?? '', country: l.country ?? '',
               })}>Edit prospect</Button>}>
                 <dl className="space-y-2 text-sm">
+                  {identity.data && <div className="border-b pb-2">
+                    <dt className="text-slate-500">Campaign address identity</dt>
+                    <dd><Badge>{identity.data.status.replaceAll('_', ' ')}</Badge> {identity.data.reason}</dd>
+                    {identity.data.checkedAt && <dd className="text-xs text-slate-500">Checked {fmtDate(identity.data.checkedAt)}</dd>}
+                    {[...new Set(identity.data.evidence.map(source => source.url))].filter(url => url.startsWith('https://')).map(url =>
+                      <dd key={url}><a className="text-xs underline" href={url} target="_blank" rel="noreferrer">{new URL(url).hostname}</a></dd>)}
+                  </div>}
                   {[['Status', <Badge key="s">{l.status}</Badge>], ['Email verification', <Badge key="v">{l.emailVerificationStatus}</Badge>], ['Backup email', l.secondaryEmail ?? '—'], ['Verification checked', fmtDate(l.emailVerifiedAt)], ['Verification source', l.verificationProvider ?? '—'], ['Score', l.currentScore ?? '—'], ['Country', l.country ?? '—'], ['Time zone', l.timezone ?? '—'], ['Lawful basis', `${l.lawfulBasis}${l.lawfulBasisNote ? ` — ${l.lawfulBasisNote}` : ''}`], ['Source', l.source?.name ?? 'manual'], ['Owner', l.owner?.name ?? '—'], ['Tags', l.tags.join(', ') || '—'], ['LinkedIn', l.linkedinUrl ? <a key="li" className="underline" href={l.linkedinUrl} target="_blank" rel="noreferrer">profile</a> : '—'], ['Last contacted', fmtDate(l.lastContactedAt)], ['Last reply', fmtDate(l.lastRepliedAt)]].map(([k, v]) => (
                     <div key={String(k)} className="flex justify-between gap-2"><dt className="text-slate-500">{k}</dt><dd className="text-right">{v}</dd></div>
                   ))}

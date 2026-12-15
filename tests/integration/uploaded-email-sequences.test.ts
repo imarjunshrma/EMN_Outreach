@@ -2,9 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { stringify } from 'csv-stringify/sync';
 import { beforeEach, expect, it } from 'vitest';
 import { db } from '../../backend/src/core/db.js';
-import { appendCampaignSheet, createCampaign, CampaignCreateSchema, previewForLead, prepareOutbound, sendOutbound, tick, setCampaignAccounts, submitCampaign, approveCampaign } from '../../backend/src/services/engine.js';
+import { appendCampaignSheet, createCampaign, CampaignCreateSchema, previewForLead, prepareOutbound, reviewOutbound, sendOutbound, tick, setCampaignAccounts, submitCampaign, approveCampaign } from '../../backend/src/services/engine.js';
 import { campaignSheet, importSheet, listUploads } from '../../backend/src/services/uploaded-email-sequences.js';
-import { addLead, addMailbox, createUserSession, installFakes, MONDAY_10_UTC, resetDb } from '../helpers/harness.js';
+import { addCampaignLead, addMailbox, createUserSession, installFakes, MONDAY_10_UTC, resetDb } from '../helpers/harness.js';
 import { EMAIL_SEQUENCE_COLUMNS, suggestEmailSequenceMapping } from '../../shared/src/uploaded-email-sequences.js';
 
 const actor = { type: 'SYSTEM' as const };
@@ -16,9 +16,9 @@ beforeEach(resetDb);
 it('rejects duplicate, unknown and mismatched recipients, and retains all versions', async () => {
   const workspace = await createUserSession('sheet-validation@example.test');
   const other = await createUserSession('other-sheet-validation@example.test');
-  const lead = await addLead(workspace.workspaceId, 'lead@fixture.example');
-  const duplicate = await addLead(workspace.workspaceId, 'duplicate@fixture.example');
-  const foreign = await addLead(other.workspaceId, 'foreign@fixture.example');
+  const lead = await addCampaignLead(workspace.workspaceId, 'lead@fixture.example');
+  const duplicate = await addCampaignLead(workspace.workspaceId, 'duplicate@fixture.example');
+  const foreign = await addCampaignLead(other.workspaceId, 'foreign@fixture.example');
   const input = sheet([
     [lead.id, lead.email, 'First', 'The original body.\r\n\r\n  Signed  '],
     [duplicate.id, duplicate.email, 'Second', 'A duplicate body.'],
@@ -40,9 +40,9 @@ it('rejects duplicate, unknown and mismatched recipients, and retains all versio
 
 it('creates an uploaded campaign before choosing sheets and appends overlapping sheets without replacing emails', async () => {
   const { workspaceId } = await createUserSession('multi-sheet@example.test');
-  const leadA = await addLead(workspaceId, 'first@fixture.example');
-  const leadB = await addLead(workspaceId, 'next@fixture.example');
-  const leadC = await addLead(workspaceId, 'later@fixture.example');
+  const leadA = await addCampaignLead(workspaceId, 'first@fixture.example');
+  const leadB = await addCampaignLead(workspaceId, 'next@fixture.example');
+  const leadC = await addCampaignLead(workspaceId, 'later@fixture.example');
   const campaign = await createCampaign(workspaceId, CampaignCreateSchema.parse({ name: 'Multiple sheets', contentSource: 'uploaded' }), actor);
   await expect(campaignSheet(workspaceId, campaign.id, 1, 50)).resolves.toMatchObject({ total: 0 });
   await expect(submitCampaign(workspaceId, campaign.id, actor)).rejects.toMatchObject({
@@ -87,17 +87,18 @@ it('delivers exactly the uploaded sequence in the fake adapter and ends before m
   const fakes = installFakes();
   const session = await createUserSession('sheet-send@example.test');
   const { workspaceId } = session;
-  const lead = await addLead(workspaceId, 'eligible@fixture.example');
-  const suppressed = await addLead(workspaceId, 'opted-out@fixture.example');
+  const lead = await addCampaignLead(workspaceId, 'eligible@fixture.example');
+  const suppressed = await addCampaignLead(workspaceId, 'opted-out@fixture.example');
   await db().suppressionEntry.create({ data: { workspaceId, type: 'EMAIL', value: suppressed.email, reason: 'UNSUBSCRIBED' } });
   const mailbox = await addMailbox(workspaceId);
+  await db().emailAccount.update({ where: { id: mailbox.id }, data: { signatureText: 'Uploaded fixture signature' } });
   const body = '  Our first email.\n\nThanks for reading.  ';
   const upload = await importSheet(workspaceId, sheet([
     [lead.id, lead.email, '  Initial subject  ', body, 'Follow-up subject', 'A short follow-up.'],
     [suppressed.id, suppressed.email, 'Opted out subject', 'Do not deliver.'],
   ]), mapping, actor);
   const campaign = await createCampaign(workspaceId, CampaignCreateSchema.parse({
-    name: 'Uploaded delivery fixture', emailSequenceUploadId: upload.id,
+    name: 'Uploaded delivery fixture', emailSequenceUploadId: upload.id, reviewMode: 'ALL',
     sendingWindow: { days: [1, 2, 3, 4, 5, 6, 7], start: '00:00', end: '23:59', spreadNewLeads: false },
   }), actor);
   await setCampaignAccounts(workspaceId, campaign.id, [mailbox.id], actor);
@@ -108,15 +109,20 @@ it('delivers exactly the uploaded sequence in the fake adapter and ends before m
   const first = await db().outboundEmail.findFirstOrThrow({ where: { campaignId: campaign.id } });
   expect(first.toAddress).toBe(lead.email);
   await prepareOutbound(workspaceId, first.id);
+  await expect(reviewOutbound(workspaceId, first.id, { decision: 'approve', bodyText: 'Edited sheet body.' }, actor)).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+  await reviewOutbound(workspaceId, first.id, { decision: 'approve', bodyText: body }, actor);
   expect((await sendOutbound(workspaceId, first.id, MONDAY_10_UTC)).outcome).toBe('sent');
   expect(fakes.gmail.sent[0].subject).toBe('  Initial subject  ');
   expect(fakes.gmail.sent[0].text?.startsWith(body)).toBe(true);
+  expect(fakes.gmail.sent[0].text?.match(/Uploaded fixture signature/g)).toHaveLength(1);
+  expect(fakes.gmail.sent[0].text?.match(/unsubscribe here:/g)).toHaveLength(1);
   expect(fakes.gmail.sent[0].headers?.['List-Unsubscribe']).toBeTruthy();
   const enrollment = await db().sequenceEnrollment.findUniqueOrThrow({ where: { id: first.enrollmentId } });
   const due = enrollment.nextActionAt!;
   await tick(due, campaign.id);
   const second = await db().outboundEmail.findFirstOrThrow({ where: { campaignId: campaign.id, id: { not: first.id } } });
   await prepareOutbound(workspaceId, second.id);
+  await reviewOutbound(workspaceId, second.id, { decision: 'approve' }, actor);
   expect((await sendOutbound(workspaceId, second.id, due)).outcome).toBe('sent');
   expect(fakes.gmail.sent[1].subject).toBe('Follow-up subject');
   expect(await db().sequenceEnrollment.findUniqueOrThrow({ where: { id: enrollment.id } })).toMatchObject({ status: 'COMPLETED', currentStepOrder: 2, nextActionAt: null });
@@ -126,9 +132,9 @@ it('delivers exactly the uploaded sequence in the fake adapter and ends before m
 
 it('reuses an existing list with exactly the sheet recipients instead of creating a duplicate list', async () => {
   const { workspaceId } = await createUserSession('sheet-list-reuse@example.test');
-  const a = await addLead(workspaceId, 'a@fixture.example');
-  const b = await addLead(workspaceId, 'b@fixture.example');
-  const c = await addLead(workspaceId, 'c@fixture.example');
+  const a = await addCampaignLead(workspaceId, 'a@fixture.example');
+  const b = await addCampaignLead(workspaceId, 'b@fixture.example');
+  const c = await addCampaignLead(workspaceId, 'c@fixture.example');
   const own = await db().leadList.create({ data: { workspaceId, name: 'My uploaded leads' } });
   await db().leadListMember.createMany({ data: [a, b].map((l) => ({ workspaceId, listId: own.id, leadId: l.id })) });
   // A larger list that merely contains the recipients must not be reused.

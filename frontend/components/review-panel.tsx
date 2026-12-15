@@ -52,7 +52,8 @@ function ReviewModal({ id, onClose }: { id: string; onClose: () => void }) {
             <div>
               <p className="mb-2 text-sm text-slate-500">To <b>{o.toAddress}</b> from <b>{o.emailAccount.emailAddress}</b> · {o.campaign.name} step {o.step.order}</p>
               <Field label="Subject"><Input value={subject ?? o.subject ?? ''} onChange={(e) => setSubject(e.target.value)} /></Field>
-              <Field label="Body (editing re-runs the fact-check)"><Textarea rows={16} value={body ?? o.bodyText ?? ''} onChange={(e) => setBody(e.target.value)} /></Field>
+              <Field label="Message body"><Textarea rows={16} value={body ?? o.editableBodyText ?? o.bodyText ?? ''} onChange={(e) => setBody(e.target.value)} /></Field>
+              {o.managedBodyText && <pre className="mb-3 whitespace-pre-wrap text-sm text-slate-600">{o.managedBodyText.trimStart()}</pre>}
               <Field label="Reject reason (optional)"><Input value={reason} onChange={(e) => setReason(e.target.value)} /></Field>
             </div>
             <div className="space-y-3">

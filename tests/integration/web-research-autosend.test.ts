@@ -8,7 +8,7 @@ import * as engine from '../../backend/src/services/engine.js';
 import * as business from '../../backend/src/services/business-knowledge.js';
 import * as pz from '../../backend/src/services/personalization.js';
 import { webResearchLead } from '../../backend/src/services/web-research.js';
-import { resetDb, installFakes, createUserSession, addMailbox, addLead, addAiProvider, MONDAY_10_UTC, type Session } from '../helpers/harness.js';
+import { resetDb, installFakes, createUserSession, addMailbox, addCampaignLead, addAiProvider, MONDAY_10_UTC, type Session } from '../helpers/harness.js';
 import type { FakeAi } from '../helpers/fakes.js';
 import type { StructuredRequest } from '../../integrations/src/ai/types.js';
 
@@ -94,7 +94,7 @@ async function campaign(s: Session, autoSend: boolean) {
   await engine.setCampaignAccounts(s.workspaceId, c.id, [mailbox.id], ACTOR);
   if (autoSend) await engine.updateCampaignAi(s.workspaceId, c.id, { aiOverrides: { autoSend: true } } as never, ACTOR);
   const company = await db().company.create({ data: { workspaceId: s.workspaceId, name: 'Basecamp', domain: 'basecamp.example', website: 'https://basecamp.example/' } });
-  const lead = await addLead(s.workspaceId, 'team@basecamp.example', { companyId: company.id, firstName: null, timezone: 'UTC' });
+  const lead = await addCampaignLead(s.workspaceId, 'team@basecamp.example', { companyId: company.id, firstName: null, timezone: 'UTC' });
   await db().leadListMember.create({ data: { workspaceId: s.workspaceId, listId: list.id, leadId: lead.id } });
   const full = await engine.getCampaign(s.workspaceId, c.id);
   return { campaignId: c.id, stepId: full.sequence!.steps[0].id, lead, serviceVersionId: svc.versions[0].id };

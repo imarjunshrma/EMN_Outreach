@@ -1068,6 +1068,7 @@ model Lead {
   company         Company?             @relation(fields: [companyId], references: [id], onDelete: SetNull)
   source          LeadSource?          @relation(fields: [sourceId], references: [id], onDelete: SetNull)
   owner           User?                @relation("LeadOwner", fields: [ownerId], references: [id], onDelete: SetNull)
+  addressAssessments ProspectAddressAssessment[]
   statusChanges   LeadStatusChange[]
   verifications   EmailVerification[]
   researchReports ResearchReport[]
@@ -1092,6 +1093,30 @@ model Lead {
   @@index([workspaceId, currentScore])
   @@index([workspaceId, qualificationReview])
   uploadedEmailSequences UploadedEmailSequence[]
+}
+
+enum ProspectAddressStatus {
+  VERIFIED
+  NEEDS_REVIEW
+  MISMATCH
+}
+
+model ProspectAddressAssessment {
+  id          String                @id @default(uuid()) @db.Uuid
+  workspaceId String                @db.Uuid
+  leadId      String                @db.Uuid
+  email       String
+  fingerprint String
+  status      ProspectAddressStatus
+  confidence  Int
+  searchCount Int                   @default(0)
+  reason      String
+  evidence    Json
+  checkedAt   DateTime              @default(now()) @db.Timestamptz(3)
+  expiresAt   DateTime              @db.Timestamptz(3)
+  lead        Lead                  @relation(fields: [workspaceId, leadId], references: [workspaceId, id], onDelete: Cascade)
+
+  @@index([workspaceId, leadId, email, checkedAt(sort: Desc)], map: "ProspectAddressAssessment_recipient_idx")
 }
 
 model LeadStatusChange {
@@ -1824,6 +1849,8 @@ model OutboundEmail {
   toAddress         String
   subject           String?
   bodyText          String?
+  managedSignature  String?
+  managedFooter     String?
   usedClaimIds      String[]
   aiGenerated       Boolean         @default(false)
   scheduledFor      DateTime        @db.Timestamptz(3)

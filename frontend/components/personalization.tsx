@@ -443,7 +443,7 @@ export function PreviewPanel({ campaign }: { campaign: any }) {
         <div className="mt-4 space-y-2 text-sm">
           {pv.data.notes.map((n: string) => <Notice key={n}>{n}</Notice>)}
           {pv.data.missingVariables.length > 0 && <Notice kind="danger">Missing variables for this lead: {pv.data.missingVariables.join(', ')}</Notice>}
-          <div><span className="label">Subject (variant {pv.data.variant})</span>{pv.data.subject || <i>reply in thread</i>}</div>
+          <div><span className="label">Draft subject (variant {pv.data.variant})</span>{pv.data.subject || <i>reply in thread</i>}</div>
           <pre className="whitespace-pre-wrap rounded border border-slate-200 bg-white p-3 font-sans">{pv.data.body}</pre>
           <TestEmailSender campaign={campaign} leadId={leadId} stepOrder={stepOrder} />
         </div>

@@ -9,7 +9,7 @@ import { classifyMessage, heuristicClassify, INGEST_QUARANTINE_AFTER, isMessageD
 import { redis } from '../../backend/src/core/redis.js';
 import { unsubscribeToken } from '../../backend/src/services/workspace.js';
 import { parseRawMessage } from '../../integrations/src/email/mime.js';
-import { getApp, resetDb, installFakes, createUserSession, addMailbox, addLead, addAiProvider, MONDAY_10_UTC } from '../helpers/harness.js';
+import { getApp, resetDb, installFakes, createUserSession, addMailbox, addCampaignLead, addAiProvider, MONDAY_10_UTC } from '../helpers/harness.js';
 
 let fakes: ReturnType<typeof installFakes>;
 beforeEach(async () => { await resetDb(); fakes = installFakes(); });
@@ -17,7 +17,7 @@ beforeEach(async () => { await resetDb(); fakes = installFakes(); });
 async function sentCampaign(stopOnAutoReply = false) {
   const s = await createUserSession('owner@x.com');
   const mailbox = await addMailbox(s.workspaceId);
-  const lead = await addLead(s.workspaceId, 'jane@acme.io');
+  const lead = await addCampaignLead(s.workspaceId, 'jane@acme.io');
   const list = await db().leadList.create({ data: { workspaceId: s.workspaceId, name: 'L', members: { create: { workspaceId: s.workspaceId, leadId: lead.id } } } });
   const c = await engine.createCampaign(s.workspaceId, engine.CampaignSettingsSchema.parse({ name: 'C', sendingWindow: { days: [1, 2, 3, 4, 5, 6, 7], start: '00:00', end: '23:59', spreadNewLeads: false }, reviewMode: 'NONE', stopOnAutoReply }), { type: 'SYSTEM' });
   await engine.saveSequence(s.workspaceId, c.id, { steps: [
@@ -376,7 +376,7 @@ describe('follow-up cancellation races & mailbox resilience', () => {
   it('does not resume follow-ups when the prospect replied while the first send was uncertain', async () => {
     const s = await createUserSession('uncertain-reply@fixture.example');
     const mailbox = await addMailbox(s.workspaceId);
-    const lead = await addLead(s.workspaceId, 'jane@acme.io');
+    const lead = await addCampaignLead(s.workspaceId, 'jane@acme.io');
     const list = await db().leadList.create({ data: { workspaceId: s.workspaceId, name: 'L', members: { create: { workspaceId: s.workspaceId, leadId: lead.id } } } });
     const c = await engine.createCampaign(s.workspaceId, engine.CampaignSettingsSchema.parse({ name: 'C', sendingWindow: { days: [1, 2, 3, 4, 5, 6, 7], start: '00:00', end: '23:59', spreadNewLeads: false }, reviewMode: 'NONE' }), { type: 'SYSTEM' });
     await engine.saveSequence(s.workspaceId, c.id, { steps: [

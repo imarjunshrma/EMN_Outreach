@@ -16,7 +16,7 @@ export function useWsQuery<T>(path: string | null, opts: { refetchInterval?: num
   const ws = useWs();
   return useQuery<T>({
     queryKey: ['ws', ws, path],
-    queryFn: () => api<T>(`/w/${ws}${path}`),
+    queryFn: ({ signal }) => api<T>(`/w/${ws}${path}`, { signal }),
     enabled: path !== null && (opts.enabled ?? true),
     refetchInterval: opts.refetchInterval,
   });

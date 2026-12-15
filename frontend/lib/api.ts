@@ -15,7 +15,7 @@ function csrf(): string {
   return m ? decodeURIComponent(m[1]) : '';
 }
 
-export async function api<T = unknown>(path: string, init: { method?: string; body?: unknown; form?: FormData } = {}): Promise<T> {
+export async function api<T = unknown>(path: string, init: { method?: string; body?: unknown; form?: FormData; signal?: AbortSignal } = {}): Promise<T> {
   const method = init.method ?? (init.body !== undefined || init.form ? 'POST' : 'GET');
   const headers: Record<string, string> = {};
   if (method !== 'GET') headers['x-csrf-token'] = csrf();
@@ -24,6 +24,7 @@ export async function api<T = unknown>(path: string, init: { method?: string; bo
     method,
     headers,
     credentials: 'same-origin',
+    signal: init.signal,
     body: init.form ?? (init.body !== undefined ? JSON.stringify(init.body) : undefined),
   });
   const ct = res.headers.get('content-type') ?? '';

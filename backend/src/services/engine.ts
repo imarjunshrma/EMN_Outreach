@@ -6,17 +6,19 @@ import { z } from 'zod';
 import { randomUUID } from 'node:crypto';
 import { db, Prisma } from '../core/db.js';
 import { adapters } from '../core/container.js';
-import { randomToken, sha256 } from '../core/crypto.js';
+import { randomToken, sha256, verifyPayload } from '../core/crypto.js';
 import { AppError, BadRequest, NotFound } from '../core/errors.js';
 import { audit, notifyWorkspace, publish, WORKER_ACTOR, type Actor } from '../core/audit.js';
 import { enqueue, queue, QUEUES } from '../core/queues.js';
 import { acquireLock } from '../core/redis.js';
 import { logger } from '../core/logger.js';
 import { ProviderError } from '../../../integrations/src/http.js';
-import { OUTBOUND_HEADER, type OutgoingMessage } from '../../../integrations/src/email/types.js';
+import { buildMime } from '../../../integrations/src/email/mime.js';
+import { campaignLinks, campaignMessage, finishCampaignBody, normalizeCampaignText } from './campaign-rendering.js';
 import { renderTemplate, lintTemplate, bodyContentProblem } from '../../../shared/src/template.js';
 import { DEFAULT_WINDOW, SendingWindowSchema, computeNextStepAt, isInWindow, isIanaTimezone, isValidZone, nextWindowStart, spreadInWindow, startOfDayIn, startOfNextDayIn, type SendingWindow } from '../../../shared/src/schedule.js';
-import { addSuppression, canContact } from './compliance.js';
+import { addSuppression } from './compliance.js';
+import { canContactCampaign } from './prospect-address.js';
 import { getAuth, markNeedsReauth } from './accounts.js';
 import { readSettings, unsubscribeToken } from './workspace.js';
 import { factCheck, generateEmail, leadVars } from './intelligence.js';
@@ -437,7 +439,7 @@ export async function validateCampaign(workspaceId: string, id: string) {
       reasons.set('No matching uploaded sequence', (reasons.get('No matching uploaded sequence') ?? 0) + 1);
       continue;
     }
-    const r = await canContact(workspaceId, m.lead, { icpId: c.icpId });
+    const r = await canContactCampaign(workspaceId, m.lead, { icpId: c.icpId });
     if (c.minLeadScore !== null && (m.lead.currentScore ?? -1) < c.minLeadScore) { r.reasons.push(`score below ${c.minLeadScore}`); r.allowed = false; }
     if (r.allowed) eligible++;
     for (const reason of r.reasons) reasons.set(reason, (reasons.get(reason) ?? 0) + 1);
@@ -630,16 +632,57 @@ export async function listOutbound(workspaceId: string, q: { page: number; pageS
   return { items, total };
 }
 
+function managedOutboundBody(signature: string | null | undefined, footer: string) {
+  return { managedSignature: signature ? normalizeCampaignText(`\n\n${signature}`) : '', managedFooter: normalizeCampaignText(footer) };
+}
+
+function editableOutboundBody(body: string, managed: ReturnType<typeof managedOutboundBody>) {
+  let content = normalizeCampaignText(body);
+  while (true) {
+    const candidate = content.trimEnd();
+    const suffix = [managed.managedFooter.trimEnd(), managed.managedSignature.trimEnd()]
+      .find(value => value && candidate.endsWith(value));
+    if (!suffix) return content;
+    content = candidate.slice(0, -suffix.length);
+  }
+}
+
+async function outboundManagedParts(o: {
+  id: string; workspaceId: string; toAddress: string; bodyText: string | null;
+  managedSignature: string | null; managedFooter: string | null;
+  enrollment: { leadId: string }; emailAccount: { signatureText: string | null };
+}) {
+  if (o.managedSignature !== null && o.managedFooter !== null) {
+    return { managedSignature: o.managedSignature, managedFooter: o.managedFooter };
+  }
+  // Older prepared messages have no metadata. Recover their signed footer and the exact mailbox signature.
+  const body = normalizeCampaignText(o.bodyText ?? '');
+  const legacyFooterStart = body.lastIndexOf('\n\n--\n');
+  const legacyFooter = legacyFooterStart < 0 ? '' : body.slice(legacyFooterStart);
+  const token = legacyFooter.match(/\nIf you'd prefer not to hear from me again, unsubscribe here: https?:\/\/[^\s]+\/u\/([\w-]+\.[\w-]+)$/)?.[1];
+  const signed = token ? verifyPayload<{ w: string; e: string; l: string; o: string }>(process.env.SESSION_SECRET ?? '', token) : null;
+  if (signed?.w === o.workspaceId && signed.o === o.id && signed.e === o.toAddress && signed.l === o.enrollment.leadId) {
+    return managedOutboundBody(o.emailAccount.signatureText, legacyFooter);
+  }
+  const workspace = await db().workspace.findUniqueOrThrow({ where: { id: o.workspaceId } });
+  const unsubscribeUrl = `${process.env.APP_URL}/u/${unsubscribeToken(o.workspaceId, o.toAddress, o.enrollment.leadId, o.id)}`;
+  return managedOutboundBody(o.emailAccount.signatureText, buildFooter(workspace, unsubscribeUrl));
+}
+
 export async function getOutbound(workspaceId: string, id: string) {
-  const o = await db().outboundEmail.findFirst({ where: { id, workspaceId }, include: { enrollment: { include: { lead: true } }, campaign: { select: { id: true, name: true, requireFactCheck: true } }, step: true, variant: true, emailAccount: { select: { emailAddress: true } } } });
+  const o = await db().outboundEmail.findFirst({ where: { id, workspaceId }, include: { enrollment: { include: { lead: true } }, campaign: { select: { id: true, name: true, requireFactCheck: true } }, step: true, variant: true, emailAccount: { select: { emailAddress: true, signatureText: true } } } });
   if (!o) throw NotFound('Outbound email');
   const claimIds = queryableIds(o.usedClaimIds);
   const claims = claimIds.length ? await db().researchClaim.findMany({ where: { workspaceId, id: { in: claimIds } }, include: { evidence: { select: { url: true } } } }) : [];
-  return { ...o, claims };
+  const managed = o.status === 'AWAITING_APPROVAL' ? await outboundManagedParts(o) : null;
+  return { ...o, claims, ...(managed ? {
+    editableBodyText: editableOutboundBody(o.bodyText ?? '', managed),
+    managedBodyText: managed.managedSignature + managed.managedFooter,
+  } : {}) };
 }
 
 export async function reviewOutbound(workspaceId: string, id: string, input: { decision: 'approve' | 'reject'; subject?: string; bodyText?: string; reason?: string }, actor: Actor) {
-  const o = await db().outboundEmail.findFirst({ where: { id, workspaceId }, include: { campaign: true, enrollment: true } });
+  const o = await db().outboundEmail.findFirst({ where: { id, workspaceId }, include: { campaign: true, enrollment: true, emailAccount: { select: { signatureText: true } } } });
   if (!o) throw NotFound('Outbound email');
   if (input.decision === 'approve' && o.campaign.status === 'PREPARING') throw new AppError('CAMPAIGN_STATE', 'Campaign email sending is off', 409);
   if (o.status !== 'AWAITING_APPROVAL') throw new AppError('CONFLICT', `This email is ${o.status}`, 409);
@@ -653,17 +696,20 @@ export async function reviewOutbound(workspaceId: string, id: string, input: { d
   }
   const factCheckStatus = o.factCheckStatus;
   const factCheckReport = o.factCheckReport;
-  const edited = (input.bodyText !== undefined && input.bodyText !== o.bodyText) || (input.subject !== undefined && input.subject !== o.subject);
+  const managed = await outboundManagedParts(o);
+  const originalContent = editableOutboundBody(o.bodyText, managed);
+  const content = input.bodyText === undefined ? originalContent : editableOutboundBody(input.bodyText, managed);
+  const edited = content !== originalContent || (input.subject !== undefined && input.subject !== o.subject);
   const subject = input.subject ?? o.subject;
-  const bodyText = input.bodyText ?? o.bodyText;
+  const bodyText = content + managed.managedSignature + managed.managedFooter;
   if (/\{\{[^}]+\}\}/.test(`${subject}\n${bodyText}`)) throw BadRequest('UNRESOLVED_VARIABLES', 'Email still contains {{variables}}');
   if (edited && o.campaign.emailSequenceUploadId) throw BadRequest('VALIDATION_FAILED', 'Upload a new sheet to change imported content.');
   if (edited && o.aiGenerated) throw new AppError('QUALITY_CHECK_FAILED', 'Edit AI-generated content in the campaign personalization editor so evidence, fact-check and quality gates run again.', 409);
   if (factCheckStatus === 'FAILED') {
-    await db().outboundEmail.update({ where: { id }, data: { subject, bodyText, factCheckStatus, factCheckReport: factCheckReport as Prisma.InputJsonValue } });
+    await db().outboundEmail.update({ where: { id }, data: { subject, bodyText, ...managed, factCheckStatus, factCheckReport: factCheckReport as Prisma.InputJsonValue } });
     throw new AppError('FACT_CHECK_FAILED', 'The email contains statements the fact-checker could not verify. Edit them out before approving.', 400, factCheckReport);
   }
-  await db().outboundEmail.update({ where: { id }, data: { subject, bodyText, status: 'QUEUED', approvalStatus: 'APPROVED', approvedById: actor.userId ?? null, approvedAt: new Date(), factCheckStatus, factCheckReport: (factCheckReport ?? undefined) as Prisma.InputJsonValue | undefined } });
+  await db().outboundEmail.update({ where: { id }, data: { subject, bodyText, ...managed, status: 'QUEUED', approvalStatus: 'APPROVED', approvedById: actor.userId ?? null, approvedAt: new Date(), factCheckStatus, factCheckReport: (factCheckReport ?? undefined) as Prisma.InputJsonValue | undefined } });
   await enqueue(QUEUES.send, 'outbound.send', { workspaceId, outboundId: id }, { jobId: `send-${id}-${Date.now()}`, attempts: 5 });
   await audit(workspaceId, actor, 'outbound.approved', { type: 'outbound', id }, { edited });
   return { status: 'QUEUED' };
@@ -970,7 +1016,7 @@ async function enrollNew(c: FullCampaign, now: Date, uploadedIds?: string[], res
         exclude(`score below ${c.minLeadScore}`);
         continue;
       }
-      const ok = await canContact(c.workspaceId, lead, { icpId: c.icpId });
+      const ok = await canContactCampaign(c.workspaceId, lead, { icpId: c.icpId });
       if (!ok.allowed) {
         for (const reason of ok.reasons) exclude(reason);
         // Queue verification only for potentially eligible addresses. The mail is held from
@@ -1042,7 +1088,7 @@ async function advanceDue(c: FullCampaign, now: Date) {
       completed++;
       continue;
     }
-    const eligibility = await canContact(c.workspaceId, e.lead, { icpId: c.icpId });
+    const eligibility = await canContactCampaign(c.workspaceId, e.lead, { icpId: c.icpId });
     if (!eligibility.allowed) {
       await db().sequenceEnrollment.updateMany({
         where: { id: e.id, status: 'ACTIVE', nextActionAt: e.nextActionAt },
@@ -1125,6 +1171,7 @@ export async function prepareOutbound(workspaceId: string, outboundId: string) {
   const settings = readSettings(ws.settings);
   const lead = o.enrollment.lead;
   const unsubscribeUrl = `${process.env.APP_URL}/u/${unsubscribeToken(workspaceId, lead.emailNormalized, lead.id, o.id)}`;
+  const managed = managedOutboundBody(o.emailAccount.signatureText, buildFooter(ws, unsubscribeUrl));
   // Guarded writes: a reply, unsubscribe or manual stop may cancel this email while content is being prepared.
   const fail = async (msg: string) => {
     const changed = await db().$transaction(async tx => {
@@ -1142,7 +1189,8 @@ export async function prepareOutbound(workspaceId: string, outboundId: string) {
     const needsReview = o.campaign.reviewMode === 'ALL';
     const updated = await db().outboundEmail.updateMany({ where: { id: o.id, status: 'PENDING' }, data: {
       subject: message.subject,
-      bodyText: message.body + buildFooter(ws, unsubscribeUrl),
+      bodyText: normalizeCampaignText(message.body) + managed.managedSignature + managed.managedFooter,
+      ...managed,
       status: needsReview ? 'AWAITING_APPROVAL' : 'QUEUED', approvalStatus: needsReview ? 'PENDING' : 'NOT_REQUIRED',
     } });
     if (!updated.count) return { skipped: true };
@@ -1230,9 +1278,7 @@ export async function prepareOutbound(workspaceId: string, outboundId: string) {
     const first = previous[0].subject ?? '';
     finalSubject = finalSubject || (first.toLowerCase().startsWith('re:') ? first : `Re: ${first}`);
   }
-  let bodyText = b.text.trim();
-  if (o.emailAccount.signatureText) bodyText += `\n\n${o.emailAccount.signatureText}`;
-  bodyText += buildFooter(ws, unsubscribeUrl);
+  const bodyText = normalizeCampaignText(b.text.trim()) + managed.managedSignature + managed.managedFooter;
 
   let factCheckStatus: 'NOT_REQUIRED' | 'PASSED' | 'FAILED' = 'NOT_REQUIRED';
   let factCheckReport: unknown = null;
@@ -1250,7 +1296,7 @@ export async function prepareOutbound(workspaceId: string, outboundId: string) {
   const prepared = await db().outboundEmail.updateMany({
     where: { id: o.id, workspaceId, status: 'PENDING' },
     data: {
-      subject: finalSubject, bodyText, usedClaimIds, aiGenerated, factCheckStatus, factCheckReport: factCheckReport as Prisma.InputJsonValue ?? Prisma.JsonNull,
+      subject: finalSubject, bodyText, ...managed, usedClaimIds, aiGenerated, factCheckStatus, factCheckReport: factCheckReport as Prisma.InputJsonValue ?? Prisma.JsonNull,
       status: needsReview ? 'AWAITING_APPROVAL' : 'QUEUED', approvalStatus: needsReview ? 'PENDING' : 'NOT_REQUIRED',
     },
   });
@@ -1267,23 +1313,14 @@ export async function prepareOutbound(workspaceId: string, outboundId: string) {
 // Send: gates → atomic claim → reconcile → provider send → finalize (idempotent)
 // =====================================================================================
 
-function textToHtml(text: string) {
-  const esc = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  return `<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.5">${esc.replace(/\n/g, '<br>')}</div>`;
-}
-
-async function applyTracking(workspaceId: string, outboundId: string, text: string, opts: { opens: boolean; clicks: boolean }, base: string) {
-  let html = textToHtml(text);
-  if (opts.clicks) {
-    const urls = [...new Set(text.match(/https?:\/\/[^\s<>"')]+/g) ?? [])].filter((u) => !u.includes('/u/'));
-    for (const url of urls) {
-      const token = randomToken(12);
-      await db().trackedLink.create({ data: { workspaceId, outboundEmailId: outboundId, url, token } });
-      html = html.split(url.replace(/&/g, '&amp;')).join(`<a href="${base}/t/c/${token}">${url.replace(/&/g, '&amp;')}</a>`);
-    }
+async function trackingRedirects(workspaceId: string, outboundId: string, text: string, base: string) {
+  const redirects = new Map<string, string>();
+  for (const url of campaignLinks(text).filter(value => !value.includes('/u/') && URL.canParse(value))) {
+    const existing = await db().trackedLink.findFirst({ where: { workspaceId, outboundEmailId: outboundId, url }, select: { token: true } });
+    const token = existing?.token ?? (await db().trackedLink.create({ data: { workspaceId, outboundEmailId: outboundId, url, token: randomToken(12) } })).token;
+    redirects.set(url, `${base}/t/c/${token}`);
   }
-  if (opts.opens) html += `<img src="${base}/t/o/${outboundId}.gif" width="1" height="1" alt="" style="display:none">`;
-  return html;
+  return redirects;
 }
 
 /** Counts accepted sends plus in-flight reservations so concurrent workers cannot overshoot a cap. */
@@ -1452,7 +1489,7 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
   if (o.campaign.emailSequenceUploadId && !(await uploadedMessages(workspaceId, o.campaign.emailSequenceUploadId, lead.id, o.toAddress))[o.step.order - 1]) {
     return cancel('Uploaded recipient or step no longer matches', 'STOPPED_INELIGIBLE');
   }
-  const eligibility = await canContact(workspaceId, lead, { icpId: o.campaign.icpId });
+  const eligibility = await canContactCampaign(workspaceId, lead, { icpId: o.campaign.icpId });
   if (eligibility.retryAt) return defer(eligibility.retryAt, eligibility.reasons.join('; '));
   if (!eligibility.allowed) return cancel(`not eligible: ${eligibility.reasons.join('; ')}`, 'STOPPED_INELIGIBLE');
   const replied = await db().emailEvent.count({ where: { enrollmentId: o.enrollmentId, type: 'REPLIED' } });
@@ -1539,35 +1576,24 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
   } finally {
     await releaseQuotaLock();
   }
-  // ---- Build message (threading + compliance headers)
-  const previous = await db().outboundEmail.findMany({ where: { enrollmentId: o.enrollmentId, status: 'SENT' }, orderBy: { sentAt: 'asc' } });
-  const inThread = o.step.threadMode === 'REPLY_IN_THREAD' && previous.length > 0;
-  const lastPrev = previous[previous.length - 1];
-  const settings = readSettings(ws.settings);
-  const unsubToken = unsubscribeToken(workspaceId, lead.emailNormalized, lead.id, o.id);
-  const unsubscribeHttp = `${process.env.APP_URL}/api/v1/public/unsubscribe/${unsubToken}`;
-  const html = settings.trackingEnabled && (o.campaign.trackOpens || o.campaign.trackClicks) ? await applyTracking(workspaceId, o.id, o.bodyText ?? '', { opens: o.campaign.trackOpens, clicks: o.campaign.trackClicks }, settings.trackingBaseUrl ?? `${process.env.APP_URL}/api/v1/public`) : undefined;
-  const msg: OutgoingMessage = {
-    from: { address: o.emailAccount.emailAddress, name: o.emailAccount.displayName ?? undefined },
-    to: o.toAddress,
-    replyTo: o.emailAccount.replyTo ?? undefined,
-    subject: o.subject ?? '',
-    text: o.bodyText ?? '',
-    html,
-    messageId: o.internetMessageId,
-    inReplyTo: inThread ? lastPrev.internetMessageId : undefined,
-    references: inThread ? previous.map((p) => p.internetMessageId) : undefined,
-    threadId: inThread ? lastPrev.providerThreadId ?? undefined : undefined,
-    headers: {
-      [OUTBOUND_HEADER]: o.id,
-      'List-Unsubscribe': `<${unsubscribeHttp}>, <mailto:${o.emailAccount.emailAddress}?subject=unsubscribe>`,
-      'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
-    },
-  };
-
   let submissionStarted = false;
   let accepted = false;
   try {
+    // ---- Build message (threading + compliance headers)
+    const previous = await db().outboundEmail.findMany({ where: { enrollmentId: o.enrollmentId, status: 'SENT' }, orderBy: { sentAt: 'asc' } });
+    const inThread = o.step.threadMode === 'REPLY_IN_THREAD' && previous.length > 0;
+    const settings = readSettings(ws.settings);
+    const unsubToken = unsubscribeToken(workspaceId, lead.emailNormalized, lead.id, o.id);
+    const unsubscribeHttp = `${process.env.APP_URL}/api/v1/public/unsubscribe/${unsubToken}`;
+    const trackingBase = settings.trackingBaseUrl ?? `${process.env.APP_URL}/api/v1/public`;
+    const redirects = settings.trackingEnabled && o.campaign.trackClicks
+      ? await trackingRedirects(workspaceId, o.id, o.bodyText ?? '', trackingBase) : undefined;
+    const msg = campaignMessage({
+      mailbox: o.emailAccount, to: o.toAddress, subject: o.subject ?? '', text: o.bodyText ?? '',
+      messageId: o.internetMessageId, outboundId: o.id, unsubscribeUrl: unsubscribeHttp,
+      thread: inThread ? previous : undefined, redirects,
+      pixel: settings.trackingEnabled && o.campaign.trackOpens ? `${trackingBase}/t/o/${o.id}.gif` : undefined,
+    });
     const auth = await getAuth(o.emailAccountId);
     const current = await db().outboundEmail.findFirst({
       where: { id: o.id, workspaceId, status: 'SENDING', campaign: { status: 'RUNNING' }, enrollment: { status: 'ACTIVE' } },
@@ -1575,8 +1601,8 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
     });
     const recipient = current?.enrollment.lead;
     const finalEligibility = current && recipient?.emailNormalized === o.toAddress
-      ? await canContact(workspaceId, recipient, { icpId: current.campaign.icpId })
-      : { allowed: false, reasons: ['campaign, enrollment or recipient changed before submission'] };
+      ? await canContactCampaign(workspaceId, recipient, { icpId: current.campaign.icpId })
+      : { allowed: false, reasons: ['campaign, enrollment or recipient changed before submission'], identity: undefined };
     if (!finalEligibility.allowed) {
       const reason = finalEligibility.reasons.join('; ');
       await db().outboundEmail.updateMany({
@@ -1604,7 +1630,8 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
       } });
       return { outcome: 'deferred', detail: mailboxReason };
     }
-    // Read recipient and suppression state in the same database statement as the final send authorization.
+    const identity = finalEligibility.identity;
+    // Read recipient, identity and suppression state in the same database statement as the final send authorization.
     const authorized = await db().$executeRaw`
       UPDATE "OutboundEmail" AS outbound SET "sendStartedAt" = ${now}
       FROM "SequenceEnrollment" AS enrollment, "Campaign" AS campaign, "Lead" AS lead
@@ -1629,6 +1656,23 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
         AND lead."emailVerificationStatus"::text = ${recipient?.emailVerificationStatus ?? ''}
         AND lead."emailVerifiedAt" IS NOT DISTINCT FROM ${recipient?.emailVerifiedAt ?? null}::timestamptz
         AND lead."status"::text = ${recipient?.status ?? ''}
+        AND lead."updatedAt" = ${identity?.leadUpdatedAt ?? null}::timestamptz
+        AND (lead."companyId" IS NULL OR EXISTS (
+          SELECT 1 FROM "Company" AS company WHERE company."id" = lead."companyId"
+            AND company."workspaceId" = outbound."workspaceId"
+            AND company."updatedAt" = ${identity?.companyUpdatedAt ?? null}::timestamptz
+        ))
+        AND EXISTS (
+          SELECT 1 FROM "ProspectAddressAssessment" AS assessment
+          WHERE assessment."id" = (
+            SELECT latest."id" FROM "ProspectAddressAssessment" AS latest
+            WHERE latest."workspaceId" = outbound."workspaceId" AND latest."leadId" = lead."id"
+              AND latest."email" = outbound."toAddress"
+            ORDER BY latest."checkedAt" DESC, latest."id" DESC LIMIT 1
+          )
+          AND assessment."id" = ${identity?.assessmentId ?? null}::uuid
+          AND assessment."status" = 'VERIFIED' AND assessment."expiresAt" > clock_timestamp()
+        )
         AND NOT EXISTS (
           SELECT 1 FROM "SuppressionEntry" AS suppression
           WHERE suppression."workspaceId" = outbound."workspaceId"
@@ -1638,6 +1682,15 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
         AND NOT EXISTS (SELECT 1 FROM "GlobalEmailSuppression" WHERE "email" = outbound."toAddress")
     `;
     if (!authorized) {
+      const recheck = recipient && current ? await canContactCampaign(workspaceId, recipient, { icpId: current.campaign.icpId }) : null;
+      if (recheck?.retryAt && recheck.reasons.some(reason => reason.startsWith('Prospect identity needs review:'))) {
+        const reason = recheck.reasons.join('; ');
+        await db().outboundEmail.updateMany({
+          where: { id: o.id, workspaceId, status: 'SENDING', enrollment: { is: { status: 'ACTIVE' } } },
+          data: { status: 'QUEUED', sendStartedAt: null, scheduledFor: recheck.retryAt, lastError: reason },
+        });
+        return { outcome: 'deferred', detail: reason };
+      }
       const reason = 'recipient eligibility changed before submission';
       await db().outboundEmail.updateMany({
         where: { id: o.id, workspaceId, status: 'SENDING' },
@@ -1796,7 +1849,7 @@ export async function enrollLeadManually(workspaceId: string, campaignId: string
   if (c.emailSequenceUploadId && !(await uploadedMessages(workspaceId, c.emailSequenceUploadId, lead.id, lead.emailNormalized)).length) {
     throw BadRequest('VALIDATION_FAILED', 'Lead has no matching uploaded sequence.');
   }
-  const ok = await canContact(workspaceId, lead, { icpId: c.icpId });
+  const ok = await canContactCampaign(workspaceId, lead, { icpId: c.icpId });
   if (!ok.allowed) throw new AppError('NOT_ELIGIBLE', `Lead not eligible: ${ok.reasons.join('; ')}`, 400);
   const accounts = await eligibleCampaignMailboxes(c);
   if (!accounts.length) throw new AppError('CAMPAIGN_INVALID', 'No connected mailbox on this campaign', 400);
@@ -1876,7 +1929,7 @@ export async function duplicateCampaign(workspaceId: string, id: string, name: s
 }
 
 /** Render exactly what one lead would receive for a step (template + approved/draft personalization + footer). No AI call. */
-export async function previewForLead(workspaceId: string, id: string, leadId: string, stepOrder: number) {
+export async function previewForLead(workspaceId: string, id: string, leadId: string, stepOrder: number, emailAccountId?: string) {
   const c = await getCampaign(workspaceId, id);
   const step = c.sequence?.steps.find((s) => s.order === stepOrder);
   if (!step) throw NotFound('Sequence step');
@@ -1884,12 +1937,17 @@ export async function previewForLead(workspaceId: string, id: string, leadId: st
   if (!lead) throw NotFound('Lead');
   const ws = await db().workspace.findUniqueOrThrow({ where: { id: workspaceId } });
   const settings = readSettings(ws.settings);
-  const variant = pickVariant(step.variants, variantSeedFor(c.id, lead.id));
-  const account = c.accounts[0]?.emailAccount ? await db().emailAccount.findUnique({ where: { id: c.accounts[0].emailAccountId } }) : null;
+  const enrollment = await db().sequenceEnrollment.findUnique({
+    where: { campaignId_leadId: { campaignId: c.id, leadId: lead.id } }, select: { variantSeed: true },
+  });
+  const variant = pickVariant(step.variants, enrollment?.variantSeed ?? variantSeedFor(c.id, lead.id));
+  const account = emailAccountId || c.accounts[0]?.emailAccountId
+    ? await db().emailAccount.findFirst({ where: { workspaceId, id: emailAccountId ?? c.accounts[0].emailAccountId } }) : null;
+  const unsubscribeUrl = `${process.env.APP_URL}/u/preview`;
   if (c.emailSequenceUploadId) {
     const message = (await uploadedMessages(workspaceId, c.emailSequenceUploadId, lead.id, lead.emailNormalized))[stepOrder - 1];
     if (!message) throw NotFound('Uploaded email step');
-    return { ...message, stepOrder, variant: 'Uploaded', missingVariables: [], personalizationStatus: null, notes: [], contentProblem: null };
+    return { ...message, body: emailAccountId ? finishCampaignBody(message.body, account?.signatureText, buildFooter(ws, unsubscribeUrl)) : message.body, stepOrder, variant: 'Uploaded', missingVariables: [], personalizationStatus: null, notes: [], contentProblem: null };
   }
   const p = step.personalizationMode !== 'TEMPLATE_ONLY' ? await db().leadPersonalization.findUnique({ where: { campaignId_leadId_stepId: { campaignId: c.id, leadId, stepId: step.id } } }) : null;
   let subject = variant.subject; let body = variant.body; let aiFirstLine = '';
@@ -1901,21 +1959,82 @@ export async function previewForLead(workspaceId: string, id: string, leadId: st
       notes.push(`Personalized content: ${p.status}${p.manuallyEdited ? ' (manually edited)' : ''}, revision ${p.revision}`);
     } else notes.push(`No personalized content yet (${p?.status ?? 'not generated'}); showing the template.`);
   }
-  const unsubscribeUrl = `${process.env.APP_URL}/u/preview`;
   const vars = leadVars(lead, { sender: { name: account?.displayName ?? ws.senderLegalName ?? ws.name, email: account?.emailAddress ?? '' }, aiFirstLine, bookingLink: settings.bookingLink ?? '', unsubscribeUrl });
   const s = renderTemplate(subject, vars); const b = renderTemplate(body, vars);
-  let text = b.text.trim();
-  if (account?.signatureText) text += `\n\n${account.signatureText}`;
-  text += buildFooter(ws, unsubscribeUrl);
-  return { stepOrder, variant: variant.label, subject: s.text, body: text, missingVariables: [...new Set([...s.missing, ...b.missing])], personalizationStatus: p?.status ?? null, notes, contentProblem: bodyContentProblem(b.text) };
+  const text = finishCampaignBody(b.text.trim(), account?.signatureText, buildFooter(ws, unsubscribeUrl));
+  return { stepOrder, variant: variant.label, subject: s.text.trim(), body: text, missingVariables: [...new Set([...s.missing, ...b.missing])], personalizationStatus: p?.status ?? null, notes, contentProblem: bodyContentProblem(b.text) };
 }
 
-export const TestEmailSchema = z.object({ leadId: z.string().uuid(), stepOrder: z.number().int().min(1).max(10), to: z.string().email(), emailAccountId: z.string().uuid().optional() });
+const INSPECTION_UNSUBSCRIBE = 'https://example.invalid/outvexa-unsubscribe';
+export const EmailInspectionSchema = z.object({
+  leadId: z.string().uuid(), stepOrder: z.coerce.number().int().min(1).max(10), emailAccountId: z.string().uuid().optional(),
+});
 
-/**
- * Send one rendered step to a workspace member's own address. Never to prospects, never counted as a
- * campaign send, no tracking. Restricting the recipient to members stops "test" from becoming a bypass.
- */
+async function inspectionMessage(workspaceId: string, id: string, input: z.infer<typeof EmailInspectionSchema>, testTo?: string) {
+  const campaign = await getCampaign(workspaceId, id);
+  const step = campaign.sequence?.steps.find(item => item.order === input.stepOrder);
+  if (!step) throw NotFound('Sequence step');
+  const lead = await db().lead.findFirstOrThrow({ where: { workspaceId, id: input.leadId }, select: { emailNormalized: true } });
+  const enrollment = await db().sequenceEnrollment.findFirst({ where: { workspaceId, campaignId: id, leadId: input.leadId } });
+  const enrolledMailbox = campaign.accounts.find(item => item.emailAccountId === enrollment?.emailAccountId);
+  const defaultMailbox = enrolledMailbox && (!testTo || enrolledMailbox.emailAccount.status === 'CONNECTED')
+    ? enrolledMailbox : campaign.accounts.find(item => item.emailAccount.status === 'CONNECTED');
+  const accountId = input.emailAccountId ?? defaultMailbox?.emailAccountId;
+  const account = campaign.accounts.some(item => item.emailAccountId === accountId)
+    ? await db().emailAccount.findFirst({ where: { workspaceId, id: accountId } }) : null;
+  if (!account || (testTo && account.status !== 'CONNECTED')) throw BadRequest('ACCOUNT_NOT_CONNECTED', 'Select a campaign mailbox.');
+  const prepared = enrollment ? await db().outboundEmail.findFirst({
+    where: { workspaceId, campaignId: id, enrollmentId: enrollment.id, stepId: step.id, emailAccountId: account.id,
+      toAddress: lead.emailNormalized, bodyText: { not: null } }, orderBy: { createdAt: 'desc' },
+  }) : null;
+  const preview = prepared ? null : await previewForLead(workspaceId, id, input.leadId, input.stepOrder, account.id);
+  if (testTo && preview?.missingVariables.length) throw BadRequest('UNRESOLVED_VARIABLES', `Missing variables: ${preview.missingVariables.join(', ')}`);
+  if (testTo && preview?.contentProblem) throw BadRequest('EMPTY_EMAIL', preview.contentProblem);
+  let body = prepared?.bodyText ?? preview?.body ?? '';
+  for (const link of campaignLinks(body)) {
+    if (!URL.canParse(link)) continue;
+    const { pathname } = new URL(link);
+    if (/\/(?:u|api\/v1\/public\/unsubscribe)\/(?:preview|[\w-]+\.[\w-]+)\/?$/.test(pathname)) {
+      body = body.split(link).join(INSPECTION_UNSUBSCRIBE);
+    } else if (/\/t\/(?:c|o)\/[\w.-]+\/?$/.test(pathname)) {
+      body = body.split(link).join('https://example.invalid/outvexa-tracking');
+    }
+  }
+  const settings = readSettings((await db().workspace.findUniqueOrThrow({ where: { id: workspaceId }, select: { settings: true } })).settings);
+  const previous = enrollment && step.threadMode === 'REPLY_IN_THREAD' ? await db().outboundEmail.findMany({
+    where: { workspaceId, enrollmentId: enrollment.id, status: 'SENT', step: { order: { lt: input.stepOrder } } },
+    orderBy: { sentAt: 'asc' },
+  }) : [];
+  let subject = prepared?.subject ?? preview?.subject ?? '';
+  if (!prepared && !subject && previous.length) {
+    const first = previous[0].subject ?? '';
+    subject = first.toLowerCase().startsWith('re:') ? first : `Re: ${first}`;
+  }
+  const base = 'https://example.invalid/outvexa-tracking';
+  const redirects = settings.trackingEnabled && campaign.trackClicks
+    ? new Map(campaignLinks(body).filter(url => url !== INSPECTION_UNSUBSCRIBE).map((url, index) => [url, `${base}/click/${index + 1}`])) : undefined;
+  const message = campaignMessage({
+    mailbox: account, to: testTo ?? lead.emailNormalized, text: body, subject: testTo ? `[TEST] ${subject}` : subject,
+    messageId: testTo ? `<test-${randomUUID()}@${account.emailAddress.split('@')[1]}>`
+      : prepared?.internetMessageId ?? '<outvexa-preview@example.invalid>',
+    outboundId: testTo ? undefined : prepared?.id, unsubscribeUrl: INSPECTION_UNSUBSCRIBE, inertUnsubscribe: true, redirects,
+    pixel: !testTo && settings.trackingEnabled && campaign.trackOpens ? `${base}/open.gif` : undefined,
+    thread: testTo ? undefined : previous, test: !!testTo,
+  });
+  return { campaign, account, message, prepared: !!prepared, missingVariables: preview?.missingVariables ?? [] };
+}
+
+export async function inspectCampaignEmail(workspaceId: string, id: string, input: z.infer<typeof EmailInspectionSchema>) {
+  const { message, prepared, missingVariables } = await inspectionMessage(workspaceId, id, input);
+  return {
+    prepared, missingVariables, subject: message.subject, from: message.from, to: message.to,
+    replyTo: message.replyTo ?? null, text: message.text, html: message.html,
+    mime: (await buildMime(message)).toString('utf8'),
+  };
+}
+
+export const TestEmailSchema = EmailInspectionSchema.extend({ to: z.string().email() });
+
 /** Operational view of one campaign: the latest scheduler evaluation, pipeline counts and mailbox sync health. */
 export async function campaignDiagnostics(workspaceId: string, id: string, now = new Date()) {
   const c = await db().campaign.findFirst({
@@ -1965,23 +2084,21 @@ export async function sendTestEmail(workspaceId: string, id: string, input: z.in
   blockBrowserE2eDelivery('campaign.test-send');
   const c = await getCampaign(workspaceId, id);
   await assertManualCampaignDelivery(workspaceId, c);
-  const to = input.to.toLowerCase();
-  const member = await db().workspaceMember.findFirst({ where: { workspaceId, user: { email: to } } });
-  if (!member) throw new AppError('FORBIDDEN', 'Test emails can only be sent to the email address of a member of this workspace', 403);
-  const accountId = input.emailAccountId ?? c.accounts.find((a) => a.emailAccount.status === 'CONNECTED')?.emailAccountId;
-  const account = accountId ? await db().emailAccount.findFirst({ where: { id: accountId, workspaceId, status: 'CONNECTED' } }) : null;
-  if (!account) throw new AppError('ACCOUNT_NOT_CONNECTED', 'Select a connected mailbox for the test', 400);
-  const pv = await previewForLead(workspaceId, id, input.leadId, input.stepOrder);
-  if (pv.missingVariables.length) throw BadRequest('UNRESOLVED_VARIABLES', `Missing variables for this lead: ${pv.missingVariables.join(', ')}`);
-  if (pv.contentProblem) throw BadRequest('EMPTY_EMAIL', `${pv.contentProblem}. Write the email first.`);
-  const messageId = `<test-${randomUUID()}@${account.emailAddress.split('@')[1]}>`;
-  await adapters().email[account.provider].send(await getAuth(account.id), {
-    from: { address: account.emailAddress, name: account.displayName ?? undefined }, to,
-    subject: `[TEST] ${pv.subject || '(no subject — reply step)'}`, text: `${pv.body}${c.emailSequenceUploadId ? buildFooter(await db().workspace.findUniqueOrThrow({ where: { id: workspaceId } }), `${process.env.APP_URL}/u/preview`) : ''}\n\n[Test email from Outvexa — campaign "${c.name}", step ${input.stepOrder}, variant ${pv.variant}. Not sent to the prospect.]`,
-    messageId, headers: { 'X-EMN-Test': '1' },
+  const to = input.to.trim().toLowerCase();
+  const ws = await db().workspace.findUniqueOrThrow({ where: { id: workspaceId }, select: { settings: true } });
+  if (readSettings(ws.settings).campaignTestInbox !== to) {
+    throw new AppError('FORBIDDEN', 'Use the designated campaign test inbox in workspace settings.', 403);
+  }
+  const { account, message } = await inspectionMessage(workspaceId, id, input, to);
+  const auth = await getAuth(account.id);
+  const prospect = await db().lead.findFirst({
+    where: { workspaceId, OR: [{ emailNormalized: to }, { email: { equals: to, mode: 'insensitive' } }, { secondaryEmail: { equals: to, mode: 'insensitive' } }] },
+    select: { id: true },
   });
+  if (prospect) throw new AppError('FORBIDDEN', 'A prospect address cannot receive a campaign test.', 403);
+  await adapters().email[account.provider].send(auth, message);
   await audit(workspaceId, actor, 'campaign.test_email_sent', { type: 'campaign', id }, { to, leadId: input.leadId, stepOrder: input.stepOrder, mailbox: account.emailAddress });
-  return { sent: true, to, subject: `[TEST] ${pv.subject}` };
+  return { sent: true, to, subject: message.subject };
 }
 
 /** Remember the latest Sent-folder copy failure on the mailbox (connection settings, never shown with secrets). */

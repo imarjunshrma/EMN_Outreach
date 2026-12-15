@@ -2,7 +2,8 @@ import { z } from 'zod';
 import multer from 'multer';
 import type { Request, Response } from 'express';
 import { route, Paging, paged } from '../http/router.js';
-import { BadRequest } from '../core/errors.js';
+import { BadRequest, NotFound } from '../core/errors.js';
+import { prospectAddressStatus } from '../services/prospect-address.js';
 import * as leads from '../services/leads.js';
 import * as intel from '../services/intelligence.js';
 import * as compliance from '../services/compliance.js';
@@ -31,6 +32,14 @@ route({ method: 'patch', path: '/w/:workspaceId/leads/:id', tag: 'Leads', summar
 route({ method: 'delete', path: '/w/:workspaceId/leads/:id', tag: 'Leads', summary: 'Delete a lead', auth: 'workspace', role: 'MANAGER', handler: async (c) => ({ deleted: await leads.deleteLeads(c.workspaceId, [c.params.id], c.actor) }) });
 route({ method: 'post', path: '/w/:workspaceId/leads/:id/notes', tag: 'CRM', summary: 'Add a note to a lead', auth: 'workspace', role: 'MEMBER', body: z.object({ body: z.string().min(1).max(10000) }), handler: (c) => leads.addNote(c.workspaceId, { leadId: c.params.id }, c.body.body, c.actor) });
 route({ method: 'delete', path: '/w/:workspaceId/notes/:id', tag: 'CRM', summary: 'Delete a note', auth: 'workspace', role: 'MEMBER', handler: async (c) => { await leads.deleteNote(c.workspaceId, c.params.id); return { ok: true }; } });
+route({ method: 'get', path: '/w/:workspaceId/leads/:id/address-identity', tag: 'Leads', summary: 'Current exact-address identity assessment', auth: 'workspace', role: 'VIEWER', handler: async c => {
+  const result = await prospectAddressStatus(c.workspaceId, c.params.id);
+  if (!result) throw NotFound('Lead');
+  const assessment = result.assessment;
+  return assessment ? { email: assessment.email, status: assessment.status, confidence: assessment.confidence, reason: assessment.reason,
+    evidence: assessment.evidence, checkedAt: assessment.checkedAt, expiresAt: assessment.expiresAt }
+    : { email: result.lead.emailNormalized, status: 'NEEDS_REVIEW', confidence: 0, reason: 'No current address-ownership assessment.', evidence: [], checkedAt: null, expiresAt: null };
+} });
 route({ method: 'post', path: '/w/:workspaceId/leads/:id/verify', tag: 'Leads', summary: 'Verify the lead email now (uses configured verifier)', auth: 'workspace', role: 'MEMBER', status: 200, handler: (c) => intel.verifyLead(c.workspaceId, c.params.id) });
 route({ method: 'post', path: '/w/:workspaceId/leads/:id/research', tag: 'Research', summary: 'Queue research for a lead', auth: 'workspace', role: 'MEMBER', status: 202, body: z.object({ thenScore: z.boolean().default(false), refresh: z.boolean().default(false), retryMissing: z.boolean().default(false), retryReportId: z.uuid().optional(), campaignId: z.uuid().optional() }), handler: (c) => intel.queueResearch(c.workspaceId, { leadId: c.params.id, campaignId: c.body.campaignId }, c.body) });
 route({ method: 'post', path: '/w/:workspaceId/leads/:id/score', tag: 'Qualification', summary: 'Score a lead against an ICP now', auth: 'workspace', role: 'MEMBER', status: 200, body: z.object({ icpId: z.string().uuid().nullable().optional() }), handler: (c) => intel.scoreLead(c.workspaceId, c.params.id, c.body.icpId) });

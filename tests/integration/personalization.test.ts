@@ -11,7 +11,7 @@ import { indexMemoryItems, resetMemoryFetchForTests, searchMemory, setMemoryFetc
 import * as business from '../../backend/src/services/business-knowledge.js';
 import * as pz from '../../backend/src/services/personalization.js';
 import * as externalPz from '../../backend/src/services/external-personalization.js';
-import { resetDb, installFakes, createUserSession, addMailbox, addLead, addAiProvider, MONDAY_10_UTC, type Session } from '../helpers/harness.js';
+import { resetDb, installFakes, createUserSession, addMailbox, addCampaignLead, addAiProvider, MONDAY_10_UTC, type Session } from '../helpers/harness.js';
 import type { FakeAi } from '../helpers/fakes.js';
 import type { StructuredRequest } from '../../integrations/src/ai/types.js';
 
@@ -80,7 +80,7 @@ async function setup(s: Session, opts: { leads?: Array<{ email: string; facts: s
   for (const l of opts.leads ?? [{ email: 'asha@studio-a.com', facts: ['Studio A launched a weekly podcast on hiring designers.'] }]) {
     const domain = l.email.split('@')[1];
     const company = await db().company.create({ data: { workspaceId: s.workspaceId, name: domain.split('.')[0], domain } });
-    const lead = await addLead(s.workspaceId, l.email, { companyId: company.id, firstName: l.email.split('@')[0], lastName: 'Fixture', timezone: 'UTC', title: 'Founder' });
+    const lead = await addCampaignLead(s.workspaceId, l.email, { companyId: company.id, firstName: l.email.split('@')[0], lastName: 'Fixture', timezone: 'UTC', title: 'Founder' });
     await db().leadListMember.create({ data: { workspaceId: s.workspaceId, listId: list.id, leadId: lead.id } });
     if (l.facts.length) {
       const identity = `${lead.firstName} ${lead.lastName} is founder of ${company.name}.`;
@@ -445,7 +445,7 @@ describe('AI personalization engine', () => {
 });
 
 describe('prompt builder, preview, versions and test email', () => {
-  it('renders conditionals, previews a lead, clones, versions and restricts test emails to members', async () => {
+  it('renders conditionals, previews a lead, clones, versions and restricts test emails to the designated inbox', async () => {
     const s = await createUserSession('owner@x.com');
     ai.on('PERSONALIZATION', honestWriter()).on('FACT_CHECK', factChecker);
     await expect(studio.createProfile(s.workspaceId, { name: 'Bad', instructions: '{{#if lead.title}}unclosed', settings: {} }, ACTOR)).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
@@ -469,12 +469,14 @@ describe('prompt builder, preview, versions and test email', () => {
     const exp = await studio.exportProfiles(s.workspaceId);
     const imp = await studio.importProfiles(s.workspaceId, exp as never, ACTOR);
     expect(imp.created).toBe(1);
-    // Per-lead preview renders footer; test email only to members
+    // Per-lead preview renders the footer and tests use the designated inbox.
     await pz.generateForLead(s.workspaceId, campaignId, leads[0].id, steps[0].id);
     const view = await engine.previewForLead(s.workspaceId, campaignId, leads[0].id, 1);
     expect(view.body).toMatch(/weekly podcast/);
     expect(view.body).toMatch(/unsubscribe/);
     await expect(engine.sendTestEmail(s.workspaceId, campaignId, { leadId: leads[0].id, stepOrder: 1, to: 'stranger@else.com' }, ACTOR)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    const workspace = await db().workspace.findUniqueOrThrow({ where: { id: s.workspaceId } });
+    await db().workspace.update({ where: { id: s.workspaceId }, data: { settings: { ...(workspace.settings as object), campaignTestInbox: 'owner@x.com' } } });
     const sent = await engine.sendTestEmail(s.workspaceId, campaignId, { leadId: leads[0].id, stepOrder: 1, to: 'owner@x.com' }, ACTOR);
     expect(sent.subject).toMatch(/^\[TEST\]/);
     expect(fakes.gmail.sent[0].to).toBe('owner@x.com');
@@ -581,7 +583,7 @@ describe('synthetic Outvexa pilot', () => {
 
     const other = await createUserSession('pilot-other@example.test');
     await expect(supportedClaims(other.workspaceId, lead.id)).rejects.toMatchObject({ status: 404 });
-    const peer = await addLead(s.workspaceId, 'peer@studio-a.example', { companyId: lead.companyId! });
+    const peer = await addCampaignLead(s.workspaceId, 'peer@studio-a.example', { companyId: lead.companyId! });
     await expect(supportedClaims(s.workspaceId, peer.id)).resolves.toEqual([]);
 
     const previousProvider = process.env.OUTVEXA_EMBEDDING_PROVIDER;

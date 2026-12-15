@@ -9,7 +9,7 @@ import { runDomainCheck } from '../../backend/src/services/ops.js';
 import { ensureProviderDefaults, verifyDomain } from '../../backend/src/services/domain-auth.js';
 import { domainAuthenticationReason, mailboxAuthenticationReason, mailboxSendingPolicy } from '../../backend/src/services/deliverability.js';
 import { fakeDns } from '../helpers/fakes.js';
-import { resetDb, installFakes, createUserSession, addMailbox, addLead, MONDAY_10_UTC, verifiedAuthSummary, type Session } from '../helpers/harness.js';
+import { resetDb, installFakes, createUserSession, addMailbox, addCampaignLead, MONDAY_10_UTC, verifiedAuthSummary, type Session } from '../helpers/harness.js';
 
 const key = () => generateKeyPairSync('rsa', { modulusLength: 2048 }).publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
 const KEY_A = key();
@@ -174,7 +174,7 @@ describe('one verdict for every gate', () => {
     const s = await createUserSession('consistency@fixture.example');
     const mailbox = await smtpMailbox(s.workspaceId, `sender@${DOMAIN_A}`);
     const id = await domainId(s.workspaceId, DOMAIN_A);
-    const lead = await addLead(s.workspaceId, 'prospect@client.example', { timezone: 'UTC' });
+    const lead = await addCampaignLead(s.workspaceId, 'prospect@client.example', { timezone: 'UTC' });
     const list = await db().leadList.create({ data: { workspaceId: s.workspaceId, name: 'L', members: { create: { workspaceId: s.workspaceId, leadId: lead.id } } } });
     const c = await engine.createCampaign(s.workspaceId, engine.CampaignSettingsSchema.parse({ name: 'C', sendingWindow: { days: [1, 2, 3, 4, 5, 6, 7], start: '00:00', end: '23:59' }, reviewMode: 'NONE' }), { type: 'SYSTEM' });
     await engine.saveSequence(s.workspaceId, c.id, { steps: [{ delayDays: 0, threadMode: 'NEW_THREAD', personalizationMode: 'TEMPLATE_ONLY', condition: 'ALWAYS', variants: [{ label: 'A', subject: 'Hello {{firstName}}', body: 'Hi {{firstName}}, a quick question about your podcast.', weight: 1 }] }] }, { type: 'SYSTEM' });
@@ -285,7 +285,7 @@ describe('review findings: per-mailbox verdict, legacy limits and freshness', ()
     await requirement(s.workspaceId, id, 'google_workspace', 'google', 'd2.example');
     await requirement(s.workspaceId, id, 'mailpool', 'mp2', 'd2.example');
     fakeDns.records.set('google._domainkey.d2.example', [[`v=DKIM1; p=${KEY_A}`]]);
-    const leads = await Promise.all([1, 2].map(i => addLead(s.workspaceId, `r${i}@client.example`, { timezone: 'UTC' })));
+    const leads = await Promise.all([1, 2].map(i => addCampaignLead(s.workspaceId, `r${i}@client.example`, { timezone: 'UTC' })));
     const list = await db().leadList.create({ data: { workspaceId: s.workspaceId, name: 'L', members: { create: leads.map(l => ({ workspaceId: s.workspaceId, leadId: l.id })) } } });
     const c = await engine.createCampaign(s.workspaceId, engine.CampaignSettingsSchema.parse({ name: 'C', dailyNewLeadLimit: 10, sendingWindow: { days: [1, 2, 3, 4, 5, 6, 7], start: '00:00', end: '23:59' }, reviewMode: 'NONE' }), { type: 'SYSTEM' });
     await engine.saveSequence(s.workspaceId, c.id, { steps: [{ delayDays: 0, threadMode: 'NEW_THREAD', personalizationMode: 'TEMPLATE_ONLY', condition: 'ALWAYS', variants: [{ label: 'A', subject: 'Hello {{firstName}}', body: 'Hi {{firstName}}, a quick question about your podcast.', weight: 1 }] }] }, { type: 'SYSTEM' });
@@ -395,7 +395,7 @@ describe('review findings: per-mailbox verdict, legacy limits and freshness', ()
     const a = await smtpMailbox(s.workspaceId, `sender@${DOMAIN_A}`, null);
     const b = await smtpMailbox(s.workspaceId, `sender@${DOMAIN_B}`, null);
     const [da, dbId] = [await domainId(s.workspaceId, DOMAIN_A), await domainId(s.workspaceId, DOMAIN_B)];
-    const lead = await addLead(s.workspaceId, 'prospect@client.example', { timezone: 'UTC' });
+    const lead = await addCampaignLead(s.workspaceId, 'prospect@client.example', { timezone: 'UTC' });
     const list = await db().leadList.create({ data: { workspaceId: s.workspaceId, name: 'L', members: { create: { workspaceId: s.workspaceId, leadId: lead.id } } } });
     const c = await engine.createCampaign(s.workspaceId, engine.CampaignSettingsSchema.parse({ name: 'C', sendingWindow: { days: [1, 2, 3, 4, 5, 6, 7], start: '00:00', end: '23:59' }, reviewMode: 'NONE' }), { type: 'SYSTEM' });
     await engine.saveSequence(s.workspaceId, c.id, { steps: [{ delayDays: 0, threadMode: 'NEW_THREAD', personalizationMode: 'TEMPLATE_ONLY', condition: 'ALWAYS', variants: [{ label: 'A', subject: 'Hello {{firstName}}', body: 'Hi {{firstName}}, a quick question about your podcast.', weight: 1 }] }] }, { type: 'SYSTEM' });

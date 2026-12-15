@@ -3,7 +3,7 @@ import request from 'supertest';
 import { db } from '../../backend/src/core/db.js';
 import * as engine from '../../backend/src/services/engine.js';
 import { getLead } from '../../backend/src/services/leads.js';
-import { getApp, resetDb, installFakes, createUserSession, addMailbox, addLead, MONDAY_10_UTC } from '../helpers/harness.js';
+import { getApp, resetDb, installFakes, createUserSession, addMailbox, addCampaignLead, MONDAY_10_UTC } from '../helpers/harness.js';
 
 let fakes: ReturnType<typeof installFakes>;
 beforeEach(async () => { await resetDb(); fakes = installFakes(); });
@@ -14,7 +14,7 @@ const GMAIL_PROXY = 'Mozilla/5.0 (Windows NT 5.1; rv:11.0) Gecko Firefox/11.0 (v
 async function sentEmail(trackOpens: boolean) {
   const s = await createUserSession('tracking-owner@fixture.example');
   const mailbox = await addMailbox(s.workspaceId);
-  const lead = await addLead(s.workspaceId, 'reader@acme.example');
+  const lead = await addCampaignLead(s.workspaceId, 'reader@acme.example');
   const list = await db().leadList.create({ data: { workspaceId: s.workspaceId, name: 'L', members: { create: { workspaceId: s.workspaceId, leadId: lead.id } } } });
   const c = await engine.createCampaign(s.workspaceId, engine.CampaignSettingsSchema.parse({ name: 'Tracked', sendingWindow: { days: [1, 2, 3, 4, 5, 6, 7], start: '00:00', end: '23:59', spreadNewLeads: false }, reviewMode: 'NONE', trackOpens }), { type: 'SYSTEM' });
   await engine.saveSequence(s.workspaceId, c.id, { steps: [
