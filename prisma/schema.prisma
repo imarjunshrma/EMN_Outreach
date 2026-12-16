@@ -1097,6 +1097,7 @@ model Lead {
 
 enum ProspectAddressStatus {
   VERIFIED
+  INSUFFICIENT_EVIDENCE
   NEEDS_REVIEW
   MISMATCH
 }

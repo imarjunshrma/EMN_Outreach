@@ -9,6 +9,7 @@ import { canContact, isSuppressed } from './compliance.js';
 import { getConfig } from './ai-studio.js';
 import { getSecret, recordUsage } from './integrations.js';
 import { readSettings } from './workspace.js';
+import { insufficientIdentityMayPass } from './prospect-address-policy.js';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -55,7 +56,7 @@ export function assessAddress(
   if (matches.length && conflicts.length) return { status: 'NEEDS_REVIEW' as const, confidence: 0, reason: 'Public contact listings disagree about this address.', evidence: [...matches, ...conflicts].slice(0, 8) };
   if (matches.length) return { status: 'VERIFIED' as const, confidence: 95, reason: 'An official contact listing explicitly associates the exact address with the full name.', evidence: matches.slice(0, 8) };
   if (conflicts.length) return { status: 'MISMATCH' as const, confidence: 90, reason: 'An official contact listing assigns the exact address to a different name.', evidence: conflicts.slice(0, 8) };
-  return { status: 'NEEDS_REVIEW' as const, confidence: 0, reason: 'No official contact listing established ownership of the exact address.', evidence: [] };
+  return { status: 'INSUFFICIENT_EVIDENCE' as const, confidence: 0, reason: 'No exact-address ownership listing was found; identity evidence is insufficient.', evidence: [] };
 }
 
 export async function prospectAddressStatus(workspaceId: string, leadId: string) {
@@ -84,7 +85,15 @@ export async function canContactCampaign(
   const eligibility = await canContact(workspaceId, current, opts);
   if (!eligibility.allowed) return eligibility;
   const assessment = await currentAssessment(current);
-  if (assessment?.status === 'VERIFIED') return { ...eligibility, identity: {
+  const verificationSettings = assessment?.status === 'INSUFFICIENT_EVIDENCE'
+    ? readSettings((await db().workspace.findUniqueOrThrow({ where: { id: workspaceId }, select: { settings: true } })).settings)
+    : null;
+  const freshValid = insufficientIdentityMayPass({ firstName: current.firstName, lastName: current.lastName,
+    status: current.emailVerificationStatus, verifiedAt: current.emailVerifiedAt,
+    freshnessDays: verificationSettings?.verificationFreshnessDays ?? 0 });
+  if (assessment?.status === 'VERIFIED' || (assessment?.status === 'INSUFFICIENT_EVIDENCE'
+    && !!current.firstName?.trim() && !!current.lastName?.trim()
+    && freshValid)) return { ...eligibility, identity: {
     assessmentId: assessment.id, leadUpdatedAt: current.updatedAt, companyUpdatedAt: current.company?.updatedAt ?? null,
   } };
   if (assessment?.status === 'MISMATCH') return { allowed: false, reasons: ['Prospect identity mismatch: ' + assessment.reason] };

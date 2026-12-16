@@ -7,8 +7,8 @@ import { buildMime } from '../../integrations/src/email/mime.js';
 it('requires an explicit exact-address association and holds contradictory evidence', () => {
   const evidence = (quote: string) => [{ quote, url: 'https://fixture.example/contact', fetchedAt: '2026-12-15T00:00:00Z' }];
   const assess = (quote: string) => assessAddress('Ada', 'Lovelace', 'ada@example.test', evidence(quote));
-  expect(assess('Ada Lovelace works here. Write to ada@example.test for enquiries.').status).toBe('NEEDS_REVIEW');
-  expect(assess('Ada Lovelace: ada+other@example.test').status).toBe('NEEDS_REVIEW');
+  expect(assess('Ada Lovelace works here. Write to ada@example.test for enquiries').status).toBe('INSUFFICIENT_EVIDENCE');
+  expect(assess('Ada Lovelace: ada+other@example.test').status).toBe('INSUFFICIENT_EVIDENCE');
   expect(assess('Ada Lovelace — Email: ADA@example.test')).toMatchObject({ status: 'VERIFIED', evidence: evidence('Ada Lovelace — Email: ADA@example.test') });
   expect(assess('Grace Hopper | ada@example.test').status).toBe('MISMATCH');
   expect(assess('Ada Lovelace: ada@example.test\nGrace Hopper: ada@example.test').status).toBe('NEEDS_REVIEW');

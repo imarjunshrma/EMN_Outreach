@@ -1671,7 +1671,15 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
             ORDER BY latest."checkedAt" DESC, latest."id" DESC LIMIT 1
           )
           AND assessment."id" = ${identity?.assessmentId ?? null}::uuid
-          AND assessment."status" = 'VERIFIED' AND assessment."expiresAt" > clock_timestamp()
+          AND (assessment."status" = 'VERIFIED' OR (
+            assessment."status" = 'INSUFFICIENT_EVIDENCE'
+            AND NULLIF(btrim(lead."firstName"), '') IS NOT NULL
+            AND NULLIF(btrim(lead."lastName"), '') IS NOT NULL
+            AND lead."emailVerificationStatus" = 'VALID'
+            AND lead."emailVerifiedAt" IS NOT NULL
+            AND lead."emailVerifiedAt" <= clock_timestamp()
+            AND lead."emailVerifiedAt" > clock_timestamp() - make_interval(days => (workspace."settings"->>'verificationFreshnessDays')::int)
+          )) AND assessment."expiresAt" > clock_timestamp()
         )
         AND NOT EXISTS (
           SELECT 1 FROM "SuppressionEntry" AS suppression
