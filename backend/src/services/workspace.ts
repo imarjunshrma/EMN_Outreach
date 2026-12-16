@@ -31,6 +31,7 @@ export const WorkspaceSettingsSchema = z.object({
   /** Which mailbox checker the Outvexa engine (mode 'custom') uses: the built-in SMTP probe or a self-hosted Reacher service. */
   verificationEngine: z.enum(['builtin', 'reacher']).default('builtin'),
   verificationFreshnessDays: z.number().int().min(1).max(365).default(90),
+  prospectAddressIdentityRequired: z.boolean().default(false),
   verificationUnknownPolicy: z.enum(['hold', 'allow']).default('hold'),
   verificationDisposablePolicy: z.enum(['block', 'allow']).default('block'),
   /** Catch-all domains accept every address during the check, so a CATCH_ALL result cannot rule out a bounce. */

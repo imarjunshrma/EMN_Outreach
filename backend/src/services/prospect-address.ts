@@ -84,6 +84,8 @@ export async function canContactCampaign(
   }
   const eligibility = await canContact(workspaceId, current, opts);
   if (!eligibility.allowed) return eligibility;
+  const workspaceSettings = readSettings((await db().workspace.findUniqueOrThrow({ where: { id: workspaceId }, select: { settings: true } })).settings);
+  if (!workspaceSettings.prospectAddressIdentityRequired) return eligibility;
   const assessment = await currentAssessment(current);
   const verificationSettings = assessment?.status === 'INSUFFICIENT_EVIDENCE'
     ? readSettings((await db().workspace.findUniqueOrThrow({ where: { id: workspaceId }, select: { settings: true } })).settings)

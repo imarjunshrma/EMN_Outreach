@@ -1671,7 +1671,7 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
             ORDER BY latest."checkedAt" DESC, latest."id" DESC LIMIT 1
           )
           AND assessment."id" = ${identity?.assessmentId ?? null}::uuid
-          AND (assessment."status" = 'VERIFIED' OR (
+          AND (NOT (${readSettings(freshWorkspace.settings).prospectAddressIdentityRequired}) OR assessment."status" = 'VERIFIED' OR (
             assessment."status" = 'INSUFFICIENT_EVIDENCE'
             AND NULLIF(btrim(lead."firstName"), '') IS NOT NULL
             AND NULLIF(btrim(lead."lastName"), '') IS NOT NULL
