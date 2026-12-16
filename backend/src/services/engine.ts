@@ -1678,7 +1678,10 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
             AND lead."emailVerificationStatus" = 'VALID'
             AND lead."emailVerifiedAt" IS NOT NULL
             AND lead."emailVerifiedAt" <= clock_timestamp()
-            AND lead."emailVerifiedAt" > clock_timestamp() - make_interval(days => (workspace."settings"->>'verificationFreshnessDays')::int)
+            AND lead."emailVerifiedAt" > clock_timestamp() - make_interval(days => (
+              SELECT (identity_workspace."settings"->>'verificationFreshnessDays')::int
+              FROM "Workspace" AS identity_workspace WHERE identity_workspace."id" = outbound."workspaceId"
+            ))
           )) AND assessment."expiresAt" > clock_timestamp()
         )
         AND NOT EXISTS (
