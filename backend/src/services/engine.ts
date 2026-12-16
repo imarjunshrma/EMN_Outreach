@@ -1438,6 +1438,9 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
   if (o.status === 'QUEUED' && o.campaign.scheduledStartAt && o.campaign.scheduledStartAt > now) {
     return defer(o.campaign.scheduledStartAt, 'campaign start is scheduled for later');
   }
+  if (o.status === 'QUEUED' && o.enrollment.status !== 'ACTIVE') {
+    return cancel(`enrollment ${o.enrollment.status.toLowerCase()}`, 'STOPPED_INELIGIBLE');
+  }
   if (o.status === 'QUEUED' && o.step.condition !== 'ALWAYS') {
     return defer(new Date(now.getTime() + 3600_000), 'open-based follow-up is held until the campaign is updated');
   }
@@ -1506,13 +1509,19 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
   const ws = await db().workspace.findUniqueOrThrow({ where: { id: workspaceId } });
   // Serialize quota checks and SENDING reservations per workspace across worker instances.
   const releaseQuotaLock = await acquireLock(`send-quota:${workspaceId}`, 15_000);
-  if (!releaseQuotaLock) return defer(new Date(now.getTime() + 2_000), 'workspace send quota is being checked');
+    if (!releaseQuotaLock) return defer(new Date(now.getTime() + 5_000), 'workspace send quota is being checked');
   try {
     const mailbox = await db().emailAccount.findFirst({ where: { workspaceId, id: o.emailAccountId }, select: { status: true, operatorPaused: true, lastSentAt: true, minSecondsBetweenSends: true, sendingWindow: true } });
     if (mailbox?.status !== 'CONNECTED' || mailbox.operatorPaused) return defer(new Date(now.getTime() + 15 * 60_000), 'mailbox is unavailable');
     const limits = mailbox.sendingWindow as { hourlySendLimit?: number | null; maxSecondsBetweenSends?: number | null } | null;
     const minimum = mailbox.minSecondsBetweenSends;
     const maximum = Math.max(minimum, limits?.maxSecondsBetweenSends ?? minimum);
+    const pendingAhead = await db().outboundEmail.count({
+      where: { workspaceId, emailAccountId: o.emailAccountId, status: 'QUEUED', scheduledFor: { lte: now }, createdAt: { lt: o.createdAt } },
+    });
+    const spacingSeconds = Math.max(1, minimum);
+    const reservationBase = mailbox.lastSentAt && mailbox.lastSentAt > now ? mailbox.lastSentAt : now;
+    if (pendingAhead > 0) return defer(new Date(reservationBase.getTime() + pendingAhead * spacingSeconds * 1000), 'mailbox spacing queue');
     if (mailbox.lastSentAt) {
       const seed = Number.parseInt(sha256(`${o.emailAccountId}:${mailbox.lastSentAt.toISOString()}`).slice(0, 8), 16);
       const gap = minimum + seed % (maximum - minimum + 1);
@@ -1631,6 +1640,7 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
       return { outcome: 'deferred', detail: mailboxReason };
     }
     const identity = finalEligibility.identity;
+    const identityRequired = readSettings(freshWorkspace.settings).prospectAddressIdentityRequired;
     // Read recipient, identity and suppression state in the same database statement as the final send authorization.
     const authorized = await db().$executeRaw`
       UPDATE "OutboundEmail" AS outbound SET "sendStartedAt" = ${now}
@@ -1656,13 +1666,13 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
         AND lead."emailVerificationStatus"::text = ${recipient?.emailVerificationStatus ?? ''}
         AND lead."emailVerifiedAt" IS NOT DISTINCT FROM ${recipient?.emailVerifiedAt ?? null}::timestamptz
         AND lead."status"::text = ${recipient?.status ?? ''}
-        AND lead."updatedAt" = ${identity?.leadUpdatedAt ?? null}::timestamptz
-        AND (lead."companyId" IS NULL OR EXISTS (
+        AND (${!identityRequired} OR lead."updatedAt" = ${identity?.leadUpdatedAt ?? null}::timestamptz)
+        AND (${!identityRequired} OR lead."companyId" IS NULL OR EXISTS (
           SELECT 1 FROM "Company" AS company WHERE company."id" = lead."companyId"
             AND company."workspaceId" = outbound."workspaceId"
             AND company."updatedAt" = ${identity?.companyUpdatedAt ?? null}::timestamptz
-        ))
-        AND EXISTS (
+        )))
+        AND (${!identityRequired} OR EXISTS (
           SELECT 1 FROM "ProspectAddressAssessment" AS assessment
           WHERE assessment."id" = (
             SELECT latest."id" FROM "ProspectAddressAssessment" AS latest
@@ -1683,7 +1693,7 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
               FROM "Workspace" AS identity_workspace WHERE identity_workspace."id" = outbound."workspaceId"
             ))
           )) AND assessment."expiresAt" > clock_timestamp()
-        )
+        ))
         AND NOT EXISTS (
           SELECT 1 FROM "SuppressionEntry" AS suppression
           WHERE suppression."workspaceId" = outbound."workspaceId"
@@ -1694,7 +1704,15 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
     `;
     if (!authorized) {
       const recheck = recipient && current ? await canContactCampaign(workspaceId, recipient, { icpId: current.campaign.icpId }) : null;
-      if (recheck?.retryAt && recheck.reasons.some(reason => reason.startsWith('Prospect identity needs review:'))) {
+      if (recipient && current && recheck?.allowed) {
+        const reason = 'recipient eligibility changed during final authorization; retrying after recheck';
+        await db().outboundEmail.updateMany({
+          where: { id: o.id, workspaceId, status: 'SENDING', enrollment: { is: { status: 'ACTIVE' } } },
+          data: { status: 'QUEUED', sendStartedAt: null, scheduledFor: new Date(now.getTime() + 60_000), lastError: reason },
+        });
+        return { outcome: 'deferred', detail: reason };
+      }
+      if (recheck?.retryAt) {
         const reason = recheck.reasons.join('; ');
         await db().outboundEmail.updateMany({
           where: { id: o.id, workspaceId, status: 'SENDING', enrollment: { is: { status: 'ACTIVE' } } },
