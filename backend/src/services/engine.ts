@@ -1339,14 +1339,10 @@ async function maybePauseMailboxAfterProviderErrors(workspaceId: string, account
   const lastAccepted = await db().outboundEmail.aggregate({ where: { workspaceId, emailAccountId: accountId, status: 'SENT' }, _max: { sentAt: true } });
   const since = new Date(Math.max(now.getTime() - 15 * 60_000, lastAccepted._max.sentAt?.getTime() ?? 0));
   const recent = await db().outboundEmail.findMany({
-    where: { workspaceId, emailAccountId: accountId, updatedAt: { gt: since }, OR: [
-      { status: 'SENDING', lastError: { not: null } },
-      { status: { in: ['QUEUED', 'FAILED'] }, lastError: { startsWith: 'Temporary submission failure:' } },
-      { status: 'UNCERTAIN' },
-    ] },
+    where: { workspaceId, emailAccountId: accountId, updatedAt: { gt: since }, status: { in: ['QUEUED', 'FAILED'] }, lastError: { startsWith: 'Temporary submission failure:' } },
     select: { attempts: true },
   });
-  const attempts = recent.reduce((n, row) => n + row.attempts, 0);
+  const attempts = recent.reduce((total, row) => total + row.attempts, 0);
   if (attempts < limit) return;
   const paused = await db().emailAccount.updateMany({
     where: { id: accountId, workspaceId, status: 'CONNECTED' },
@@ -1576,9 +1572,8 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
       // landed after the gates above wins, and nothing is submitted.
       const claimed = await tx.outboundEmail.updateMany({
         where: { id: o.id, workspaceId, status: 'QUEUED', campaign: { is: { status: 'RUNNING' } }, enrollment: { is: { status: 'ACTIVE' } } },
-        data: { status: 'SENDING', sendStartedAt: now, attempts: { increment: 1 } },
+        data: { status: 'SENDING', sendStartedAt: now },
       });
-      if (claimed.count) await tx.emailAccount.update({ where: { id: o.emailAccountId }, data: { lastSentAt: now } });
       return claimed;
     });
     if (claim.count === 0) return { outcome: 'skipped', detail: 'claimed by another worker or stopped before submission' };
@@ -1586,6 +1581,7 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
     await releaseQuotaLock();
   }
   let submissionStarted = false;
+  let providerCallStarted = false;
   let accepted = false;
   try {
     // ---- Build message (threading + compliance headers)
@@ -1671,7 +1667,7 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
           SELECT 1 FROM "Company" AS company WHERE company."id" = lead."companyId"
             AND company."workspaceId" = outbound."workspaceId"
             AND company."updatedAt" = ${identity?.companyUpdatedAt ?? null}::timestamptz
-        )))
+        ))
         AND (${!identityRequired} OR EXISTS (
           SELECT 1 FROM "ProspectAddressAssessment" AS assessment
           WHERE assessment."id" = (
@@ -1728,6 +1724,18 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
       return { outcome: 'cancelled', detail: reason };
     }
     submissionStarted = true;
+    let charged;
+    try {
+      charged = await db().outboundEmail.updateMany({
+        where: { id: o.id, workspaceId, status: 'SENDING' },
+        data: { attempts: { increment: 1 } },
+      });
+    } catch (error) {
+      await db().outboundEmail.updateMany({ where: { id: o.id, workspaceId, status: 'SENDING' }, data: { status: 'QUEUED', sendStartedAt: null, lastError: `Internal send error: ${(error as Error).message}`.slice(0, 500), scheduledFor: new Date(now.getTime() + 60_000) } }).catch(() => undefined);
+      throw error;
+    }
+    if (!charged.count) throw new Error('Outbound reservation changed before provider submission.');
+    providerCallStarted = true;
     const result = await adapters().email[o.emailAccount.provider].send(auth, msg);
     accepted = true;
     await recordSubmission('ACCEPTED', 'NO_RETRY');
@@ -1740,6 +1748,15 @@ async function dispatchOutbound(o: DispatchRecord, now: Date): Promise<{ outcome
     return { outcome: 'sent' };
   } catch (e) {
     const err = e as ProviderError;
+    if (!providerCallStarted) {
+      // A local DB, authorization, rendering, or application failure says nothing about provider health.
+      // Release the reservation without charging a provider attempt or pausing the mailbox.
+      await db().outboundEmail.updateMany({
+        where: { id: o.id, workspaceId, status: 'SENDING' },
+        data: { status: 'QUEUED', sendStartedAt: null, lastError: `Internal send error: ${(e as Error).message}`.slice(0, 500), scheduledFor: new Date(now.getTime() + 60_000) },
+      }).catch(() => undefined);
+      throw e;
+    }
     if (accepted) {
       await holdUncertain(workspaceId, o.id, o.enrollmentId, now);
       throw e;
@@ -1820,6 +1837,7 @@ async function finalizeSent(outboundId: string, result: { providerMessageId: str
   const finalized = await db().$transaction(async (tx) => {
     const claimed = await tx.outboundEmail.updateMany({ where: { id: outboundId, status: { in: ['SENDING', 'UNCERTAIN'] }, resolvedAt: null }, data: { status: 'SENT' } });
     if (!claimed.count) return false;
+    await tx.emailAccount.update({ where: { id: o.emailAccountId }, data: { lastSentAt: at } });
     const conv = await tx.conversation.upsert({
       where: { emailAccountId_providerThreadId: { emailAccountId: o.emailAccountId, providerThreadId: threadKey } },
       update: { lastMessageAt: at },

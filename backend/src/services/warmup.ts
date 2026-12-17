@@ -291,7 +291,6 @@ export async function processWarmup(workspaceId: string, id: string, now = new D
           nextAt: new Date(+now + spacing), dailyTarget: target, progressedAt: target > current.dailyTarget ? now : undefined,
         } });
         if (!claimed.count) return;
-        await tx.emailAccount.update({ where: { id: account.id }, data: { lastSentAt: now } });
         return tx.warmupMessage.create({ data: {
           workspaceId: p.workspaceId, programId: id, recipientId: r.id, emailAccountId: account.id, reservedAt: now,
           internetMessageId: `<warmup-${randomUUID()}@${account.emailAddress.split('@').at(-1)}>`,
@@ -329,7 +328,10 @@ export async function processWarmup(workspaceId: string, id: string, now = new D
       from: { address: p.emailAccount.emailAddress }, to: send.to, subject: c.subject, text: c.body,
       messageId: send.internetMessageId, headers: { [OUTBOUND_HEADER]: send.id, 'X-Outvexa-Traffic': 'warmup' },
     });
-    await db().warmupMessage.updateMany({ where: { id: send.id, status: 'RESERVED' }, data: { status: 'ACCEPTED', acceptedAt: now, providerMessageId: result.providerMessageId, providerThreadId: result.providerThreadId, internetMessageId: result.internetMessageId || send.internetMessageId } });
+    await db().$transaction(async tx => {
+      const accepted = await tx.warmupMessage.updateMany({ where: { id: send.id, status: 'RESERVED' }, data: { status: 'ACCEPTED', acceptedAt: now, providerMessageId: result.providerMessageId, providerThreadId: result.providerThreadId, internetMessageId: result.internetMessageId || send.internetMessageId } });
+      if (accepted.count) await tx.emailAccount.update({ where: { id: p.emailAccountId }, data: { lastSentAt: now } });
+    });
     await (await import('./usage.js')).meter({ workspaceId: p.workspaceId, metric: 'email_sends', quantity: 1, key: `warmup:${send.id}`, at: now });
   } catch (error) {
     const status = error instanceof ProviderError ? error.status : undefined;

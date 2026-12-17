@@ -122,6 +122,16 @@ describe('mailboxes', () => {
     await expect(setPaused(s.workspaceId, account.id, false, { type: 'SYSTEM' })).resolves.toMatchObject({ status: 'CONNECTED', autoPauseUntil: null });
   });
 
+  it('auto-resumes an expired system pause without requiring a provider health check', async () => {
+    const s = await createUserSession('expired-auto-pause@fixture.example');
+    const account = await addMailbox(s.workspaceId, 'expired@fixture.example', 'GMAIL', {
+      status: 'PAUSED', operatorPaused: false, autoPauseUntil: new Date(Date.now() - 1_000),
+      statusReason: 'Auto-paused after transient provider errors (3 attempts, threshold 3).',
+    });
+    const { setPaused } = await import('../../backend/src/services/accounts.js');
+    await expect(setPaused(s.workspaceId, account.id, false, { type: 'SYSTEM' })).resolves.toMatchObject({ status: 'CONNECTED', autoPauseUntil: null });
+  });
+
   it('holds a mailbox after cooldown while its hard-bounce rate remains unsafe', async () => {
     const s = await createUserSession('mailbox-bounce-recovery@fixture.example');
     const account = await addMailbox(s.workspaceId, 'bounce@fixture.example', 'GMAIL', {

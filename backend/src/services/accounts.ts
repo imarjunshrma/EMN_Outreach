@@ -388,7 +388,10 @@ export async function mailboxBounceRisk(workspaceId: string, accountId: string, 
 export async function setPaused(workspaceId: string, id: string, paused: boolean, actor: Actor) {
   const a = await db().emailAccount.findFirst({ where: { id, workspaceId } });
   if (!a) throw NotFound('Email account');
-  if (!paused) {
+  const expiredAutoPause = !paused && !a.operatorPaused && a.status === 'PAUSED'
+    && !!a.autoPauseUntil && a.autoPauseUntil <= new Date()
+    && (a.statusReason ?? '').startsWith('Auto-paused after transient provider errors');
+  if (!paused && !expiredAutoPause) {
     if (a.status !== 'PAUSED') throw new AppError('CONFLICT', `Account is ${a.status}; reconnect it instead`, 409);
     if (a.autoPauseUntil && a.autoPauseUntil > new Date()) throw new AppError('MAILBOX_COOLDOWN', `This mailbox is cooling down until ${a.autoPauseUntil.toISOString()}.`, 409);
     const workspace = await db().workspace.findUniqueOrThrow({ where: { id: workspaceId }, select: { settings: true } });
