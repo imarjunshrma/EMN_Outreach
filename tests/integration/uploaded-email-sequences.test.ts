@@ -130,6 +130,62 @@ it('delivers exactly the uploaded sequence in the fake adapter and ends before m
   expect(await db().aiExecution.count({ where: { campaignId: campaign.id } })).toBe(0);
 });
 
+it('updates uploaded messages in place, verifies four steps through the existing GET, and prepares from updated JSON without sending', async () => {
+  const session = await createUserSession('uploaded-copy-edit@example.test');
+  const { workspaceId } = session;
+  const lead = await addCampaignLead(workspaceId, 'copy-edit@fixture.example');
+  const mailbox = await addMailbox(workspaceId);
+  const originalSteps = Array.from({ length: 4 }, (_, i) => [`Original subject ${i + 1}`, `Original body ${i + 1}.`]);
+  const upload = await importSheet(workspaceId, sheet([[lead.id, lead.email, ...originalSteps.flat()]]), mapping, actor);
+  const campaign = await createCampaign(workspaceId, CampaignCreateSchema.parse({ name: 'Draft copy edit', emailSequenceUploadId: upload.id, reviewMode: 'ALL' }), actor);
+  const stored = await db().uploadedEmailSequence.findUniqueOrThrow({ where: { uploadId_leadId: { uploadId: upload.id, leadId: lead.id } } });
+  const withExtra = [...stored.messages as Array<Record<string, unknown>>];
+  withExtra[0] = { ...withExtra[0], sourceNote: 'preserve this property' };
+  await db().uploadedEmailSequence.update({ where: { uploadId_leadId: { uploadId: upload.id, leadId: lead.id } }, data: { messages: withExtra as never } });
+
+  const endpoint = `/api/v1/w/${workspaceId}/campaigns/${campaign.id}/uploaded-sequences`;
+  const patch = (path: string, body: object) => session.agent.patch(path).set('x-csrf-token', session.csrf).send(body);
+  const single = await patch(`${endpoint}/message`, { uploadId: upload.id, leadId: lead.id, step: 2, subject: 'Single updated subject', body: 'Single updated body.' });
+  expect(single.status).toBe(200);
+  expect(single.body).toMatchObject({ requested: 1, updated: 1, campaignStatus: 'DRAFT' });
+  const bulkCopy = Array.from({ length: 4 }, (_, index) => ({ leadId: lead.id, step: index + 1, subject: `Optimized subject ${index + 1}`, body: `Optimized body ${index + 1}.` }));
+  const bulk = await patch(`${endpoint}/bulk`, { uploadId: upload.id, updates: bulkCopy });
+  expect(bulk.status).toBe(200);
+  expect(bulk.body).toMatchObject({ requested: 4, updated: 4, campaignStatus: 'DRAFT' });
+
+  const wrongUpload = await patch(`${endpoint}/bulk`, { uploadId: randomUUID(), updates: [bulkCopy[0]] });
+  const wrongCampaign = await patch(`/api/v1/w/${workspaceId}/campaigns/${randomUUID()}/uploaded-sequences/message`, { uploadId: upload.id, ...bulkCopy[0] });
+  const wrongLead = await patch(`${endpoint}/message`, { uploadId: upload.id, ...bulkCopy[0], leadId: randomUUID() });
+  const wrongStep = await patch(`${endpoint}/message`, { uploadId: upload.id, ...bulkCopy[0], step: 5 });
+  expect([wrongUpload.status, wrongCampaign.status, wrongLead.status, wrongStep.status]).toEqual([404, 404, 404, 400]);
+  const partialInvalidBatch = await patch(`${endpoint}/bulk`, { uploadId: upload.id, updates: [
+    { ...bulkCopy[0], subject: 'Must roll back', body: 'Must roll back.' },
+    { ...bulkCopy[1], leadId: randomUUID() },
+  ] });
+  expect(partialInvalidBatch.status).toBe(404);
+
+  const get = await session.agent.get(`${endpoint}?page=1&pageSize=20&leadId=${lead.id}`);
+  expect(get.status).toBe(200);
+  expect(get.body.items[0].messages).toMatchObject(bulkCopy.map(({ subject, body }) => ({ subject, body })));
+  expect(get.body.items[0].messages[0].sourceNote).toBe('preserve this property');
+  await expect(previewForLead(workspaceId, campaign.id, lead.id, 1)).resolves.toMatchObject({ subject: 'Optimized subject 1', body: 'Optimized body 1.' });
+  await expect(previewForLead(workspaceId, campaign.id, lead.id, 4)).resolves.toMatchObject({ subject: 'Optimized subject 4', body: 'Optimized body 4.' });
+
+  const campaignWithSequence = await db().campaign.findUniqueOrThrow({ where: { id: campaign.id }, include: { sequence: true } });
+  const step = await db().sequenceStep.findFirstOrThrow({ where: { sequenceId: campaignWithSequence.sequence!.id }, orderBy: { order: 'asc' }, include: { variants: true } });
+  const enrollment = await db().sequenceEnrollment.create({ data: { workspaceId, campaignId: campaign.id, leadId: lead.id, emailAccountId: mailbox.id, status: 'ACTIVE', variantSeed: 1 } });
+  const outboundId = randomUUID();
+  await db().outboundEmail.create({ data: { id: outboundId, workspaceId, campaignId: campaign.id, enrollmentId: enrollment.id, emailAccountId: mailbox.id, stepId: step.id, variantId: step.variants[0].id,
+    idempotencyKey: randomUUID(), internetMessageId: `<${randomUUID()}@fixture.example>`, toAddress: lead.email, scheduledFor: MONDAY_10_UTC } });
+  await expect(prepareOutbound(workspaceId, outboundId)).resolves.toMatchObject({ status: 'AWAITING_APPROVAL' });
+  const prepared = await db().outboundEmail.findUniqueOrThrow({ where: { id: outboundId } });
+  expect(prepared.status).toBe('AWAITING_APPROVAL');
+  expect(prepared.subject).toBe('Optimized subject 1');
+  expect(prepared.bodyText).toContain('Optimized body 1.');
+  expect(await db().campaign.findUniqueOrThrow({ where: { id: campaign.id } })).toMatchObject({ status: 'DRAFT', emailSequenceUploadId: upload.id });
+  expect(await db().outboundEmail.count({ where: { campaignId: campaign.id, status: 'SENT' } })).toBe(0);
+});
+
 it('reuses an existing list with exactly the sheet recipients instead of creating a duplicate list', async () => {
   const { workspaceId } = await createUserSession('sheet-list-reuse@example.test');
   const a = await addCampaignLead(workspaceId, 'a@fixture.example');

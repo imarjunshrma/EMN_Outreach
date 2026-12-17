@@ -2,12 +2,80 @@ import { parse } from 'csv-parse/sync';
 import { z } from 'zod';
 import { db, Prisma } from '../core/db.js';
 import { audit, type Actor } from '../core/audit.js';
-import { BadRequest, NotFound } from '../core/errors.js';
+import { AppError, BadRequest, NotFound } from '../core/errors.js';
 import { isValidEmail, normalizeEmail } from './leads.js';
 import { bodyContentProblem } from '../../../shared/src/template.js';
 import { EMAIL_SEQUENCE_COLUMNS, suggestEmailSequenceMapping, type UploadedMessage } from '../../../shared/src/uploaded-email-sequences.js';
 
 export const MappingSchema = z.partialRecord(z.enum(EMAIL_SEQUENCE_COLUMNS), z.number().int().min(0));
+
+const UploadedCopySchema = z.object({
+  subject: z.string().min(1).max(300),
+  body: z.string().min(1).max(10000),
+});
+const UploadedMessageUpdateSchema = z.object({ leadId: z.uuid(), step: z.number().int().min(1).max(4), ...UploadedCopySchema.shape });
+export const UpdateUploadedMessageSchema = z.object({ uploadId: z.uuid(), ...UploadedMessageUpdateSchema.shape });
+export const UpdateUploadedMessagesSchema = z.object({
+  uploadId: z.uuid(),
+  updates: z.array(UploadedMessageUpdateSchema).min(1).max(50),
+});
+
+function validateUploadedCopy(copy: { subject: string; body: string }) {
+  const invalidSubject = Array.from(copy.subject).some(char => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127);
+  if (!copy.subject.trim() || !copy.body.trim() || invalidSubject || copy.body.includes('\0') ||
+      /\{\{[^}]*\}\}/.test(`${copy.subject}\n${copy.body}`) || bodyContentProblem(copy.body)) {
+    throw BadRequest('VALIDATION_FAILED', 'Provide finished email copy without invalid control characters or template variables.');
+  }
+}
+
+/** Atomically edits only selected subject/body fields in the existing uploaded JSON source of truth. */
+export async function updateCampaignUploadedMessages(workspaceId: string, campaignId: string, input: z.infer<typeof UpdateUploadedMessagesSchema>, actor: Actor) {
+  const keys = input.updates.map(update => `${update.leadId}:${update.step}`);
+  if (new Set(keys).size !== keys.length) throw BadRequest('VALIDATION_FAILED', 'A batch cannot contain the same lead and step more than once.');
+  input.updates.forEach(validateUploadedCopy);
+  return db().$transaction(async tx => {
+    const campaign = await tx.campaign.findFirst({ where: { workspaceId, id: campaignId }, select: { id: true, emailSequenceUploadId: true, status: true } });
+    if (!campaign) throw NotFound('Campaign');
+    if (!campaign.emailSequenceUploadId || campaign.emailSequenceUploadId !== input.uploadId) throw NotFound('Campaign upload');
+    const upload = await tx.emailSequenceUpload.findFirst({ where: { workspaceId, id: input.uploadId }, select: { id: true } });
+    if (!upload) throw NotFound('Email sequence upload');
+
+    const byLead = new Map<string, typeof input.updates>();
+    for (const update of input.updates) byLead.set(update.leadId, [...(byLead.get(update.leadId) ?? []), update]);
+    const updatedRecords: Array<{ leadId: string; step: number; subject: string; body: string }> = [];
+    for (const [leadId, updates] of byLead) {
+      const lead = await tx.lead.findFirst({ where: { workspaceId, id: leadId }, select: { id: true, emailNormalized: true } });
+      if (!lead) throw NotFound('Lead');
+      const row = await tx.uploadedEmailSequence.findUnique({ where: { uploadId_leadId: { uploadId: input.uploadId, leadId } } });
+      if (!row || row.workspaceId !== workspaceId || row.email !== lead.emailNormalized) throw NotFound('Uploaded sequence for lead');
+      if (!Array.isArray(row.messages)) throw new AppError('VALIDATION_FAILED', 'Stored uploaded messages are invalid.', 400);
+      const original = row.messages as unknown as Array<Record<string, unknown>>;
+      const messages = [...original];
+      for (const update of updates) {
+        const index = update.step - 1;
+        const existing = messages[index];
+        if (!existing || typeof existing !== 'object' || Array.isArray(existing) || typeof existing.subject !== 'string' || typeof existing.body !== 'string') {
+          throw BadRequest('VALIDATION_FAILED', `Lead ${leadId} has no valid message for step ${update.step}.`);
+        }
+        messages[index] = { ...existing, subject: update.subject, body: update.body };
+        updatedRecords.push({ leadId, step: update.step, subject: update.subject, body: update.body });
+      }
+      const changed = await tx.uploadedEmailSequence.updateMany({
+        where: { workspaceId, uploadId: input.uploadId, leadId, messages: { equals: row.messages as Prisma.InputJsonValue } },
+        data: { messages: messages as Prisma.InputJsonValue },
+      });
+      if (!changed.count) throw new AppError('CONFLICT', `Uploaded messages for lead ${leadId} changed concurrently. No batch updates were saved.`, 409);
+      await audit(workspaceId, actor, 'uploaded_email_sequence.messages_updated', { type: 'campaign', id: campaignId }, {
+        uploadId: input.uploadId, leadId,
+        changes: updates.map(update => ({ step: update.step, before: original[update.step - 1], after: messages[update.step - 1] })),
+      }, tx);
+    }
+    return { campaignId, uploadId: input.uploadId, campaignStatus: campaign.status, requested: input.updates.length, updated: updatedRecords.length, records: updatedRecords };
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }).catch(error => {
+    if ((error as { code?: string }).code === 'P2034') throw new AppError('CONFLICT', 'Uploaded messages changed concurrently. No batch updates were saved.', 409);
+    throw error;
+  });
+}
 
 export function readSheet(buffer: Buffer) {
   try {

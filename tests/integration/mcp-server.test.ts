@@ -383,6 +383,10 @@ ${'More context for this prospect. '.repeat(300)}Thanks for reading.`,
   const draftPath = `/campaigns/${draftCampaign.id}/claude-emails`;
   const catalog = await call('list_api_operations', { search: 'claude-emails' });
   expect(JSON.parse(catalog.content[0].text).operations).toEqual(expect.arrayContaining([expect.objectContaining({ method: 'GET', path: '/campaigns/:id/claude-emails' })]));
+  const uploadedCatalog = await call('list_api_operations', { search: 'uploaded-sequences bulk' });
+  expect(JSON.parse(uploadedCatalog.content[0].text).operations).toEqual(expect.arrayContaining([expect.objectContaining({ method: 'PATCH', path: '/campaigns/:id/uploaded-sequences/bulk' })]));
+  const uploadedDescription = await call('describe_api_operation', { method: 'PATCH', path: '/campaigns/:id/uploaded-sequences/bulk' });
+  expect(JSON.parse(uploadedDescription.content[0].text).body.properties).toHaveProperty('uploadId');
   const details = await call('describe_api_operation', { method: 'GET', path: '/campaigns/:id/claude-emails' });
   expect(JSON.parse(details.content[0].text).query.properties).toHaveProperty('leadId');
   const readDrafts = (query: Record<string, unknown>) => call('call_api', { method: 'GET', path: draftPath, query });

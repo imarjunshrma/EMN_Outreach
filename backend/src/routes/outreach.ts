@@ -60,6 +60,10 @@ route({ method: 'put', path: '/w/:workspaceId/campaigns/:id/writing-prompt', tag
   body: z.object({ writingPrompt: z.string().max(20000).nullable() }), handler: c => claudeEmails.setWritingPrompt(c.workspaceId, c.params.id, c.body.writingPrompt, c.actor) });
 route({ method: 'get', path: '/w/:workspaceId/campaigns/:id/uploaded-sequences', tag: 'Campaigns', summary: 'Preview the selected uploaded sequences', auth: 'workspace', role: 'VIEWER', query: Paging.extend({ leadId: z.uuid().optional() }),
   handler: c => sheets.campaignSheet(c.workspaceId, c.params.id, c.query.page, c.query.pageSize, c.query.leadId) });
+route({ method: 'patch', path: '/w/:workspaceId/campaigns/:id/uploaded-sequences/message', tag: 'Campaigns', summary: 'Update subject and body for one uploaded lead and step; never sends', auth: 'workspace', role: 'MEMBER', body: sheets.UpdateUploadedMessageSchema,
+  handler: c => sheets.updateCampaignUploadedMessages(c.workspaceId, c.params.id, { uploadId: c.body.uploadId, updates: [{ leadId: c.body.leadId, step: c.body.step, subject: c.body.subject, body: c.body.body }] }, c.actor) });
+route({ method: 'patch', path: '/w/:workspaceId/campaigns/:id/uploaded-sequences/bulk', tag: 'Campaigns', summary: 'Atomically update up to 50 uploaded lead messages; never sends', auth: 'workspace', role: 'MEMBER', body: sheets.UpdateUploadedMessagesSchema,
+  handler: c => sheets.updateCampaignUploadedMessages(c.workspaceId, c.params.id, c.body, c.actor) });
 route({ method: 'get', path: '/w/:workspaceId/campaigns/:id', tag: 'Campaigns', summary: 'Campaign with sequence, lists, mailboxes and writing instructions', auth: 'workspace', role: 'VIEWER', handler: async (c) => {
   const [campaign, writingInstructions] = await Promise.all([engine.getCampaign(c.workspaceId, c.params.id), aiStudio.getConfig(c.workspaceId, 'WRITING')]);
   return { ...campaign, writingInstructions: { ...writingInstructions, source: 'workspace writing settings; sequence-step instructions take precedence where specific' }, workspaceDeliveryEnabled: await engine.workspaceCampaignDeliveryEnabled(c.workspaceId) };
